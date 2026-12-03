@@ -985,7 +985,9 @@ mod tests {
 
         let text = reload(&mut runner).unwrap();
         assert!(
-            text.ends_with("; control: reloaded 1 loops, 0 components"),
+            text.ends_with(
+                "; control: reloaded 1 loops, 0 components (state kept: 0 loops, 0 components)"
+            ),
             "{text}"
         );
         let text = reload(&mut runner).unwrap();

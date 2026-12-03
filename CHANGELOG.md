@@ -11,6 +11,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 On `develop`, not on the field device.
 
+### Behavior changes (read before upgrading)
+- A reload with a changed `control.toml` no longer resets every loop and component. A loop or component whose name is unique and whose definition is the same as before keeps its state (PID integral, sequencer and timer state, enabled flag); one whose definition changed in any field, or whose name occurs twice, starts fresh and is named in the log (`control definition changed, state starts fresh`). A comment or a new order of the entries therefore resets nothing. The reply says how many kept their state: `control: reloaded <n> loops, <m> components (state kept: <a> loops, <b> components)` (R-29, S-67).
+
 ### Changed
 - `sandstar-cli reload` prints the reload summary on a second line after `ok` (for example `channels: 0 added, 0 removed, 0 modified, 16 unchanged | tables=17 | polls: … | errors=0; control: unchanged`); with `--json` the reply has a `message` field. Before, the summary was only in the engine log (S-66).
 - IPC: new reply variant `EngineResponse::Done(String)`, appended to the enum. `sandstar-cli` and the engine are installed from the same package; a 2.11.0 or older `sandstar-cli` talking to a newer engine cannot decode the reply to `reload` and prints an error although the reload ran.

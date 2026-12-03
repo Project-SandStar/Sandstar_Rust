@@ -116,7 +116,7 @@ Read the journal soon after the start: it is volatile and holds well under an ho
 7. **Reload (optional; an unchanged configuration changes nothing):** `sandstar-cli reload` prints `ok` and exits 0. Builds after 2.11.0 print the summary on a second line, so the log is only needed for the first item below. In the engine log:
    - `loaded tables count=<n> skipped=0`;
    - `config reloaded via IPC` with a summary that says `0 modified` for an unchanged configuration (from 2.11.0; 2.10.0 counts the auto-detected sensor channels as modified, 2 on device 1-6);
-   - from 2.11.0 the summary ends with what happened to the control loops: `control: unchanged`, `control: reloaded <n> loops, <m> components`, `control: no control file` or `control: disabled`. `control: reloaded` on a file nobody edited needs a look: every loop restarted from its initial state.
+   - from 2.11.0 the summary ends with what happened to the control loops: `control: unchanged`, `control: reloaded <n> loops, <m> components`, `control: no control file` or `control: disabled`. `control: reloaded` on a file nobody edited needs a look: in 2.11.0 every loop restarted from its initial state. Builds after 2.11.0 add `(state kept: <a> loops, <b> components)`; a loop or component that is not counted there restarted, and the log names it (`control definition changed, state starts fresh`).
    - The channel status counts are the same before and after, and the service did not restart.
 8. **Next day:** confirm that log pruning kept at most 14 dated files in `/var/log/sandstar/`.
 
