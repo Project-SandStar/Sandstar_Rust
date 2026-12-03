@@ -201,6 +201,13 @@ async fn run_sox_server(
         format!("{config_dir}/dyn_slots.json")
     };
 
+    // Read before the dyn store is locked: the tree lock comes first
+    // wherever both are held.
+    let moved_at_load = crate::lock::read_or_recover(&shared_tree, "SOX component tree")
+        .last_load()
+        .moved
+        .clone();
+
     // Load persisted dynamic tags from disk (survives restarts).
     {
         let mut ds = crate::lock::write_or_recover(&dyn_store_handle, "dyn slot store");
@@ -208,6 +215,10 @@ async fn run_sox_server(
             Ok(0) => debug!("dyn_slots: no persisted tags to load"),
             Ok(n) => info!(count = n, "dyn_slots: restored persisted tags"),
             Err(e) => warn!("dyn_slots: failed to load persisted tags: {e}"),
+        }
+        // User components that were given another id at load keep their tags.
+        if !moved_at_load.is_empty() {
+            ds.move_components(&moved_at_load);
         }
     }
 
