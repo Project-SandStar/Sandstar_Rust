@@ -112,6 +112,8 @@ Audited: 2026-03-10
 | `I2C_RAW_MAX` | 32,767.0 | `sandstar-engine/src/channel.rs` | 10 | **Keep** — 15-bit I2C ADC range. Hardware constant. |
 | `ZERO_DROP_BASELINE` | 50.0 | `sandstar-engine/src/channel.rs` | 13 | **Document** — threshold for zero-drop detection. |
 | `SDP810_SPIKE_RATIO` | 5.0 | `sandstar-engine/src/channel.rs` | 16 | **Document** — spike rejection ratio for SDP810 sensor. |
+| `SPIKE_CONFIRM_READINGS` | 3 | `sandstar-engine/src/conversion/filters.rs` | 75 | **Document** — rejected readings in a row, agreeing with the first of them, that both spike detectors take for a new level instead of a glitch (R-30, S-71). A `spikeThreshold` that is not a number above 1 leaves only equal readings in agreement. Lower follows a step sooner and lets shorter faults through. |
+| `NEAR_ZERO` | 1.0 | `sandstar-engine/src/conversion/filters.rs` | 79 | **Keep** — below this magnitude two rejected readings agree whatever their ratio. Same band as the zero-drop check. |
 | `DEFAULT_DEAD_BAND` | 5.0 Pa | `sandstar-engine/src/conversion/sdp610.rs` | 20 | **Document** — SDP610 dead band. |
 | `DEFAULT_K_FACTOR` | 14,000.0 | `sandstar-engine/src/conversion/sdp610.rs` | 23 | **Document** — SDP610 flow coefficient. |
 | `DEFAULT_HYST_ON` | 16.0 Pa | `sandstar-engine/src/conversion/sdp610.rs` | 26 | **Document** — SDP610 fan hysteresis on threshold. |

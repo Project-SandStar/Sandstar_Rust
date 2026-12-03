@@ -1506,6 +1506,39 @@ mod tests {
         assert_eq!(value.status, EngineStatus::Ok);
     }
 
+    /// R-30: a channel with the spike filter follows a real step of its
+    /// input after `SPIKE_CONFIRM_READINGS` readings, and holds the old
+    /// value until then.
+    #[test]
+    fn a_spike_filtered_channel_follows_a_real_step() {
+        let mut engine = make_engine();
+        let mut ch = analog_channel(1100);
+        ch.conv.filter_config = Some(FilterConfig {
+            spike_filter: Some(SpikeConfig {
+                threshold: 5.0,
+                startup_discard: 2,
+                reverse_threshold: 10.0,
+            }),
+            ..Default::default()
+        });
+        engine.channels.add(ch).unwrap();
+
+        let mut read = |raw: f64| {
+            engine.hal.set_analog(0, 0, Ok(raw));
+            engine.channel_read(1100).unwrap().cur
+        };
+        let low = read(200.0);
+        assert_eq!(read(200.0), low);
+        assert_eq!(read(200.0), low);
+
+        // 200 -> 3000 is a 15x step: held twice, followed at the third.
+        assert_eq!(read(3000.0), low);
+        assert_eq!(read(3000.0), low);
+        let high = read(3000.0);
+        assert!(high > low * 5.0, "low {low}, high {high}");
+        assert_eq!(read(3000.0), high);
+    }
+
     #[test]
     fn test_read_with_rate_limit() {
         let mut engine = make_engine();
