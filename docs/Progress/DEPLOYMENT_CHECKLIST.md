@@ -1,7 +1,7 @@
 # Sandstar Rust — Deploy and Rollback Runbook
 
 **Rewritten:** 2026-11-18. This replaces the 2026-03 checklist, which covered a Linux VM build, a jump-host flow and C side-by-side validation; that version remains in git history.
-**Applies to:** `sandstar` `.deb` 2.9.0 to 2.11.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
+**Applies to:** `sandstar` `.deb` 2.9.0 to 2.14.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
 
 > **No site data in this file.** Host addresses, SSH users and ports, jump hosts, connection names and passwords live only in the machine-local connection files used by `tools/installSandstar.sh`. Those files are git-ignored. Examples below use placeholders such as `<device>` and `<hash>`.
 
@@ -112,6 +112,8 @@ Read the journal soon after the start: it is volatile and holds well under an ho
    - from S-43 on, a stop or restart ends the previous run with `shutdown signal received (SIGTERM)`, `engine stopped … reason="SIGTERM"` and `watchdog: /dev/watchdog closed (magic close)` when `/dev/watchdog` was open. On the first deploy of S-43 the old binary is stopped, so these lines appear from the next restart on. `magic close failed`, `HAL shutdown skipped` or `exiting without waiting for the stuck poll` need a look;
    - with `--cluster` and no mTLS certificates (the packaged unit): `roxWarp: no mTLS configured, cluster listener disabled` and `cluster listener not started`, so port 7443 is not listening (S-36). With certificates expect `starting mTLS listener`; `mTLS config failed` means the certificate files need fixing.
 5. **Warnings:** count ERROR and WARN lines from the start time and compare them with the known types for this device (for example BACnet `comm fault` when a BACnet drop-in is active). Investigate anything new.
+   - Expected from 2.14.0: one `control loop input unusable; holding outputs at their last value` line at start-up for a loop whose setpoint is written by a control component (loops run before components, so the setpoint is not written yet in the first cycle; S-75). The loop runs from the next cycle. The same line later, or for another loop, needs a look.
+   - Expected from 2.14.0: `SOX: channel bridge held` for a SOX component bridged (`ch<NNNN>`, `ChannelRead`) to a channel that is not `ok` at that moment, and `SOX: channel bridge resumed` when the channel is back (S-76). A bridge that stays held means the component is working from an old value: check the channel. `SOX: channel link held` / `SOX: channel link resumed` are the same for a link drawn from a channel component's `out` slot (S-77).
 6. **Data:** `curl -s http://localhost:8085/api/status` and spot-read a few channels with `/api/read`.
 7. **Reload (optional; an unchanged configuration changes nothing):** `sandstar-cli reload` prints `ok` and exits 0. From 2.12.0 the summary is printed on a second line, so the log is only needed for the first item below. In the engine log:
    - `loaded tables count=<n> skipped=0`;
@@ -169,9 +171,15 @@ Rolling back is a write outside the deploy scope and needs its own approval.
 |---|---|
 | `/home/eacio/sandstar/bin/` | `sandstar-engine-server`, `sandstar-cli` |
 | `/home/eacio/sandstar/etc/EacIo/` | Config directory (`--config-dir`) |
-| `/home/eacio/sandstar/etc/config/` | Lookup tables |
+| `/home/eacio/sandstar/etc/config/` | Lookup tables, and the state the server writes: `sox_components.json` (components added over SOX) and `dyn_slots.json` (dynamic tags). See the note below |
 | `/home/eacio/sandstar/etc/init/initialize.sh` | `ExecStartPre` hardware init (conffile) |
 | `/etc/systemd/system/sandstar-engine.service` | Unit (conffile); drop-ins in `sandstar-engine.service.d/` |
 | `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD` | Daily engine log, newest 14 kept |
 | `/var/run/sandstar/sandstar-engine.pid` | PID file |
 | `/tmp/sandstar-engine.sock` | CLI IPC socket (Rust default) |
+
+**The state directory is not the config directory** (decision 2026-12-03, R-19). `--config-dir` names where `database.zinc`, `tables.csv`, `control.toml` and `alerts.json` are read. The two state files do not follow it:
+- `sox_components.json`: `SANDSTAR_SOX_PERSIST_PATH` if set, else `/home/eacio/sandstar/etc/config/sox_components.json` when that directory exists, else the working directory.
+- `dyn_slots.json`: `$SANDSTAR_CONFIG_DIR/dyn_slots.json` if the variable is set, else `/home/eacio/sandstar/etc/config/dyn_slots.json`.
+
+The unit passes `--config-dir` as a flag and sets neither variable, so both files live in `etc/config/`. `SANDSTAR_CONFIG_DIR` is also the environment form of `--config-dir`: setting it in the unit or a drop-in would move where `dyn_slots.json` is looked for and leave the existing file behind. Use the flag. A backup must include `etc/config/`.
