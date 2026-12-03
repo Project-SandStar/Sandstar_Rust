@@ -91,7 +91,7 @@ Key implementation facts (from [ROADMAP_v2.md](ROADMAP_v2.md)):
 - Sedona Str encoding: `u2(size_including_null) + chars + 0x00`
 - DASP ACK piggybacking on response datagrams
 - `sox_components.json` auto-save every 5s
-- Channel-to-logic bridge via "chXXXX" naming (e.g. rename a `ConstFloat` to `ch1713` to proxy live sensor data)
+- Channel-to-logic bridge via "chXXXX" naming (e.g. rename a `ConstFloat` to `ch1713` to proxy live sensor data; the value is copied only while the channel is `ok`, otherwise the component keeps its last value (on `develop` after 2.13.0))
 - 200-message COV burst on subscribe, 50/tick normal rate limit
 
 ### §2.3 Haystack filter improvements (Project A)

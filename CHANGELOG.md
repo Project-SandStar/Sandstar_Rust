@@ -15,9 +15,16 @@ On `develop`, not on the field device.
 
 - **A virtual channel nobody has written reads `Unknown`, not 0.0 `Ok`** (R-50, S-75). A virtual channel has a value only while a level of its priority array holds one. Before any write, and after every level is released (a reload that drops a control output does this), it reads status `Unknown` with `cur` 0.0. It used to read `Ok`, as the C engine does; this is a deliberate difference.
   - REST, `/live` and the CLI show `Unknown` for such a channel, from the moment of the release. SOX has no code for `Unknown` and sends it as fault (1), as it already does for every `Unknown` channel.
-  - Not covered: a SOX logic component bridged to a channel (`ChannelRead`) copies the channel value without its status, for every channel type. It read 0.0 from an unwritten virtual channel before this change and still does.
+  - A SOX logic component bridged to such a channel keeps its last value (next item).
   - A control loop or component that takes such a channel as an input is held until the channel is written, and logs one warning. At start-up a loop whose setpoint is written by a component is held for its first cycle, because loops run before components.
   - A written value of 0.0 still reads `Ok`.
+- **A SOX component bridged to a channel no longer copies from a channel that is not `ok`** (R-64, S-76). The bridge (a component named `ch<NNNN>`, or a `ChannelRead`) copied the channel value whatever its status, so a dropped sensor reached the logic as a reading of 0.0. Now the value is copied only while the channel is `ok` and the value is finite; otherwise the component keeps the value it has.
+  - This applies to every channel type and to every status other than `ok`: fault, down, disabled, stale, unknown.
+  - The log has one `SOX: channel bridge held` warning when a bridge stops copying and one `SOX: channel bridge resumed` line when it copies again.
+  - After a restart the value a held component keeps is the one saved in `sox_components.json`, which can be old. There is no time limit on a hold.
+  - A bridge whose channel does not exist is held and logged the same way.
+  - Not covered: a link drawn from a channel component's own `out` slot to a logic component still carries the value whatever the channel status. A sensor that changes between `ok` and not `ok` logs one line at each change.
+  - Unchanged: the write direction (a bridge named after an output channel writes at level 17), the copy of an output channel's value back to its bridge, and the SOX wire format.
 
 ### Removed
 

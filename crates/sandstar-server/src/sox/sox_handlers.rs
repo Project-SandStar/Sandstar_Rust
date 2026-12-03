@@ -197,6 +197,10 @@ pub struct ComponentTree {
     /// Channel IDs that are output channels (direction = "out"/"AO"/"DO"/"do"/"ao").
     /// Populated at tree build time from ChannelInfo.direction.
     output_channel_ids: HashSet<i32>,
+    /// Bridged components (`ChannelRead`, `ch<NNNN>`) whose channel has no
+    /// usable value right now, with that channel. They keep their last value
+    /// (R-64). Kept only to log the change once, not on every tick.
+    held_bridges: HashSet<(u16, i32)>,
     /// Reverse index: component name → comp_id for O(1) name lookups.
     /// Updated on add, rename, and remove. Used by the channel bridge
     /// ("chXXXX" ConstFloat matching) to avoid O(n) scans.
@@ -233,6 +237,7 @@ impl ComponentTree {
             persist_path: None,
             component_state: HashMap::new(),
             output_channel_ids: HashSet::new(),
+            held_bridges: HashSet::new(),
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
         }
@@ -245,6 +250,7 @@ impl ComponentTree {
             next_id: 0,
             channel_comp_end: CHANNEL_COMP_BASE,
             output_channel_ids: HashSet::new(),
+            held_bridges: HashSet::new(),
             manifest_db,
             user_added_ids: HashSet::new(),
             dirty: false,
@@ -394,6 +400,7 @@ impl ComponentTree {
             }
             self.user_added_ids.remove(id);
             self.component_state.remove(id);
+            self.held_bridges.retain(|(held, _)| held != id);
         }
         for peer in peers {
             if let Some(comp) = self.components.get_mut(&peer) {
@@ -1706,32 +1713,75 @@ impl ComponentTree {
             }
         }
 
-        // INPUT channels: copy sensor value → ConstFloat
+        // INPUT channels: copy sensor value → ConstFloat.
+        //
+        // Only a value the channel vouches for is copied (R-64). A channel
+        // that is not `ok` (fault, down, disabled, stale, unknown) carries
+        // 0.0 or an old reading in `out`; copying it would hand the logic a
+        // measurement that does not exist. The component keeps the value it
+        // has until the channel is `ok` again.
+        let mut live_bridges: HashSet<(u16, i32)> = HashSet::new();
         for (comp_id, channel_id, out_slot_idx) in channel_bridges {
-            let sensor_value = self
-                .components
-                .values()
-                .find(|c| {
-                    self.is_channel_comp(c.comp_id)
-                        && c.slots
-                            .get(2)
-                            .map(|s| s.value == SlotValue::Int(channel_id))
-                            .unwrap_or(false)
-                })
-                .and_then(|c| c.slots.get(6))
-                .map(|s| s.value.clone());
-
-            if let Some(value) = sensor_value {
-                if let Some(comp) = self.components.get_mut(&comp_id) {
-                    if let Some(out_slot) = comp.slots.get_mut(out_slot_idx) {
-                        if out_slot.value != value {
-                            out_slot.value = value;
-                            changed.push(comp_id);
+            let key = (comp_id, channel_id);
+            live_bridges.insert(key);
+            let ch_comp = self.components.values().find(|c| {
+                self.is_channel_comp(c.comp_id)
+                    && c.slots
+                        .get(2)
+                        .map(|s| s.value == SlotValue::Int(channel_id))
+                        .unwrap_or(false)
+            });
+            // `Ok(value)` to copy, `Err(why)` to hold. A channel that does
+            // not exist, and a missing or non-text status, are not `ok`.
+            let usable: Result<SlotValue, String> = match ch_comp {
+                None => Err("no such channel".to_string()),
+                Some(c) => {
+                    let status = match c.slots.get(7).map(|s| &s.value) {
+                        Some(SlotValue::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    match c.slots.get(6).map(|s| &s.value) {
+                        None => Err("no value slot".to_string()),
+                        Some(_) if status_to_int(status) != 0 => Err(format!("status {status:?}")),
+                        Some(SlotValue::Float(v)) if !v.is_finite() => {
+                            Err("value is not finite".to_string())
                         }
+                        Some(SlotValue::Double(v)) if !v.is_finite() => {
+                            Err("value is not finite".to_string())
+                        }
+                        Some(v) => Ok(v.clone()),
+                    }
+                }
+            };
+            let value = match usable {
+                Ok(value) => value,
+                Err(reason) => {
+                    if self.held_bridges.insert(key) {
+                        tracing::warn!(
+                            comp_id,
+                            channel_id,
+                            reason = %reason,
+                            "SOX: channel bridge held: the channel has no usable value, the component keeps its last one"
+                        );
+                    }
+                    continue;
+                }
+            };
+            if self.held_bridges.remove(&key) {
+                tracing::info!(comp_id, channel_id, "SOX: channel bridge resumed");
+            }
+
+            if let Some(comp) = self.components.get_mut(&comp_id) {
+                if let Some(out_slot) = comp.slots.get_mut(out_slot_idx) {
+                    if out_slot.value != value {
+                        out_slot.value = value;
+                        changed.push(comp_id);
                     }
                 }
             }
         }
+        // A component that is no longer a bridge (renamed, removed) is not held.
+        self.held_bridges.retain(|key| live_bridges.contains(key));
 
         // OUTPUT channels: copy ConstFloat value → channel component's out slot
         // (The actual hardware write happens in collect_channel_writes via the engine)
@@ -11702,6 +11752,225 @@ mod tests {
             ),
             other => panic!("expected Float, got {other:?}"),
         }
+    }
+
+    // ---- Sensor bridge and channel status (R-64) ----
+
+    /// One channel (1713) and a user ConstFloat "ch1713" that holds 70.0.
+    fn bridged_tree(channel_value: f32, status: &str) -> ComponentTree {
+        let mut tree = ComponentTree::new();
+        tree.add(make_channel_comp(
+            CHANNEL_COMP_BASE,
+            5,
+            "ch_1713",
+            1713,
+            channel_value,
+        ));
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 1;
+        set_channel(&mut tree, channel_value, status);
+        tree.add(make_source_comp(200, 6, "ch1713", 70.0));
+        tree.user_added_ids.insert(200);
+        tree
+    }
+
+    fn set_channel(tree: &mut ComponentTree, value: f32, status: &str) {
+        let ch = tree.components.get_mut(&CHANNEL_COMP_BASE).unwrap();
+        ch.slots[6].value = SlotValue::Float(value);
+        ch.slots[7].value = SlotValue::Str(status.into());
+    }
+
+    fn bridged_out(tree: &ComponentTree, comp_id: u16, slot: usize) -> f32 {
+        match &tree.get(comp_id).unwrap().slots[slot].value {
+            SlotValue::Float(v) => *v,
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bridge_copies_the_value_of_an_ok_channel() {
+        for status in ["ok", "Ok", "OK"] {
+            let mut tree = bridged_tree(78.0, status);
+            let changed = tree.execute_components();
+            assert_eq!(bridged_out(&tree, 200, 1), 78.0, "status {status}");
+            assert!(changed.contains(&200));
+            assert!(tree.held_bridges.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_bridge_does_not_copy_from_a_channel_that_is_not_ok() {
+        // A broken channel carries 0.0; that is not a measurement.
+        for status in [
+            "Down",
+            "Fault",
+            "Disabled",
+            "Stale",
+            "Unknown",
+            "",
+            "something",
+        ] {
+            let mut tree = bridged_tree(0.0, status);
+            let changed = tree.execute_components();
+            assert_eq!(
+                bridged_out(&tree, 200, 1),
+                70.0,
+                "status {status:?}: the component keeps its value"
+            );
+            assert!(!changed.contains(&200), "status {status:?}");
+            assert!(
+                tree.held_bridges.contains(&(200, 1713)),
+                "status {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bridge_does_not_copy_a_non_finite_value() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut tree = bridged_tree(bad, "ok");
+            let changed = tree.execute_components();
+            assert_eq!(bridged_out(&tree, 200, 1), 70.0);
+            assert!(!changed.contains(&200));
+        }
+    }
+
+    #[test]
+    fn a_held_bridge_copies_again_when_the_channel_recovers() {
+        let mut tree = bridged_tree(78.0, "ok");
+        tree.execute_components();
+        assert_eq!(bridged_out(&tree, 200, 1), 78.0);
+
+        // The sensor drops: the last good value stays.
+        set_channel(&mut tree, 0.0, "Down");
+        tree.execute_components();
+        tree.execute_components();
+        assert_eq!(bridged_out(&tree, 200, 1), 78.0);
+        assert!(tree.held_bridges.contains(&(200, 1713)));
+
+        set_channel(&mut tree, 81.5, "ok");
+        let changed = tree.execute_components();
+        assert_eq!(bridged_out(&tree, 200, 1), 81.5);
+        assert!(changed.contains(&200));
+        assert!(tree.held_bridges.is_empty());
+    }
+
+    #[test]
+    fn a_channel_read_component_follows_the_same_rule() {
+        let mut tree = bridged_tree(78.0, "ok");
+        tree.add(VirtualComponent {
+            comp_id: 201,
+            parent_id: 6,
+            name: "reader".into(),
+            type_name: "EacIo::ChannelRead".into(),
+            kit_id: 1,
+            type_id: 100,
+            children: Vec::new(),
+            slots: vec![
+                VirtualSlot {
+                    name: "meta".into(),
+                    type_id: 1,
+                    flags: SLOT_FLAG_CONFIG,
+                    value: SlotValue::Int(1),
+                },
+                VirtualSlot {
+                    name: "channelId".into(),
+                    type_id: 1,
+                    flags: SLOT_FLAG_CONFIG,
+                    value: SlotValue::Int(1713),
+                },
+                VirtualSlot {
+                    name: "out".into(),
+                    type_id: 4,
+                    flags: SLOT_FLAG_RUNTIME,
+                    value: SlotValue::Float(0.0),
+                },
+            ],
+            links: Vec::new(),
+        });
+
+        tree.execute_components();
+        assert_eq!(bridged_out(&tree, 201, 2), 78.0);
+
+        set_channel(&mut tree, 0.0, "Fault");
+        tree.execute_components();
+        assert_eq!(bridged_out(&tree, 201, 2), 78.0);
+        assert!(tree.held_bridges.contains(&(201, 1713)));
+    }
+
+    #[test]
+    fn a_bridge_to_a_virtual_channel_reads_and_is_guarded() {
+        // A virtual channel has no direction: the bridge reads it.
+        let channels = vec![ChannelInfo {
+            id: 7500,
+            label: "Cooling Setpoint".into(),
+            channel_type: "VirtualAnalog".into(),
+            direction: "None".into(),
+            enabled: true,
+            status: "Ok".into(),
+            cur: 72.0,
+            raw: 72.0,
+        }];
+        let mut tree = ComponentTree::from_channels(&channels);
+        let id = tree.next_comp_id();
+        tree.add(make_source_comp(id, 6, "ch7500", 0.0));
+        tree.user_added_ids.insert(id);
+
+        tree.update_from_channels(&channels);
+        tree.execute_components();
+        assert_eq!(bridged_out(&tree, id, 1), 72.0);
+
+        // Released: the engine reports Unknown and 0.0 (R-50).
+        let released = vec![ChannelInfo {
+            status: "Unknown".into(),
+            cur: 0.0,
+            raw: 0.0,
+            ..channels[0].clone()
+        }];
+        tree.update_from_channels(&released);
+        let changed = tree.execute_components();
+        assert_eq!(bridged_out(&tree, id, 1), 72.0);
+        assert!(!changed.contains(&id));
+        assert!(
+            tree.collect_channel_writes(&changed).is_empty(),
+            "a read bridge writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_bridge_to_a_channel_that_does_not_exist_is_held() {
+        let mut tree = bridged_tree(78.0, "ok");
+        tree.add(make_source_comp(202, 6, "ch9999", 5.0));
+        tree.user_added_ids.insert(202);
+
+        let changed = tree.execute_components();
+        assert_eq!(bridged_out(&tree, 202, 1), 5.0);
+        assert!(!changed.contains(&202));
+        assert!(tree.held_bridges.contains(&(202, 9999)));
+        // The bridge beside it is not affected.
+        assert_eq!(bridged_out(&tree, 200, 1), 78.0);
+    }
+
+    #[test]
+    fn a_held_bridge_renamed_to_another_channel_is_tracked_under_the_new_one() {
+        let mut tree = bridged_tree(0.0, "Down");
+        tree.execute_components();
+        assert!(tree.held_bridges.contains(&(200, 1713)));
+
+        tree.components.get_mut(&200).unwrap().name = "ch1714".into();
+        tree.execute_components();
+        assert!(!tree.held_bridges.contains(&(200, 1713)));
+        assert!(tree.held_bridges.contains(&(200, 1714)));
+    }
+
+    #[test]
+    fn a_removed_bridge_is_no_longer_held() {
+        let mut tree = bridged_tree(0.0, "Down");
+        tree.execute_components();
+        assert!(tree.held_bridges.contains(&(200, 1713)));
+
+        tree.components.get_mut(&200).unwrap().name = "plain".into();
+        tree.execute_components();
+        assert!(tree.held_bridges.is_empty());
     }
 
     // ---- Save/Hibernate invoke tests ----
