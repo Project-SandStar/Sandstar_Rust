@@ -7,9 +7,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
-## [Unreleased]
+## [2.12.0] — 2026-12-03
 
-On `develop`, not on the field device.
+Control reload release: steps S-66 to S-68.
 
 ### Behavior changes (read before upgrading)
 - A reload with a changed `control.toml` no longer resets every loop and component. A loop or component whose name is unique and whose definition is the same as before keeps its state (PID integral, sequencer and timer state, enabled flag); one whose definition changed in any field, or whose name occurs twice, starts fresh and is named in the log (`control definition changed, state starts fresh`). A comment or a new order of the entries therefore resets nothing. The reply says how many kept their state: `control: reloaded <n> loops, <m> components (state kept: <a> loops, <b> components)` (R-29, S-67).
