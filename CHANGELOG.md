@@ -7,6 +7,27 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [2.11.0] — 2026-11-27
+
+Reload and control-loop release: steps S-58 to S-64.
+
+### Behavior changes (read before upgrading)
+- **A sensor channel whose table is not loaded reads as fault.** For analog inputs 1100-1723 the channel number stands for a sensor table. When tables are loaded but that one is not, the channel used to convert without a table and report a good value; it now reads as fault and logs one warning. Unchanged: a set-up with no tables at all (demo, simulator), and a row that gives `low` and `high` itself (R-63, S-60).
+- **A `database.zinc` row can name `thermistor20K4` and `thermistor10K2_wts`.** These two tables were loaded but no channel could use them; a marker with the table's tag now binds it (S-60).
+- **Every reload path reloads `control.toml`, and only when it changed.** `sandstar-cli reload` and `POST /api/reload` used to leave `control.toml` alone; they now reload it like SIGHUP does. On all three paths a `control.toml` with unchanged text no longer rebuilds the control loops, so a reload does not reset PID integrals, sequencer and timer state. A changed file still rebuilds all of them. A `control.toml` that cannot be parsed makes the reload reply an error (tables and channels are reloaded, the loaded loops keep running). When the tables or channels fail to reload, SIGHUP no longer reads `control.toml` (R-29, S-64).
+
+### Fixed
+- A reload of an unchanged configuration no longer reports auto-detected sensor channels as modified (S-59).
+- A SIGHUP that arrives while a poll cycle is running is no longer lost. The log said the reload was deferred, but it never ran; now it runs when the poll returns (R-29, S-63).
+
+### Internal
+- The main event loop and its shutdown steps moved from `main()` to `run_loop.rs`, and are tested there. No behavior change (R-36, R-33, S-61).
+
+### Tests
+- Log capture in unit tests goes through one global subscriber; a log-counting test failed about twice in fifteen runs (S-58).
+
+---
+
 ## [2.10.0] — 2026-11-25
 
 Hardening release: 73 commits since the `v2.9.1` tag (maintenance steps S-5 to S-52). All of them were deployed to the field device as `2.9.0+<git hash>` builds while they were made; this entry gives them a version number. IDs in parentheses refer to the risk register and step log kept with the project notes.
