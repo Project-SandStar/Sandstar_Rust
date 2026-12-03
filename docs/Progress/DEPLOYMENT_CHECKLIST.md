@@ -1,7 +1,7 @@
 # Sandstar Rust — Deploy and Rollback Runbook
 
 **Rewritten:** 2026-11-18. This replaces the 2026-03 checklist, which covered a Linux VM build, a jump-host flow and C side-by-side validation; that version remains in git history.
-**Applies to:** `sandstar` `.deb` 2.9.0 to 2.11.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
+**Applies to:** `sandstar` `.deb` 2.9.0 to 2.13.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
 
 > **No site data in this file.** Host addresses, SSH users and ports, jump hosts, connection names and passwords live only in the machine-local connection files used by `tools/installSandstar.sh`. Those files are git-ignored. Examples below use placeholders such as `<device>` and `<hash>`.
 
@@ -169,9 +169,15 @@ Rolling back is a write outside the deploy scope and needs its own approval.
 |---|---|
 | `/home/eacio/sandstar/bin/` | `sandstar-engine-server`, `sandstar-cli` |
 | `/home/eacio/sandstar/etc/EacIo/` | Config directory (`--config-dir`) |
-| `/home/eacio/sandstar/etc/config/` | Lookup tables |
+| `/home/eacio/sandstar/etc/config/` | Lookup tables, and the state the server writes: `sox_components.json` (components added over SOX) and `dyn_slots.json` (dynamic tags). See the note below |
 | `/home/eacio/sandstar/etc/init/initialize.sh` | `ExecStartPre` hardware init (conffile) |
 | `/etc/systemd/system/sandstar-engine.service` | Unit (conffile); drop-ins in `sandstar-engine.service.d/` |
 | `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD` | Daily engine log, newest 14 kept |
 | `/var/run/sandstar/sandstar-engine.pid` | PID file |
 | `/tmp/sandstar-engine.sock` | CLI IPC socket (Rust default) |
+
+**The state directory is not the config directory** (decision 2026-12-03, R-19). `--config-dir` names where `database.zinc`, `tables.csv`, `control.toml` and `alerts.json` are read. The two state files do not follow it:
+- `sox_components.json`: `SANDSTAR_SOX_PERSIST_PATH` if set, else `/home/eacio/sandstar/etc/config/sox_components.json` when that directory exists, else the working directory.
+- `dyn_slots.json`: `$SANDSTAR_CONFIG_DIR/dyn_slots.json` if the variable is set, else `/home/eacio/sandstar/etc/config/dyn_slots.json`.
+
+The unit passes `--config-dir` as a flag and sets neither variable, so both files live in `etc/config/`. `SANDSTAR_CONFIG_DIR` is also the environment form of `--config-dir`: setting it in the unit or a drop-in would move where `dyn_slots.json` is looked for and leave the existing file behind. Use the flag. A backup must include `etc/config/`.
