@@ -1086,6 +1086,37 @@ mod tests {
         runner
     }
 
+    /// R-30: a loop input that the poll reads is taken from the poll; the
+    /// loop does not read the hardware a second time in the same cycle.
+    #[test]
+    fn a_polled_loop_input_is_taken_from_the_poll() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        fs::write(&path, one_loop_toml(1.0)).unwrap();
+        let mut runner = ControlRunner::load(&path).unwrap();
+        let mut engine = make_engine(&[
+            (4, ChannelDirection::In),
+            (75, ChannelDirection::In),
+            (35, ChannelDirection::Out),
+        ]);
+        engine.polls.add(4).unwrap();
+        seed_hal_value(&engine, 4, 70.0);
+        seed_hal_value(&engine, 75, 77.0);
+        engine.poll_update();
+        let polled = engine.channels.get(4).unwrap().value;
+
+        // The hardware moves on after the poll. A loop that read it again
+        // would leave the new raw value in the channel.
+        seed_hal_value(&engine, 4, 500.0);
+        let t0 = Instant::now();
+        runner.execute(&mut engine, t0);
+        runner.execute(&mut engine, t0 + Duration::from_millis(1000));
+        assert_eq!(engine.channels.get(4).unwrap().value.raw, polled.raw);
+
+        engine.poll_update();
+        assert_ne!(engine.channels.get(4).unwrap().value.raw, polled.raw);
+    }
+
     #[test]
     fn reload_of_the_same_text_keeps_the_loop_state() {
         let dir = TempDir::new().unwrap();
