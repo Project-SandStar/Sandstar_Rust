@@ -7,9 +7,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
-## [Unreleased]
+## [2.13.0] — 2026-12-03
 
-On `develop`, not on the field device.
+Sensor read path: steps S-71 and S-72 (R-30).
 
 ### Behavior changes (read before upgrading)
 - The spike detectors follow a real change of level. Both the `spikeFilter` tag filter and the built-in SDP810 detector (channels 610 to 614) returned the old baseline for every rejected reading and never updated it, so a lasting step beyond the spike ratio (differential pressure when a fan starts, or its drop to zero when the fan stops) left the channel at its old value until the reading came back within the ratio. Now 3 rejected readings in a row that agree with the first of them (same sign and within the detector's ratio of it, or both below 1.0 in magnitude) are taken as the new level: the third is returned and becomes the baseline. A glitch of one or two readings is rejected as before. **A fault that lasts 3 readings is now accepted as a value**, and a real step reaches the output at its third reading (two readings late); on an SDP810 channel that also carries the `spikeFilter` tag the two detectors run one after the other and the step arrives at the fifth reading. A garbage I2C raw reading (bus error) and a non-finite value end the run, so repeated bus errors are not taken for a level; a failed read does not end it. For a polled input the poll is the reading that counts (next item, with its exceptions); a channel that is not polled counts every read (R-30, S-71).

@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.12.0` (`Cargo.toml`, 2026-12-03); `CHANGELOG.md` covers 2.9.0 to 2.12.0. Tag `v2.11.0` (2026-12-03) is on `master`. Earlier tags: `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Current version:** workspace `2.13.0` (`Cargo.toml`, 2026-12-03); `CHANGELOG.md` covers 2.9.0 to 2.13.0. Tag `v2.12.0` (2026-12-03) is on `master`. Earlier tag `v2.11.0` (2026-12-03). Earlier tags: `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
 **Deployed:** one field BeagleBone runs `2.12.0+5a1a4c3` (2026-12-03; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3179 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Workspace:** 7 crates. Tests: 3209 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -291,7 +291,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
   3. `cargo test --workspace --no-fail-fast`
   4. `cargo check -p sandstar-server --no-default-features --features linux-hal,svm`
   5. `docs` reminder (not a gate): lists documents from `tools/docs-map.tsv` whose code paths changed on the branch while the document did not (rule: `.claude/rules/workflow.md` "Doküman disiplini").
-- **Tests:** 3179 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+- **Tests:** 3209 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
 - **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
@@ -373,6 +373,7 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-11-25 | 2.10.0 | Hardening release: version number for S-5 to S-52 (auth layering, input validation, driver recovery, package cleanup); see `CHANGELOG.md` |
 | 2026-11-27 | 2.11.0 | Reload and control loops: a sensor channel without its table reads as fault, every reload path reloads `control.toml` and keeps loop state when the file is unchanged, a SIGHUP during a poll is not lost, event loop moved to `run_loop.rs` (S-58 to S-64); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.11.0+a8e0cd2` |
 | 2026-12-03 | 2.12.0 | Control reload: `sandstar-cli reload` prints the summary, a changed `control.toml` keeps the state of loops and components whose definition did not change, and the priority levels of removed control outputs are released (S-66 to S-68); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.12.0+5a1a4c3` |
+| 2026-12-03 | 2.13.0 | Sensor read path: the spike detectors follow a real change of level after 3 agreeing readings, and a read of a polled hardware input returns the value of its last poll and no longer reads the hardware (R-30; S-71, S-72); see `CHANGELOG.md` |
 
 ---
 
