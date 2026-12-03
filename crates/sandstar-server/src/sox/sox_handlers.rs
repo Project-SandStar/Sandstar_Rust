@@ -314,6 +314,25 @@ enum SavedRef {
     Nothing,
 }
 
+/// Keep the saved file as it is in `<path>.bak`, and the copy that was
+/// there in `<path>.bak.1`. The new copy is complete before an older one is
+/// touched: a copy that fails (disk full, power) leaves both as they were.
+fn keep_copy_of(path: &str) -> std::io::Result<()> {
+    let backup = format!("{path}.bak");
+    let fresh = format!("{backup}.tmp");
+    std::fs::copy(path, &fresh)?;
+    let placed = (|| {
+        if Path::new(&backup).exists() {
+            std::fs::rename(&backup, format!("{backup}.1"))?;
+        }
+        std::fs::rename(&fresh, &backup)
+    })();
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    placed
+}
+
 /// What `reconcile_loaded` hands to the load.
 struct Reconciled {
     outcome: LoadReconcile,
@@ -1285,17 +1304,36 @@ impl ComponentTree {
         // a source by now is dropped, as is one that would close a loop or
         // name a slot that is not there.
         for (link, was_unverified) in returning {
-            let slot_taken = self.components.get(&link.to_comp).is_none_or(|target| {
-                target
-                    .links
+            let slots_exist = match (
+                self.components.get(&link.from_comp),
+                self.components.get(&link.to_comp),
+            ) {
+                (Some(from), Some(to)) => {
+                    self.slot_can_exist(from, link.from_slot)
+                        && self.slot_can_exist(to, link.to_slot)
+                }
+                _ => false,
+            };
+            // Any component's copy counts: a link the file cannot vouch
+            // for has none on its channel end.
+            let slot_taken = self.components.values().any(|comp| {
+                comp.links
                     .iter()
                     .any(|l| l.to_comp == link.to_comp && l.to_slot == link.to_slot && l != &link)
             });
-            if slot_taken {
+            if !slots_exist || slot_taken {
                 outcome.links_dropped += 1;
                 continue;
             }
-            if was_unverified {
+            let on_target = self
+                .components
+                .get(&link.to_comp)
+                .is_some_and(|target| target.links.contains(&link));
+            if was_unverified && !on_target {
+                if self.would_create_cycle(link.from_comp, link.to_comp) {
+                    outcome.links_dropped += 1;
+                    continue;
+                }
                 // As it was before it waited: on its user component only.
                 let on_user: Vec<u16> = [link.from_comp, link.to_comp]
                     .into_iter()
@@ -1333,20 +1371,18 @@ impl ComponentTree {
             // only when something else changes the tree.
             // The copy before this one is kept too (`.bak.1`): two such
             // starts in a row must not leave only the later file.
-            let backup = format!("{path}.bak");
-            if Path::new(&backup).exists() {
-                if let Err(e) = std::fs::rename(&backup, format!("{backup}.1")) {
-                    tracing::warn!(path, error = %e, "SOX: could not keep the earlier copy of the saved components");
+            let copy_kept = match keep_copy_of(&path) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        path,
+                        error = %e,
+                        "SOX: could not keep a copy of the saved components; the file is not rewritten now"
+                    );
+                    false
                 }
-            }
-            match std::fs::copy(&path, &backup) {
-                Ok(_) => self.dirty = true,
-                Err(e) => tracing::warn!(
-                    path,
-                    error = %e,
-                    "SOX: could not keep a copy of the saved components; the file is not rewritten now"
-                ),
-            }
+            };
+            self.dirty |= copy_kept;
             tracing::warn!(
                 path,
                 moved = ?outcome.moved,
@@ -1357,7 +1393,8 @@ impl ComponentTree {
                 record_entries_ignored = outcome.record_entries_ignored,
                 components_dropped = outcome.components_dropped,
                 reparented = outcome.reparented,
-                "SOX: saved components were fitted to the channels of this start; the file as it was is kept as .bak"
+                copy_kept,
+                "SOX: saved components were fitted to the channels of this start"
             );
         }
         if outcome.parked_total > 0 {
@@ -1600,6 +1637,19 @@ impl ComponentTree {
 
         // Links set aside at an earlier load: back if their channel is.
         for waiting in std::mem::take(&mut data.parked_links) {
+            // What a save writes: one end on a channel, the other on a
+            // component of the file. Anything else is not a link that was
+            // set aside, whether its channel is there or not.
+            let one_channel_end = waiting.from_channel.is_some() != waiting.to_channel.is_some();
+            let other_end = if waiting.from_channel.is_some() {
+                waiting.to_comp
+            } else {
+                waiting.from_comp
+            };
+            if !one_channel_end || !ids.contains(&other_end) {
+                out.links_dropped += 1;
+                continue;
+            }
             // `Ok(Some)`: the end is there. `Ok(None)`: its channel is
             // still missing. `Err`: its component is not in the file.
             let end = |comp: u16, channel: Option<u32>| -> Result<Option<u16>, ()> {
@@ -1623,20 +1673,6 @@ impl ComponentTree {
             };
             match (from, to) {
                 (Some(from_comp), Some(to_comp)) => {
-                    // What a save writes: one end on a channel, the other
-                    // on a component of the file. Anything else is not a
-                    // link that was set aside.
-                    let one_channel_end =
-                        waiting.from_channel.is_some() != waiting.to_channel.is_some();
-                    let other_end = if waiting.from_channel.is_some() {
-                        waiting.to_comp
-                    } else {
-                        waiting.from_comp
-                    };
-                    if !one_channel_end || !ids.contains(&other_end) {
-                        out.links_dropped += 1;
-                        continue;
-                    }
                     // Put back by the caller, once the components are in
                     // the tree, under the rules a drawn link meets.
                     returning.push((
@@ -13513,6 +13549,128 @@ mod tests {
         assert!(tree.get(0).unwrap().links.is_empty());
         assert_eq!(tree.get(reader).unwrap().links.len(), 1);
         assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn parked_entries_no_save_writes_are_dropped_while_their_channel_is_missing_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, _) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["parked_links"] = serde_json::json!([
+            // both ends on channels, neither there
+            {"from_comp": 0, "from_slot": 6, "to_comp": 0, "to_slot": 6,
+             "from_channel": 9001, "to_channel": 9002},
+            // a missing channel and a component that is not of the file
+            {"from_comp": 0, "from_slot": 6, "to_comp": CONTROL_FOLDER_COMP_ID, "to_slot": 1,
+             "from_channel": 9001}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_dropped, 2);
+        assert_eq!(tree.last_load().parked_total, 0);
+        tree.save_user_components().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved
+            .get("parked_links")
+            .and_then(|p| p.as_array())
+            .is_none_or(|p| p.is_empty()));
+    }
+
+    #[test]
+    fn a_returning_link_the_file_cannot_vouch_for_meets_the_same_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["parked_links"] = serde_json::json!([
+            // the reader's input has its source already
+            {"from_comp": 0, "from_slot": 7, "to_comp": reader, "to_slot": 1,
+             "from_channel": 1113, "unverified": true},
+            // fine: waits on the writer only, marked
+            {"from_comp": writer, "from_slot": 1, "to_comp": 0, "to_slot": 7,
+             "to_channel": 1113, "unverified": true}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_dropped, 1);
+        assert_eq!(tree.last_load().links_unparked, 1);
+        assert_eq!(tree.last_load().links_unverified, 1);
+        let c1113 = CHANNEL_COMP_BASE + 1;
+        let kept = Link {
+            from_comp: writer,
+            from_slot: 1,
+            to_comp: c1113,
+            to_slot: 7,
+        };
+        assert!(tree.get(writer).unwrap().links.contains(&kept));
+        assert!(!tree.get(c1113).unwrap().links.contains(&kept));
+        assert_eq!(tree.get(reader).unwrap().links.len(), 1);
+    }
+
+    #[test]
+    fn a_returning_link_yields_to_a_marked_link_on_the_same_channel_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // First the marked one, on the writer only; then one that the file
+        // vouches for, onto the same slot of the same channel component.
+        json["parked_links"] = serde_json::json!([
+            {"from_comp": writer, "from_slot": 1, "to_comp": 0, "to_slot": 7,
+             "to_channel": 1113, "unverified": true},
+            {"from_comp": reader, "from_slot": 1, "to_comp": 0, "to_slot": 7,
+             "to_channel": 1113}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_unparked, 1);
+        assert_eq!(tree.last_load().links_dropped, 1);
+        let c1113 = CHANNEL_COMP_BASE + 1;
+        let onto_slot = tree
+            .comp_ids()
+            .into_iter()
+            .flat_map(|id| tree.get(id).unwrap().links.clone())
+            .filter(|l| l.to_comp == c1113 && l.to_slot == 7)
+            .collect::<HashSet<Link>>();
+        assert_eq!(onto_slot.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_made_leaves_the_file_and_the_older_copies_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, _) = save_reader_and_writer(&path);
+        let original = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(format!("{path}.bak"), "older").unwrap();
+        std::fs::write(format!("{path}.bak.1"), "oldest").unwrap();
+        // The copy has nowhere to go.
+        std::fs::create_dir(format!("{path}.bak.tmp")).unwrap();
+
+        // A start without channels would rewrite the file.
+        let mut tree = tree_at(&list[..1], &path);
+        tree.load_user_components().unwrap();
+        assert!(tree.last_load().differs_from_file());
+        assert!(!tree.take_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            "older"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak.1")).unwrap(),
+            "oldest"
+        );
     }
 
     #[test]
