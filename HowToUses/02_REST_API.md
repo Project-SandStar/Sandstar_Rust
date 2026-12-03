@@ -31,6 +31,8 @@ curl http://localhost:8085/api/formats
 # Read channels (with optional filter)
 curl "http://localhost:8085/api/read?filter=point&limit=100"
 curl "http://localhost:8085/api/read?id=1113"
+# A polled channel returns the value of its last poll (at most one poll
+# interval old); only a channel that is not polled is read from the hardware.
 
 # Engine status
 curl http://localhost:8085/api/status

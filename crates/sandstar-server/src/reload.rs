@@ -327,6 +327,13 @@ pub fn reload_config<H: HalRead + HalWrite + HalDiagnostics>(
     .find(|p| p.exists())
     .unwrap_or_else(|| config_dir.to_path_buf());
 
+    // From here on the conversion, the table or the enabled flag of any
+    // channel may change. A value the poll read before that is not the
+    // value of the channel any more: reads go to the hardware until the
+    // next poll (Engine::channel_read). Also when the reload fails half
+    // way; that costs one poll interval of direct reads and nothing else.
+    engine.polls.invalidate_all();
+
     // Loaded on the side: a file that cannot be read must not leave the
     // engine without tables. The previous store is kept until the database
     // step is through, so a failure there can put it back.
@@ -1877,6 +1884,37 @@ mod tests {
         assert_eq!(summary.channels_updated, 0, "{summary}");
         let summary = reload_config(&mut engine, dir.path()).unwrap();
         assert_eq!(summary.channels_updated, 0, "{summary}");
+    }
+
+    /// R-30: a value the poll read before a reload is not served after
+    /// it, because the reload may have changed how the channel converts or
+    /// whether it is enabled. The read goes to the hardware until the next
+    /// poll has read the channel again.
+    #[test]
+    fn a_reload_does_not_leave_the_old_poll_value_to_be_read() {
+        let dir = TempDir::new().unwrap();
+        write_tables(dir.path(), &["thermistor10K2"]);
+        write_sensor_row(dir.path(), "probe");
+        let mut engine = make_engine_with_channel(1113);
+        reload_config(&mut engine, dir.path()).unwrap();
+        assert!(engine.polls.contains(1113), "the row is polled");
+
+        engine.hal.set_analog(0, 0, Ok(1100.0));
+        engine.poll_update();
+        // Served from the poll: the value queued here is not read.
+        engine.hal.set_analog(0, 0, Ok(1500.0));
+        assert_eq!(engine.channel_read(1113).unwrap().raw, 1100.0);
+
+        write_sensor_row(dir.path(), "renamed");
+        reload_config(&mut engine, dir.path()).unwrap();
+        assert!(!engine.polls.get(1113).unwrap().has_value);
+        assert_eq!(engine.channel_read(1113).unwrap().raw, 1500.0);
+
+        // The next poll makes its value the one that is served again.
+        engine.hal.set_analog(0, 0, Ok(1200.0));
+        engine.poll_update();
+        engine.hal.set_analog(0, 0, Ok(900.0));
+        assert_eq!(engine.channel_read(1113).unwrap().raw, 1200.0);
     }
 
     #[test]

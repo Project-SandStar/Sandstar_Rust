@@ -11,9 +11,16 @@ pub const POLL_RETRY_INTERVAL: u32 = 30;
 pub struct PollItem {
     pub channel: ChannelId,
     pub last_value: EngineValue,
+    /// Whether `last_value` is the result of a poll. False until the first
+    /// poll of the channel; `Engine::channel_read` serves `last_value`
+    /// only when this is set.
+    pub has_value: bool,
     /// Consecutive polls with unchanged value (for I2C stuck detection).
     pub unchanged_count: u32,
-    /// Consecutive read failures (for I2C bus reset triggering).
+    /// Polls in a row that returned an error, 0 after a poll that returned
+    /// a value. A channel that is Down or in Fault still returns a value
+    /// (with that status); an error means the channel could not be read
+    /// at all, for example because it is gone.
     pub consecutive_fail_count: u32,
 }
 
@@ -22,6 +29,7 @@ impl PollItem {
         Self {
             channel,
             last_value: EngineValue::default(),
+            has_value: false,
             unchanged_count: 0,
             consecutive_fail_count: 0,
         }
@@ -109,9 +117,10 @@ impl PollStore {
             if changed {
                 item.unchanged_count = 0;
             } else {
-                item.unchanged_count += 1;
+                item.unchanged_count = item.unchanged_count.saturating_add(1);
             }
             item.last_value = *new_value;
+            item.has_value = true;
             item.consecutive_fail_count = 0;
             changed
         } else {
@@ -119,10 +128,22 @@ impl PollStore {
         }
     }
 
+    /// Make every item wait for its next poll before `last_value` is served
+    /// again by `Engine::channel_read`. Called when the configuration of
+    /// the channels may have changed: a value read under the old
+    /// conversion, or the status of a channel that was disabled then, is
+    /// not the value of the channel any more. The values themselves stay,
+    /// for change detection.
+    pub fn invalidate_all(&mut self) {
+        for item in self.items.values_mut() {
+            item.has_value = false;
+        }
+    }
+
     /// Record a read failure for a polled channel.
     pub fn record_failure(&mut self, channel: ChannelId) {
         if let Some(item) = self.items.get_mut(&channel) {
-            item.consecutive_fail_count += 1;
+            item.consecutive_fail_count = item.consecutive_fail_count.saturating_add(1);
         }
     }
 }

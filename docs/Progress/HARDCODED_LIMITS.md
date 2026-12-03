@@ -4,7 +4,7 @@
 >
 > **Moved (same value):**
 > - `MAX_PARSE_DEPTH` → `rest/filter.rs:115`; CORS max-age → `rest/mod.rs:1217` (`with_global_layers`, S-35); `ws.rs` constants → lines 29-33 (S-22).
-> - `CONSECUTIVE_FAIL_THRESHOLD` → `engine.rs:42`. The code comment describes it as the count before the fail counter resets.
+> - `CONSECUTIVE_FAIL_THRESHOLD`: removed in S-72 (2026-12-03). It only reset the poll failure counter and had no other effect.
 > - `ERR_YIELD` / `ERR_RESTART` / `ERR_HIBERNATE` → `sandstar-svm/src/types.rs:72-74`.
 > - `args.rs`: rate limit line 75, port 53, bind 57.
 > - `main.rs`: command channel 439, watch expiry 396. `run_loop.rs` (the event loop, moved out of `main.rs` in S-61): poll result timeout 521, slow-poll warning 320.
@@ -101,7 +101,6 @@ Audited: 2026-03-10
 | `MAX_WHO_LEN` | 16 | `sandstar-engine/src/priority.rs` | 18 | **Keep** — writer identity string cap. Sufficient for identifiers. |
 | `MAX_STAGES` | 16 | `sandstar-engine/src/sequencer.rs` | 8 | **Keep** — max stages in a lead sequencer. 16 matches typical HVAC systems. |
 | `RETRY_COOLDOWN` | 30 polls | `sandstar-engine/src/engine.rs` | 33 | **Document** — polls before retrying a failed channel. |
-| `CONSECUTIVE_FAIL_THRESHOLD` | 5 | `sandstar-engine/src/engine.rs` | 36 | **Document** — consecutive failures before marking channel as errored. |
 | `POLL_RETRY_INTERVAL` | 30 polls | `sandstar-engine/src/poll.rs` | 7 | **Document** — mirrors `RETRY_COOLDOWN`. |
 | `SMOOTH_BUFFER_MAX` | 10 | `sandstar-engine/src/conversion/filters.rs` | 11 | **Keep** — max smoothing window size. Matches C engine. |
 
@@ -112,6 +111,8 @@ Audited: 2026-03-10
 | `I2C_RAW_MAX` | 32,767.0 | `sandstar-engine/src/channel.rs` | 10 | **Keep** — 15-bit I2C ADC range. Hardware constant. |
 | `ZERO_DROP_BASELINE` | 50.0 | `sandstar-engine/src/channel.rs` | 13 | **Document** — threshold for zero-drop detection. |
 | `SDP810_SPIKE_RATIO` | 5.0 | `sandstar-engine/src/channel.rs` | 16 | **Document** — spike rejection ratio for SDP810 sensor. |
+| `SPIKE_CONFIRM_READINGS` | 3 | `sandstar-engine/src/conversion/filters.rs` | 75 | **Document** — rejected readings in a row, agreeing with the first of them, that both spike detectors take for a new level instead of a glitch (R-30, S-71). A `spikeThreshold` that is not a number above 1 leaves only equal readings in agreement. Lower follows a step sooner and lets shorter faults through. |
+| `NEAR_ZERO` | 1.0 | `sandstar-engine/src/conversion/filters.rs` | 79 | **Keep** — below this magnitude two rejected readings agree whatever their ratio. Same band as the zero-drop check. |
 | `DEFAULT_DEAD_BAND` | 5.0 Pa | `sandstar-engine/src/conversion/sdp610.rs` | 20 | **Document** — SDP610 dead band. |
 | `DEFAULT_K_FACTOR` | 14,000.0 | `sandstar-engine/src/conversion/sdp610.rs` | 23 | **Document** — SDP610 flow coefficient. |
 | `DEFAULT_HYST_ON` | 16.0 Pa | `sandstar-engine/src/conversion/sdp610.rs` | 26 | **Document** — SDP610 fan hysteresis on threshold. |
