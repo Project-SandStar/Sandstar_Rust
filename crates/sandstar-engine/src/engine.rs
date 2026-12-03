@@ -38,9 +38,6 @@ const RETRY_COOLDOWN_BASE: u32 = 30;
 /// At 1 Hz this caps at ~300 seconds (5 minutes).
 const RETRY_COOLDOWN_MAX: u32 = 300;
 
-/// Consecutive read failures before resetting the fail counter.
-const CONSECUTIVE_FAIL_THRESHOLD: u32 = 5;
-
 /// Key for I2C backoff state: (device, address).
 type I2cBackoffKey = (u32, u32);
 
@@ -248,7 +245,43 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
     /// 14. Rate limiting
     /// 15. Trigger on zero
     /// 16. Store and return
+    ///
+    /// A polled hardware channel is not read here: after step 2 the value
+    /// of its last poll is returned (see [`Self::polled_value`]). The poll
+    /// reads it through [`Self::channel_read_cached`].
     pub fn channel_read(&mut self, id: ChannelId) -> Result<EngineValue> {
+        self.channel_read_impl(id)
+    }
+
+    /// The value the last poll read for a polled hardware channel, or
+    /// `None` when `channel_read` has to read the channel itself.
+    ///
+    /// The poll is the one reader of a polled channel. A read on demand
+    /// (REST, IPC, a driver, a control loop) that went to the hardware as
+    /// well would put extra samples into the channel's filters (the spike
+    /// run, the smoothing window), advance its retry cooldown and block the
+    /// caller for the time of a bus read (R-30).
+    ///
+    /// `None` for: a channel that is not polled; a virtual channel and an
+    /// output (their value changes with a write, not with the poll; an
+    /// output is read back from the hardware as before); a channel the poll
+    /// has not read yet, or not since the configuration was reloaded; a
+    /// channel whose last poll returned an error instead of a value. A
+    /// channel that is Down or in Fault has a value: the one with that
+    /// status.
+    fn polled_value(&self, id: ChannelId) -> Option<EngineValue> {
+        let item = self.polls.get(id)?;
+        if !item.has_value || item.consecutive_fail_count != 0 {
+            return None;
+        }
+        let ch = self.channels.get(id)?;
+        if ch.channel_type.is_virtual() || ch.direction.is_output() {
+            return None;
+        }
+        Some(item.last_value)
+    }
+
+    fn channel_read_impl(&mut self, id: ChannelId) -> Result<EngineValue> {
         // 1. Lookup channel
         if !self.channels.contains(id) {
             return Err(EngineError::ChannelNotFound(id));
@@ -263,6 +296,11 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             if !ch.enabled {
                 return Ok(EngineValue::with_status(EngineStatus::Disabled));
             }
+        }
+
+        // 2b. A polled hardware channel: the value of the last poll.
+        if let Some(value) = self.polled_value(id) {
+            return Ok(value);
         }
 
         // 3. Failed/retry cooldown
@@ -1012,16 +1050,9 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         for id in polled_ids {
             match self.channel_read_cached(id, &i2c_cache) {
                 Err(_) => {
-                    // 4. On error: record failure, check threshold
+                    // 4. On error: count it. While the count is not 0,
+                    //    channel_read does not serve the last poll value.
                     self.polls.record_failure(id);
-                    if let Some(item) = self.polls.get(id) {
-                        if item.consecutive_fail_count >= CONSECUTIVE_FAIL_THRESHOLD {
-                            // Reset counter after threshold
-                            if let Some(item) = self.polls.get_mut(id) {
-                                item.consecutive_fail_count = 0;
-                            }
-                        }
-                    }
                 }
                 Ok(value) => {
                     // 5. On success: record value, check if changed
@@ -1537,6 +1568,231 @@ mod tests {
         let high = read(3000.0);
         assert!(high > low * 5.0, "low {low}, high {high}");
         assert_eq!(read(3000.0), high);
+    }
+
+    // ── a polled channel is read by the poll alone (R-30, S-72) ──
+
+    /// An engine with analog channel 1100 polled once at `raw`.
+    fn polled_engine(raw: f64) -> Engine<MockHal> {
+        let mut engine = make_engine_with_analog();
+        engine.polls.add(1100).unwrap();
+        engine.hal.set_analog(0, 0, Ok(raw));
+        engine.poll_update();
+        engine
+    }
+
+    #[test]
+    fn a_read_of_a_polled_channel_returns_the_poll_value_and_reads_no_hardware() {
+        let mut engine = polled_engine(1000.0);
+        let polled = engine.polls.get(1100).unwrap().last_value;
+        assert_eq!(polled.raw, 1000.0);
+
+        // The hardware has moved on; a read that went to it would see 3000.
+        engine.hal.set_analog(0, 0, Ok(3000.0));
+        for _ in 0..5 {
+            let value = engine.channel_read(1100).unwrap();
+            assert_eq!(value.status, EngineStatus::Ok);
+            assert_eq!(value.raw, 1000.0);
+            assert_eq!(value.cur, polled.cur);
+        }
+
+        engine.poll_update();
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 3000.0);
+    }
+
+    #[test]
+    fn a_channel_the_poll_has_not_read_yet_is_read_from_the_hardware() {
+        let mut engine = make_engine_with_analog();
+        engine.polls.add(1100).unwrap();
+        engine.hal.set_analog(0, 0, Ok(1000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 1000.0);
+    }
+
+    #[test]
+    fn a_channel_that_is_not_polled_is_read_from_the_hardware_every_time() {
+        let mut engine = make_engine_with_analog();
+        engine.hal.set_analog(0, 0, Ok(1000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 1000.0);
+        engine.hal.set_analog(0, 0, Ok(3000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 3000.0);
+    }
+
+    #[test]
+    fn a_polled_channel_that_is_down_reads_as_down_not_as_its_old_value() {
+        let mut engine = polled_engine(1000.0);
+        engine
+            .hal
+            .set_analog(0, 0, Err(HalError::BusError(0, "gone".into())));
+        engine.poll_update();
+        assert_eq!(
+            engine.polls.get(1100).unwrap().last_value.status,
+            EngineStatus::Down
+        );
+
+        let value = engine.channel_read(1100).unwrap();
+        assert_eq!(value.status, EngineStatus::Down);
+    }
+
+    #[test]
+    fn a_disabled_polled_channel_reads_as_disabled() {
+        let mut engine = polled_engine(1000.0);
+        engine.channels.get_mut(1100).unwrap().enabled = false;
+        assert_eq!(
+            engine.channel_read(1100).unwrap().status,
+            EngineStatus::Disabled
+        );
+    }
+
+    /// While the last poll of the channel returned an error, its old value
+    /// is not served: the read goes the long way and reports what it finds.
+    #[test]
+    fn after_a_poll_error_the_old_poll_value_is_not_served() {
+        let mut engine = polled_engine(1000.0);
+        engine.polls.record_failure(1100);
+        engine.hal.set_analog(0, 0, Ok(3000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 3000.0);
+
+        // Failures are counted, not reset at some threshold: the tenth in a
+        // row is as much a failure as the first.
+        for _ in 0..9 {
+            engine.polls.record_failure(1100);
+        }
+        assert_eq!(engine.polls.get(1100).unwrap().consecutive_fail_count, 10);
+        engine.hal.set_analog(0, 0, Ok(2000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 2000.0);
+    }
+
+    /// A polled virtual channel still shows a write at once, not at the
+    /// next poll.
+    #[test]
+    fn a_polled_virtual_channel_shows_a_write_at_once() {
+        let mut engine = make_engine_with_analog();
+        engine.channels.add(virtual_channel(7500, 1100)).unwrap();
+        engine.polls.add(7500).unwrap();
+        engine
+            .channel_write_level(7500, 8, Some(72.0), "test", 0.0)
+            .unwrap();
+        engine.poll_update();
+        assert_eq!(engine.channel_read(7500).unwrap().cur, 72.0);
+
+        engine
+            .channel_write_level(7500, 8, Some(68.0), "test", 0.0)
+            .unwrap();
+        assert_eq!(engine.channel_read(7500).unwrap().cur, 68.0);
+    }
+
+    /// A polled output is read back from the hardware, as it always was: a
+    /// write shows at once, not at the next poll.
+    #[test]
+    fn a_polled_output_is_read_back_from_the_hardware() {
+        let mut engine = make_engine();
+        let mut ch = analog_channel(1100);
+        ch.direction = ChannelDirection::Out;
+        engine.channels.add(ch).unwrap();
+        engine.polls.add(1100).unwrap();
+        engine.hal.set_analog(0, 0, Ok(1000.0));
+        engine.poll_update();
+
+        engine.hal.set_analog(0, 0, Ok(3000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 3000.0);
+    }
+
+    /// After the poll items were invalidated (a reload), a read goes to the
+    /// hardware until the next poll has read the channel again.
+    #[test]
+    fn an_invalidated_poll_value_is_not_served_until_the_next_poll() {
+        let mut engine = polled_engine(1000.0);
+        engine.polls.invalidate_all();
+        engine.hal.set_analog(0, 0, Ok(3000.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 3000.0);
+
+        engine.hal.set_analog(0, 0, Ok(2000.0));
+        engine.poll_update();
+        engine.hal.set_analog(0, 0, Ok(500.0));
+        assert_eq!(engine.channel_read(1100).unwrap().raw, 2000.0);
+    }
+
+    /// A channel in Fault (a non-finite reading) is served with that
+    /// status, not as Ok.
+    #[test]
+    fn a_polled_channel_in_fault_reads_as_fault() {
+        let mut engine = polled_engine(1000.0);
+        engine.hal.set_analog(0, 0, Ok(f64::NAN));
+        engine.poll_update();
+        assert_eq!(
+            engine.channel_read(1100).unwrap().status,
+            EngineStatus::Fault
+        );
+    }
+
+    /// Reads between two polls do not count as readings of the spike
+    /// filter: a step is followed at its third poll, however often the
+    /// channel is read in between.
+    #[test]
+    fn reads_between_polls_do_not_advance_the_spike_filter() {
+        let mut engine = make_engine();
+        let mut ch = analog_channel(1100);
+        ch.conv.filter_config = Some(FilterConfig {
+            spike_filter: Some(SpikeConfig {
+                threshold: 5.0,
+                startup_discard: 2,
+                reverse_threshold: 10.0,
+            }),
+            ..Default::default()
+        });
+        engine.channels.add(ch).unwrap();
+        engine.polls.add(1100).unwrap();
+
+        engine.hal.set_analog(0, 0, Ok(200.0));
+        for _ in 0..3 {
+            engine.poll_update();
+        }
+        let low = engine.channel_read(1100).unwrap().cur;
+
+        // The step: every hardware read from here on returns 3000.
+        engine.hal.set_analog(0, 0, Ok(3000.0));
+        for poll in 1..=2 {
+            engine.poll_update();
+            for _ in 0..10 {
+                assert_eq!(engine.channel_read(1100).unwrap().cur, low, "poll {poll}");
+            }
+        }
+        engine.poll_update();
+        let high = engine.channel_read(1100).unwrap().cur;
+        assert!(high > low * 5.0, "low {low}, high {high}");
+    }
+
+    /// Nor do they put samples into the smoothing window.
+    #[test]
+    fn reads_between_polls_do_not_advance_the_smoothing_window() {
+        let build = || {
+            let mut engine = make_engine();
+            let mut ch = analog_channel(1100);
+            ch.conv.filter_config = Some(FilterConfig {
+                smoothing: Some(SmoothingConfig {
+                    window: 4,
+                    method: SmoothMethod::Mean,
+                }),
+                ..Default::default()
+            });
+            engine.channels.add(ch).unwrap();
+            engine.polls.add(1100).unwrap();
+            engine
+        };
+        let run = |reads_between: usize| {
+            let mut engine = build();
+            let mut out = Vec::new();
+            for raw in [400.0, 400.0, 2000.0, 2000.0, 2000.0] {
+                engine.hal.set_analog(0, 0, Ok(raw));
+                engine.poll_update();
+                for _ in 0..reads_between {
+                    engine.channel_read(1100).unwrap();
+                }
+                out.push(engine.polls.get(1100).unwrap().last_value.cur);
+            }
+            out
+        };
+        assert_eq!(run(0), run(7));
     }
 
     #[test]

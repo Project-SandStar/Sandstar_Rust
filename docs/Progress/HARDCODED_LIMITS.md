@@ -4,7 +4,7 @@
 >
 > **Moved (same value):**
 > - `MAX_PARSE_DEPTH` → `rest/filter.rs:115`; CORS max-age → `rest/mod.rs:1217` (`with_global_layers`, S-35); `ws.rs` constants → lines 29-33 (S-22).
-> - `CONSECUTIVE_FAIL_THRESHOLD` → `engine.rs:42`. The code comment describes it as the count before the fail counter resets.
+> - `CONSECUTIVE_FAIL_THRESHOLD`: removed in S-72 (2026-12-03). It only reset the poll failure counter and had no other effect.
 > - `ERR_YIELD` / `ERR_RESTART` / `ERR_HIBERNATE` → `sandstar-svm/src/types.rs:72-74`.
 > - `args.rs`: rate limit line 75, port 53, bind 57.
 > - `main.rs`: command channel 439, watch expiry 396. `run_loop.rs` (the event loop, moved out of `main.rs` in S-61): poll result timeout 521, slow-poll warning 320.
@@ -101,7 +101,6 @@ Audited: 2026-03-10
 | `MAX_WHO_LEN` | 16 | `sandstar-engine/src/priority.rs` | 18 | **Keep** — writer identity string cap. Sufficient for identifiers. |
 | `MAX_STAGES` | 16 | `sandstar-engine/src/sequencer.rs` | 8 | **Keep** — max stages in a lead sequencer. 16 matches typical HVAC systems. |
 | `RETRY_COOLDOWN` | 30 polls | `sandstar-engine/src/engine.rs` | 33 | **Document** — polls before retrying a failed channel. |
-| `CONSECUTIVE_FAIL_THRESHOLD` | 5 | `sandstar-engine/src/engine.rs` | 36 | **Document** — consecutive failures before marking channel as errored. |
 | `POLL_RETRY_INTERVAL` | 30 polls | `sandstar-engine/src/poll.rs` | 7 | **Document** — mirrors `RETRY_COOLDOWN`. |
 | `SMOOTH_BUFFER_MAX` | 10 | `sandstar-engine/src/conversion/filters.rs` | 11 | **Keep** — max smoothing window size. Matches C engine. |
 

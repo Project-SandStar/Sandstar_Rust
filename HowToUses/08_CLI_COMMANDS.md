@@ -24,7 +24,8 @@ cargo run -p sandstar-cli -- --json status
 # List all channels
 cargo run -p sandstar-cli -- channels
 
-# Read single channel
+# Read single channel (a polled channel returns the value of its last poll;
+# run "poll" first for a fresh one)
 cargo run -p sandstar-cli -- read 1113
 
 # Write to channel
