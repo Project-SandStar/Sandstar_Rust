@@ -155,8 +155,9 @@ impl Released {
 /// Only a level whose writer is the control runner is released; a level
 /// someone else wrote (SOX writes to level 8 too) is left alone. The writer
 /// is known by name only: a REST or IPC client that writes under the name
-/// of the control runner is taken for it. Releasing does not move an output that has no
-/// other level set: the channel keeps its last value.
+/// of the control runner is taken for it. Releasing does not move a hardware output that
+/// has no other level set: the channel keeps its last value. A virtual
+/// output has no value once released and reads `Unknown` (R-50).
 fn release_orphaned_outputs<H: HalRead + HalWrite + HalDiagnostics>(
     engine: &mut Engine<H>,
     before: &BTreeSet<(u32, u8)>,

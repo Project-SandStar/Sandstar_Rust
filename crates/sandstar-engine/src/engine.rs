@@ -281,6 +281,51 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         Some(item.last_value)
     }
 
+    /// Read a virtual channel. It has no hardware behind it: its value is
+    /// whatever was last written to its priority array.
+    ///
+    /// A channel nobody has written, or whose every level was released,
+    /// has no value. It reads `Unknown` with `cur` and `raw` 0.0, so a
+    /// consumer that asks for an `Ok` value (a control loop, a component)
+    /// does not take the 0.0 for a setpoint or a measurement (R-50). The C
+    /// engine returned `Ok` here; this is a deliberate difference.
+    ///
+    /// The channel's stored value is updated as well: lists and snapshots
+    /// read it without calling this. That is why a release and an expiry
+    /// call this too, and do not leave it to the next read.
+    fn read_virtual(&mut self, id: ChannelId) -> Result<EngineValue> {
+        let ch = self
+            .channels
+            .get_mut(id)
+            .ok_or(EngineError::ChannelNotFound(id))?;
+        let written = ch
+            .priority_array
+            .as_ref()
+            .is_some_and(|pa| pa.effective().0.is_some());
+        if written {
+            ch.value.status = EngineStatus::Ok;
+        } else {
+            ch.value.cur = 0.0;
+            ch.value.raw = 0.0;
+            ch.value.status = EngineStatus::Unknown;
+        }
+        ch.value.flags |= ValueFlags::CUR;
+        Ok(ch.value)
+    }
+
+    /// A virtual channel whose last level was just released or has expired
+    /// has no value from that moment, not from its next read.
+    fn forget_unwritten_virtual(&mut self, id: ChannelId) {
+        let is_virtual = self
+            .channels
+            .get(id)
+            .is_some_and(|ch| ch.channel_type.is_virtual());
+        if is_virtual {
+            // The channel was just looked up; the read cannot fail.
+            let _ = self.read_virtual(id);
+        }
+    }
+
     fn channel_read_impl(&mut self, id: ChannelId) -> Result<EngineValue> {
         // 1. Lookup channel
         if !self.channels.contains(id) {
@@ -311,7 +356,7 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         }
 
         // 4. Snapshot immutable fields
-        let (channel_type, device, address, label, channel_in, pwm_disabled, trigger) = {
+        let (channel_type, device, address, label, pwm_disabled, trigger) = {
             let ch = self
                 .channels
                 .get(id)
@@ -321,49 +366,14 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
                 ch.device,
                 ch.address,
                 ch.label.clone(),
-                ch.channel_in,
                 ch.pwm_disabled,
                 ch.trigger,
             )
         };
 
         // 5. HAL dispatch by channel type
-        // Virtual channels: if written to (priority array has effective value), return that;
-        // otherwise copy from source channel (channel_in linkage).
         if channel_type.is_virtual() {
-            let ch = self
-                .channels
-                .get_mut(id)
-                .ok_or(EngineError::ChannelNotFound(id))?;
-
-            // Check if this virtual channel has been written to via channel_write_level
-            let has_written_value = ch
-                .priority_array
-                .as_ref()
-                .map(|pa| pa.effective().0.is_some())
-                .unwrap_or(false);
-
-            if has_written_value {
-                // Written virtual channel: return the stored value from channel_write
-                ch.value.status = EngineStatus::Ok;
-                ch.value.flags |= ValueFlags::CUR;
-                return Ok(ch.value);
-            }
-
-            // Unwritten virtual channel: copy from source (channel_in linkage)
-            let source_cur = channel_in
-                .and_then(|src_id| self.channels.get(src_id))
-                .map(|src| src.value.cur)
-                .unwrap_or(0.0);
-
-            let ch = self
-                .channels
-                .get_mut(id)
-                .ok_or(EngineError::ChannelNotFound(id))?;
-            ch.value.cur = source_cur;
-            ch.value.status = EngineStatus::Ok;
-            ch.value.flags |= ValueFlags::CUR;
-            return Ok(ch.value);
+            return self.read_virtual(id);
         }
 
         let hal_result: std::result::Result<f64, sandstar_hal::HalError> = match channel_type {
@@ -628,7 +638,9 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
     /// effective value (highest-priority non-null) and writes it to hardware.
     ///
     /// If `value` is None, relinquishes the level. If all 17 levels become
-    /// empty, the channel retains its last written value (no hardware write).
+    /// empty, a hardware output retains its last written value (no hardware
+    /// write); a virtual channel has no value any more and reads `Unknown`
+    /// (see `read_virtual`).
     ///
     /// For virtual channels, the write is stored locally but not propagated
     /// to the source channel. See [`channel_write`] for details.
@@ -702,7 +714,11 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
                 return Err(e);
             }
         }
-        // If no effective value (all levels empty), do NOT write — retain last value.
+        // No effective value (all levels empty): nothing is written. A
+        // hardware output retains its last value; a virtual channel has none.
+        if write_result.effective_value.is_none() {
+            self.forget_unwritten_virtual(id);
+        }
 
         Ok(write_result)
     }
@@ -790,6 +806,8 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
                             "timed write expired but the next effective value could not be written"
                         );
                     }
+                } else {
+                    self.forget_unwritten_virtual(id);
                 }
                 // If no effective value (all expired), retain last hardware value.
             }
@@ -859,7 +877,7 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         }
 
         // 4. Snapshot immutable fields
-        let (channel_type, device, address, label, channel_in, pwm_disabled, trigger) = {
+        let (channel_type, device, address, label, pwm_disabled, trigger) = {
             let ch = self
                 .channels
                 .get(id)
@@ -869,7 +887,6 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
                 ch.device,
                 ch.address,
                 ch.label.clone(),
-                ch.channel_in,
                 ch.pwm_disabled,
                 ch.trigger,
             )
@@ -877,39 +894,7 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
 
         // 5. HAL dispatch — I2C reads use cache, everything else goes direct
         if channel_type.is_virtual() {
-            let ch = self
-                .channels
-                .get_mut(id)
-                .ok_or(EngineError::ChannelNotFound(id))?;
-
-            // Check if this virtual channel has been written to via channel_write_level
-            let has_written_value = ch
-                .priority_array
-                .as_ref()
-                .map(|pa| pa.effective().0.is_some())
-                .unwrap_or(false);
-
-            if has_written_value {
-                // Written virtual channel: return the stored value from channel_write
-                ch.value.status = EngineStatus::Ok;
-                ch.value.flags |= ValueFlags::CUR;
-                return Ok(ch.value);
-            }
-
-            // Unwritten virtual channel: copy from source (channel_in linkage)
-            let source_cur = channel_in
-                .and_then(|src_id| self.channels.get(src_id))
-                .map(|src| src.value.cur)
-                .unwrap_or(0.0);
-
-            let ch = self
-                .channels
-                .get_mut(id)
-                .ok_or(EngineError::ChannelNotFound(id))?;
-            ch.value.cur = source_cur;
-            ch.value.status = EngineStatus::Ok;
-            ch.value.flags |= ValueFlags::CUR;
-            return Ok(ch.value);
+            return self.read_virtual(id);
         }
 
         let hal_result: std::result::Result<f64, HalError> = match channel_type {
@@ -1292,20 +1277,161 @@ mod tests {
         assert_eq!(value.raw, 400.0);
     }
 
+    // The source link is still set by these fixtures (`virtual_channel`);
+    // nothing in production sets it, and a read no longer follows it (R-50).
     #[test]
-    fn test_read_virtual() {
+    fn an_unwritten_virtual_channel_reads_unknown_not_zero_ok() {
         let mut engine = make_engine();
-        // Source channel with a known cur value
         let mut src = analog_channel(1100);
         src.value.cur = 72.5;
         src.value.status = EngineStatus::Ok;
         engine.channels.add(src).unwrap();
-
         engine.channels.add(virtual_channel(3000, 1100)).unwrap();
 
         let value = engine.channel_read(3000).unwrap();
+        assert_eq!(value.status, EngineStatus::Unknown);
+        assert_eq!(value.cur, 0.0);
+    }
+
+    #[test]
+    fn a_written_virtual_channel_reads_ok_with_its_value() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine
+            .channel_write_level(3000, 8, Some(55.0), "test", 0.0)
+            .unwrap();
+
+        let value = engine.channel_read(3000).unwrap();
         assert_eq!(value.status, EngineStatus::Ok);
-        assert_eq!(value.cur, 72.5);
+        assert_eq!(value.cur, 55.0);
+    }
+
+    #[test]
+    fn a_virtual_channel_written_zero_reads_ok() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine
+            .channel_write_level(3000, 8, Some(0.0), "test", 0.0)
+            .unwrap();
+
+        let value = engine.channel_read(3000).unwrap();
+        assert_eq!(value.status, EngineStatus::Ok);
+        assert_eq!(value.cur, 0.0);
+    }
+
+    #[test]
+    fn a_released_virtual_channel_reads_unknown_again() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine
+            .channel_write_level(3000, 8, Some(55.0), "test", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(3000, 8, None, "test", 0.0)
+            .unwrap();
+
+        let value = engine.channel_read(3000).unwrap();
+        assert_eq!(value.status, EngineStatus::Unknown);
+        assert_eq!(value.cur, 0.0, "the released value must not linger");
+        assert_eq!(value.raw, 0.0, "nor its raw value");
+    }
+
+    #[test]
+    fn a_release_clears_the_stored_value_without_waiting_for_a_read() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine
+            .channel_write_level(3000, 8, Some(55.0), "test", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(3000, 8, None, "test", 0.0)
+            .unwrap();
+
+        // Lists and snapshots read the stored value directly.
+        let stored = engine.channels.get(3000).unwrap().value;
+        assert_eq!(stored.status, EngineStatus::Unknown);
+        assert_eq!(stored.cur, 0.0);
+        assert_eq!(stored.raw, 0.0);
+    }
+
+    #[test]
+    fn an_expired_timed_write_leaves_a_virtual_channel_unknown() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine
+            .channel_write_level(3000, 8, Some(55.0), "test", 0.001)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        engine.expire_priority_timers();
+
+        let stored = engine.channels.get(3000).unwrap().value;
+        assert_eq!(stored.status, EngineStatus::Unknown);
+        assert_eq!(stored.cur, 0.0);
+    }
+
+    #[test]
+    fn releasing_a_hardware_output_keeps_its_last_value() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(40)).unwrap();
+        engine
+            .channel_write_level(40, 8, Some(1.0), "test", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(40, 8, None, "test", 0.0)
+            .unwrap();
+
+        let stored = engine.channels.get(40).unwrap().value;
+        assert_eq!(stored.cur, 1.0);
+        assert_ne!(stored.status, EngineStatus::Unknown);
+    }
+
+    #[test]
+    fn a_virtual_channel_with_one_of_two_levels_released_stays_ok() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine
+            .channel_write_level(3000, 8, Some(55.0), "a", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(3000, 16, Some(40.0), "b", 0.0)
+            .unwrap();
+        engine.channel_write_level(3000, 8, None, "a", 0.0).unwrap();
+
+        let value = engine.channel_read(3000).unwrap();
+        assert_eq!(value.status, EngineStatus::Ok);
+        assert_eq!(value.cur, 40.0);
+    }
+
+    #[test]
+    fn the_poll_reads_an_unwritten_virtual_channel_as_unknown_without_a_failure() {
+        let mut engine = make_engine();
+        engine.channels.add(virtual_channel(3000, 1100)).unwrap();
+        engine.polls.add(3000).unwrap();
+
+        engine.poll_update();
+        engine.poll_update();
+
+        let item = engine.polls.get(3000).unwrap();
+        assert_eq!(item.last_value.status, EngineStatus::Unknown);
+        assert_eq!(item.consecutive_fail_count, 0);
+        // The on-demand read agrees with the poll.
+        assert_eq!(
+            engine.channel_read(3000).unwrap().status,
+            EngineStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn a_disabled_virtual_channel_still_reads_disabled() {
+        let mut engine = make_engine();
+        let mut ch = virtual_channel(3000, 1100);
+        ch.enabled = false;
+        engine.channels.add(ch).unwrap();
+
+        assert_eq!(
+            engine.channel_read(3000).unwrap().status,
+            EngineStatus::Disabled
+        );
     }
 
     #[test]

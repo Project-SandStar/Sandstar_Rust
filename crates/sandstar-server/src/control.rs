@@ -2295,6 +2295,79 @@ output_channel = 1
         assert!(runner.held_components.contains(&0), "Down input still held");
     }
 
+    fn add_virtual(engine: &mut Engine<MockHal>, id: u32) {
+        engine
+            .channels
+            .add(Channel::new(
+                id,
+                ChannelType::VirtualAnalog,
+                ChannelDirection::Out,
+                0,
+                0,
+                false,
+                ValueConv::default(),
+                "virtual",
+            ))
+            .unwrap();
+        engine.channels.get_mut(id).unwrap().enabled = true;
+    }
+
+    #[test]
+    fn a_setpoint_nobody_has_written_holds_the_loop() {
+        let mut engine = make_engine(&[(4, ChannelDirection::In), (35, ChannelDirection::Out)]);
+        add_virtual(&mut engine, 7500);
+        seed_hal_value(&engine, 4, 70.0);
+
+        let mut runner = ControlRunner::new();
+        runner.loops.push(single_output_loop(7500));
+        let t0 = Instant::now();
+        runner.execute(&mut engine, t0);
+        runner.execute(&mut engine, t0 + Duration::from_millis(1000));
+        // An unwritten virtual channel reads cur = 0.0; that is not a
+        // setpoint of 0 (R-50).
+        assert_eq!(level8(&engine, 35), None, "no setpoint, no output");
+        assert!(runner.held_loops.contains(&0));
+
+        // The setpoint is written: the loop runs.
+        engine
+            .channel_write_level(7500, 8, Some(72.0), "test", 0.0)
+            .unwrap();
+        runner.execute(&mut engine, t0 + Duration::from_millis(2000));
+        runner.execute(&mut engine, t0 + Duration::from_millis(3000));
+        assert!(level8(&engine, 35).is_some(), "written setpoint must write");
+        assert!(runner.held_loops.is_empty());
+
+        // The setpoint is released: the loop is held again and the output
+        // keeps its last value.
+        let before = level8(&engine, 35);
+        engine
+            .channel_write_level(7500, 8, None, "test", 0.0)
+            .unwrap();
+        runner.execute(&mut engine, t0 + Duration::from_millis(4000));
+        assert!(runner.held_loops.contains(&0));
+        assert_eq!(level8(&engine, 35), before);
+    }
+
+    #[test]
+    fn a_component_input_nobody_has_written_holds_the_output() {
+        let mut engine = make_engine(&[(22, ChannelDirection::Out)]);
+        add_virtual(&mut engine, 8000);
+
+        let mut runner = ControlRunner::new();
+        runner.components.push(thermostat_component(8000));
+        runner.execute(&mut engine, Instant::now());
+        // cur = 0.0 would mean "very cold" and switch the heat on.
+        assert_eq!(level8(&engine, 22), None, "no input, no output");
+        assert!(runner.held_components.contains(&0));
+
+        engine
+            .channel_write_level(8000, 8, Some(60.0), "test", 0.0)
+            .unwrap();
+        runner.execute(&mut engine, Instant::now());
+        assert_eq!(level8(&engine, 22), Some(1.0), "60F: heat on");
+        assert!(runner.held_components.is_empty());
+    }
+
     #[test]
     fn enable_query_still_loads_and_runs() {
         let dir = TempDir::new().unwrap();

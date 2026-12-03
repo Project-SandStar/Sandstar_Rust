@@ -7,6 +7,24 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+On `develop`, not on the field device.
+
+### Behavior changes (read before upgrading)
+
+- **A virtual channel nobody has written reads `Unknown`, not 0.0 `Ok`** (R-50, S-75). A virtual channel has a value only while a level of its priority array holds one. Before any write, and after every level is released (a reload that drops a control output does this), it reads status `Unknown` with `cur` 0.0. It used to read `Ok`, as the C engine does; this is a deliberate difference.
+  - REST, `/live` and the CLI show `Unknown` for such a channel, from the moment of the release. SOX has no code for `Unknown` and sends it as fault (1), as it already does for every `Unknown` channel.
+  - Not covered: a SOX logic component bridged to a channel (`ChannelRead`) copies the channel value without its status, for every channel type. It read 0.0 from an unwritten virtual channel before this change and still does.
+  - A control loop or component that takes such a channel as an input is held until the channel is written, and logs one warning. At start-up a loop whose setpoint is written by a component is held for its first cycle, because loops run before components.
+  - A written value of 0.0 still reads `Ok`.
+
+### Removed
+
+- A read of a virtual channel no longer follows the channel's source link. Nothing in the server ever set that link.
+
+---
+
 ## [2.13.0] — 2026-12-03
 
 Sensor read path: steps S-71 and S-72 (R-30).
