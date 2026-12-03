@@ -201,6 +201,10 @@ pub struct ComponentTree {
     /// usable value right now, with that channel. They keep their last value
     /// (R-64). Kept only to log the change once, not on every tick.
     held_bridges: HashSet<(u16, i32)>,
+    /// Links from a channel component's `out` slot that carry nothing right
+    /// now, for the same reason: (from_comp, to_comp, to_slot). The target
+    /// slot keeps its last value. Kept only to log the change once.
+    held_links: HashSet<(u16, u16, u8)>,
     /// Reverse index: component name → comp_id for O(1) name lookups.
     /// Updated on add, rename, and remove. Used by the channel bridge
     /// ("chXXXX" ConstFloat matching) to avoid O(n) scans.
@@ -238,6 +242,7 @@ impl ComponentTree {
             component_state: HashMap::new(),
             output_channel_ids: HashSet::new(),
             held_bridges: HashSet::new(),
+            held_links: HashSet::new(),
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
         }
@@ -251,6 +256,7 @@ impl ComponentTree {
             channel_comp_end: CHANNEL_COMP_BASE,
             output_channel_ids: HashSet::new(),
             held_bridges: HashSet::new(),
+            held_links: HashSet::new(),
             manifest_db,
             user_added_ids: HashSet::new(),
             dirty: false,
@@ -1111,6 +1117,9 @@ impl ComponentTree {
     pub fn execute_links(&mut self) -> Vec<u16> {
         // Phase 1: collect all transfers (source_value, target_comp, target_slot)
         let mut transfers: Vec<(SlotValue, u16, u8)> = Vec::new();
+        // Links from a channel's `out` slot: carrying a value / held, this call.
+        let mut carrying: HashSet<(u16, u16, u8)> = HashSet::new();
+        let mut held: Vec<((u16, u16, u8), String)> = Vec::new();
         for comp in self.components.values() {
             for link in &comp.links {
                 // Only process each link once: use the copy stored on the target component
@@ -1119,12 +1128,49 @@ impl ComponentTree {
                 }
                 // Read source slot value
                 if let Some(src_comp) = self.components.get(&link.from_comp) {
+                    // A channel's `out` (slot 6) is a measurement only while
+                    // the channel is `ok`. Otherwise the link carries nothing
+                    // and the target keeps the value it has (R-64).
+                    if self.is_channel_comp(link.from_comp) && link.from_slot == 6 {
+                        let key = (link.from_comp, link.to_comp, link.to_slot);
+                        match usable_channel_value(src_comp) {
+                            Ok(value) => {
+                                carrying.insert(key);
+                                transfers.push((value, link.to_comp, link.to_slot));
+                            }
+                            Err(reason) => held.push((key, reason)),
+                        }
+                        continue;
+                    }
                     if let Some(slot) = src_comp.slots.get(link.from_slot as usize) {
                         transfers.push((slot.value.clone(), link.to_comp, link.to_slot));
                     }
                 }
             }
         }
+        // Log each change once. A link that is gone is dropped silently.
+        let mut held_now: HashSet<(u16, u16, u8)> = HashSet::new();
+        for (key, reason) in held {
+            if !self.held_links.contains(&key) {
+                tracing::warn!(
+                    from_comp = key.0,
+                    to_comp = key.1,
+                    to_slot = key.2,
+                    reason = %reason,
+                    "SOX: channel link held: the channel has no usable value, the target keeps its last one"
+                );
+            }
+            held_now.insert(key);
+        }
+        for key in self.held_links.intersection(&carrying) {
+            tracing::info!(
+                from_comp = key.0,
+                to_comp = key.1,
+                to_slot = key.2,
+                "SOX: channel link resumed"
+            );
+        }
+        self.held_links = held_now;
 
         // Phase 2: apply transfers, track which comp_ids changed
         let mut changed_set: HashSet<u16> = HashSet::new();
@@ -1732,26 +1778,10 @@ impl ComponentTree {
                         .unwrap_or(false)
             });
             // `Ok(value)` to copy, `Err(why)` to hold. A channel that does
-            // not exist, and a missing or non-text status, are not `ok`.
+            // not exist is not `ok` either.
             let usable: Result<SlotValue, String> = match ch_comp {
                 None => Err("no such channel".to_string()),
-                Some(c) => {
-                    let status = match c.slots.get(7).map(|s| &s.value) {
-                        Some(SlotValue::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    match c.slots.get(6).map(|s| &s.value) {
-                        None => Err("no value slot".to_string()),
-                        Some(_) if status_to_int(status) != 0 => Err(format!("status {status:?}")),
-                        Some(SlotValue::Float(v)) if !v.is_finite() => {
-                            Err("value is not finite".to_string())
-                        }
-                        Some(SlotValue::Double(v)) if !v.is_finite() => {
-                            Err("value is not finite".to_string())
-                        }
-                        Some(v) => Ok(v.clone()),
-                    }
-                }
+                Some(c) => usable_channel_value(c),
             };
             let value = match usable {
                 Ok(value) => value,
@@ -2042,6 +2072,26 @@ fn channel_slots(ch: &ChannelInfo) -> Vec<VirtualSlot> {
         },
         // query (void, action) — not included, never serialized
     ]
+}
+
+/// The `out` value of a channel component, if the channel vouches for it.
+///
+/// A channel that is not `ok` (fault, down, disabled, stale, unknown)
+/// carries 0.0 or an old reading in `out`. That is not a measurement, so
+/// nothing that feeds logic or an output may take it (R-64). A missing or
+/// non-text status is not `ok`. `Err` says why, for the log.
+fn usable_channel_value(ch: &VirtualComponent) -> Result<SlotValue, String> {
+    let status = match ch.slots.get(7).map(|s| &s.value) {
+        Some(SlotValue::Str(s)) => s.as_str(),
+        _ => "",
+    };
+    match ch.slots.get(6).map(|s| &s.value) {
+        None => Err("no value slot".to_string()),
+        Some(_) if status_to_int(status) != 0 => Err(format!("status {status:?}")),
+        Some(SlotValue::Float(v)) if !v.is_finite() => Err("value is not finite".to_string()),
+        Some(SlotValue::Double(v)) if !v.is_finite() => Err("value is not finite".to_string()),
+        Some(v) => Ok(v.clone()),
+    }
 }
 
 /// Compare two slot vectors for value equality.
@@ -11971,6 +12021,143 @@ mod tests {
         tree.components.get_mut(&200).unwrap().name = "plain".into();
         tree.execute_components();
         assert!(tree.held_bridges.is_empty());
+    }
+
+    // ---- Links from a channel component and channel status (R-64) ----
+
+    /// Channel 1713 wired straight to a logic input: ch.out (6) -> 201.in1 (2),
+    /// which holds 70.0.
+    fn linked_tree(channel_value: f32, status: &str) -> ComponentTree {
+        let mut tree = ComponentTree::new();
+        tree.add(make_channel_comp(
+            CHANNEL_COMP_BASE,
+            5,
+            "ch_1713",
+            1713,
+            channel_value,
+        ));
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 1;
+        set_channel(&mut tree, channel_value, status);
+        tree.add(make_math_comp(201, NO_PARENT, "add", 2, 3));
+        tree.components.get_mut(&201).unwrap().slots[2].value = SlotValue::Float(70.0);
+        assert!(tree.add_link(CHANNEL_COMP_BASE, 6, 201, 2));
+        tree
+    }
+
+    #[test]
+    fn a_link_from_an_ok_channel_carries_its_value() {
+        let mut tree = linked_tree(78.0, "Ok");
+        let changed = tree.execute_links();
+        assert_eq!(bridged_out(&tree, 201, 2), 78.0);
+        assert!(changed.contains(&201));
+        assert!(tree.held_links.is_empty());
+    }
+
+    #[test]
+    fn a_link_from_a_channel_that_is_not_ok_carries_nothing() {
+        for status in [
+            "Down",
+            "Fault",
+            "Disabled",
+            "Stale",
+            "Unknown",
+            "",
+            "something",
+        ] {
+            let mut tree = linked_tree(0.0, status);
+            let changed = tree.execute_links();
+            assert_eq!(bridged_out(&tree, 201, 2), 70.0, "status {status:?}");
+            assert!(!changed.contains(&201), "status {status:?}");
+            assert!(tree.held_links.contains(&(CHANNEL_COMP_BASE, 201, 2)));
+        }
+    }
+
+    #[test]
+    fn a_link_from_a_channel_does_not_carry_a_non_finite_value() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut tree = linked_tree(bad, "ok");
+            let changed = tree.execute_links();
+            assert_eq!(bridged_out(&tree, 201, 2), 70.0);
+            assert!(!changed.contains(&201));
+        }
+    }
+
+    #[test]
+    fn a_held_link_carries_again_when_the_channel_recovers() {
+        let mut tree = linked_tree(78.0, "ok");
+        tree.execute_links();
+        set_channel(&mut tree, 0.0, "Down");
+        tree.execute_links();
+        tree.execute_links();
+        assert_eq!(bridged_out(&tree, 201, 2), 78.0);
+        assert!(tree.held_links.contains(&(CHANNEL_COMP_BASE, 201, 2)));
+
+        set_channel(&mut tree, 81.5, "ok");
+        let changed = tree.execute_links();
+        assert_eq!(bridged_out(&tree, 201, 2), 81.5);
+        assert!(changed.contains(&201));
+        assert!(tree.held_links.is_empty());
+    }
+
+    #[test]
+    fn a_link_from_the_status_slot_of_a_broken_channel_still_carries() {
+        // Only `out` is a measurement; the status itself is always valid.
+        let mut tree = linked_tree(0.0, "Down");
+        tree.add(make_source_comp(202, NO_PARENT, "sink", 0.0));
+        assert!(tree.add_link(CHANNEL_COMP_BASE, 7, 202, 1));
+        tree.execute_links();
+        assert_eq!(
+            tree.get(202).unwrap().slots[1].value,
+            SlotValue::Str("Down".into())
+        );
+    }
+
+    #[test]
+    fn a_removed_link_is_no_longer_held() {
+        let mut tree = linked_tree(0.0, "Down");
+        tree.execute_links();
+        assert!(!tree.held_links.is_empty());
+        tree.remove(201);
+        tree.execute_links();
+        assert!(tree.held_links.is_empty());
+    }
+
+    #[test]
+    fn a_broken_sensor_linked_to_an_output_channel_writes_nothing() {
+        let sensor = |status: &str, cur: f64| ChannelInfo {
+            id: 1113,
+            label: "AI1".into(),
+            channel_type: "analog".into(),
+            direction: "In".into(),
+            enabled: true,
+            status: status.into(),
+            cur,
+            raw: 0.0,
+        };
+        let output = ChannelInfo {
+            id: 360,
+            label: "Digital Output 6".into(),
+            channel_type: "digital".into(),
+            direction: "Out".into(),
+            enabled: true,
+            status: "Ok".into(),
+            cur: 1.0,
+            raw: 1.0,
+        };
+        let channels = vec![sensor("Ok", 1.0), output.clone()];
+        let mut tree = ComponentTree::from_channels(&channels);
+        let (src, dst) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
+        assert!(tree.add_link(src, 6, dst, 6));
+
+        // The sensor drops and reports 0.0. That must not switch the output off.
+        tree.update_from_channels(&[sensor("Down", 0.0), output.clone()]);
+        let changed = tree.execute_links();
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+
+        // Back, with a real 0.0: that is written.
+        tree.update_from_channels(&[sensor("Ok", 0.0), output]);
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 0.0)]);
     }
 
     // ---- Save/Hibernate invoke tests ----

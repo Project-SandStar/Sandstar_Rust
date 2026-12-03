@@ -23,8 +23,13 @@ On `develop`, not on the field device.
   - The log has one `SOX: channel bridge held` warning when a bridge stops copying and one `SOX: channel bridge resumed` line when it copies again.
   - After a restart the value a held component keeps is the one saved in `sox_components.json`, which can be old. There is no time limit on a hold.
   - A bridge whose channel does not exist is held and logged the same way.
-  - Not covered: a link drawn from a channel component's own `out` slot to a logic component still carries the value whatever the channel status. A sensor that changes between `ok` and not `ok` logs one line at each change.
+  - A sensor that changes between `ok` and not `ok` logs one line at each change.
   - Unchanged: the write direction (a bridge named after an output channel writes at level 17), the copy of an output channel's value back to its bridge, and the SOX wire format.
+- **A SOX link drawn from a channel component's `out` slot carries nothing while the channel is not `ok`** (R-64, S-77). The same rule as the bridge above, for a link drawn in the editor from a channel straight to a logic input or to another channel. Before, a dropped sensor linked to an output channel wrote its 0.0 to that output at level 17.
+  - The target slot keeps the value it has. An output that such a link drives keeps the last value written to it; it is not moved to a safe value.
+  - After a restart, a held input that was never fed holds its saved or default value (often 0.0), and the logic computes from it. The same is true of a held bridge.
+  - The log has one `SOX: channel link held` warning and one `SOX: channel link resumed` line per link.
+  - Unchanged: links between logic components, links from a channel's other slots (`curStatus`, `enabled`), and the SOX wire format.
 
 ### Removed
 
