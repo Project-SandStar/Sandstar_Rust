@@ -7,6 +7,16 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+On `develop`, not on the field device.
+
+### Fixed
+
+- **Dynamic tags on a channel's SOX component moved to another channel when the set of channels changed** (R-68, S-83). Tags were saved by component id, and a channel component gets its id anew at every start. `dyn_slots.json` is now `version: 2`: tags of channel components are saved by channel id (`channel_slots`), all others by component id as before. Tags of a channel the engine does not have are kept in the file and come back with the channel; every start logs `dyn_slots: tags wait for channels the engine does not have` until then. `/api/read?filter=` takes a channel's tags from the same binding the component tree uses, so it also agrees with the tree after a reload that added a channel.
+
+  **Read before upgrading.** A version 1 file loads. Tags it has under a channel component's id are taken as the tags of the channel at that id at the first start, with one `dyn_slots: tags on channel components come from a file that did not record their channels` warning; check them. Before the file is first rewritten it is copied to `dyn_slots.json.bak`; without the copy it is not rewritten and the save is tried again. A file that cannot be read still starts the store empty, but is now copied to `dyn_slots.json.corrupt` before anything is written over it. A failed save of the tags is tried again at the next pass instead of waiting for the next change. A version before this one reads a version 2 file but does not see `channel_slots` and drops them at its next save: on a rollback, put the backed-up file back.
+
 ## [2.15.0] — 2026-12-04
 
 ### Fixed

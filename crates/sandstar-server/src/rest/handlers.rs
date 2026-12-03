@@ -112,9 +112,10 @@ pub async fn read(
         let limit = params.limit.unwrap_or(100);
         let expr = super::filter::parse(filter);
 
-        // Dynamic tags hang on the channel's SOX component. Its id comes from
-        // the channel id order, as in the tree, not from the place in this
-        // list, which is in no fixed order (R-66).
+        // Dynamic tags hang on the channel's SOX component. The store knows
+        // which component that is from the tree (R-68). A store no tree was
+        // bound to has tags by component id only; the id is then worked out
+        // from the channel id order, as a tree would give it (R-66).
         let comp_ids = channel_comp_ids(&all);
         let dyn_store_lock = dyn_store_ext
             .as_ref()
@@ -124,9 +125,14 @@ pub async fn read(
             .iter()
             .filter(|ch| match &expr {
                 Ok(f) => {
-                    let tags = comp_ids
-                        .get(&ch.id)
-                        .and_then(|comp_id| dyn_store_lock.as_ref()?.get_all(*comp_id));
+                    let tags = dyn_store_lock.as_ref().and_then(|store| {
+                        store.tags_of_channel(ch.id).or_else(|| {
+                            if store.is_bound() {
+                                return None;
+                            }
+                            store.get_all(*comp_ids.get(&ch.id)?)
+                        })
+                    });
                     super::filter::matches_with_tags(f, ch, tags)
                 }
                 Err(_) => matches_simple(ch, filter),

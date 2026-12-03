@@ -1053,6 +1053,11 @@ impl ComponentTree {
     }
 
     /// Check if a comp_id is a channel-mapped component with a valid manifest schema.
+    /// Channel id → the component that stands for it in this tree.
+    pub fn channel_comps(&self) -> &HashMap<u32, u16> {
+        &self.channel_comp_by_id
+    }
+
     pub fn is_channel_comp(&self, comp_id: u16) -> bool {
         comp_id >= CHANNEL_COMP_BASE && comp_id < self.channel_comp_end
     }
