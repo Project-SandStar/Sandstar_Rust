@@ -7,6 +7,8 @@
 > - **Done differently:** own `DynValue` enum instead of a libhaystack `Dict`; u16 interner ids; JSON file `dyn_slots.json` in the config directory instead of Zinc/MessagePack; routes are `/api/tags/*`, not `/api/dynslots/*`. SOX uses a new readComp `what='d'` instead of virtual slot ids 200-255.
 > - **Not done / open:** `ComponentProxy`; `LearnItem.dynamic_tags` and auto-population from drivers; LoRaWAN driver; ROX/roxWarp propagation; debounced and shutdown saves; a name-collision check against static slots. `/api/tags` PUT/DELETE are behind the auth layer since S-31 (R-2, `e5fec38`).
 >
+> - **Component ids (S-81, 2026-12-04):** tags are stored by component id. A user component that is given another id at load (its saved id is a channel component's now, R-67) keeps its tags (`DynSlotStore::move_components`). Tags on **channel** components do not follow their channel when the set of channels changes; open.
+>
 > **Known inaccuracies in the text below:** `DynSlotStore::set()` does not reject static-slot names; `ComponentProxy` does not exist; persistence is JSON, not `dynslots.zinc`.
 
 ## Document Purpose

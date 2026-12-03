@@ -798,6 +798,39 @@ impl DynSlotStore {
         self.total
     }
 
+    /// Follow components that were given another id (R-67): the tags and
+    /// computed slots under each old id go to the new one. All are taken
+    /// out first, so a new id that is another one's old id is no clash.
+    /// Tags already under a new id stay; the moved ones are dropped then.
+    pub fn move_components(&mut self, moves: &[(u16, u16)]) {
+        let taken: Vec<_> = moves
+            .iter()
+            .map(|(old, new)| (*new, self.slots.remove(old), self.computed.remove(old)))
+            .collect();
+        for (new, tags, computed) in taken {
+            if let Some(tags) = tags {
+                match self.slots.entry(new) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        warn!(
+                            comp_id = new,
+                            "dyn_slots: a moved component's tags are dropped; its new id already has tags"
+                        );
+                        self.total = self.total.saturating_sub(tags.len());
+                        let freed: usize = tags.iter().map(|(k, v)| entry_bytes(k, v)).sum();
+                        self.bytes = self.bytes.saturating_sub(freed);
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(tags);
+                    }
+                }
+                self.dirty = true;
+            }
+            if let Some(computed) = computed {
+                self.computed.entry(new).or_insert(computed);
+            }
+        }
+    }
+
     /// Return and clear the dirty flag.
     pub fn take_dirty(&mut self) -> bool {
         let was = self.dirty;
@@ -1152,6 +1185,41 @@ mod tests {
         assert_eq!(store.get(1, "float"), Some(&DynValue::Float(3.14)));
         assert_eq!(store.get(1, "str"), Some(&DynValue::Str("hello".into())));
         assert_eq!(store.get(1, "ref"), Some(&DynValue::Ref("@p:demo".into())));
+    }
+
+    #[test]
+    fn move_components_carries_tags_to_the_new_id() {
+        let mut store = DynSlotStore::with_defaults();
+        store.set(102, "zone".into(), DynValue::Int(3)).unwrap();
+        store.set(102, "site".into(), DynValue::Marker).unwrap();
+        store.set(103, "floor".into(), DynValue::Int(1)).unwrap();
+        let (total, bytes) = (store.total_count(), store.total_bytes());
+        store.take_dirty();
+
+        // 102 -> 103 and 103 -> 104 in one go: nothing is overwritten.
+        store.move_components(&[(102, 103), (103, 104)]);
+        assert!(store.get_all(102).is_none());
+        assert_eq!(store.get(103, "zone"), Some(&DynValue::Int(3)));
+        assert_eq!(store.tag_count(103), 2);
+        assert_eq!(store.get(104, "floor"), Some(&DynValue::Int(1)));
+        assert_eq!((store.total_count(), store.total_bytes()), (total, bytes));
+        assert!(store.take_dirty());
+
+        // Nothing under the old id: nothing happens.
+        store.move_components(&[(500, 501)]);
+        assert!(!store.take_dirty());
+    }
+
+    #[test]
+    fn move_components_keeps_what_the_new_id_already_has() {
+        let mut store = DynSlotStore::with_defaults();
+        store.set(102, "zone".into(), DynValue::Int(3)).unwrap();
+        store.set(200, "kept".into(), DynValue::Int(9)).unwrap();
+        store.move_components(&[(102, 200)]);
+        assert!(store.get_all(102).is_none());
+        assert_eq!(store.get(200, "kept"), Some(&DynValue::Int(9)));
+        assert_eq!(store.get(200, "zone"), None);
+        assert_eq!(store.total_count(), 1);
     }
 
     #[test]
