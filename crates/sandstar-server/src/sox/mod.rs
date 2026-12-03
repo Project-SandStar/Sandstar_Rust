@@ -173,6 +173,14 @@ async fn run_sox_server(
         *crate::lock::write_or_recover(&shared_tree, "SOX component tree") = initial_tree;
     }
 
+    // Channel writes go through one bounded queue and one writer (R-40).
+    // The tree holds a copy, set after the tree above is in place: dataflow
+    // that `/live` runs outside this loop writes through the same queue
+    // (S-79). Until here the tree has no queue and `/live` writes nothing.
+    let write_queue = write_queue::SoxWriteQueue::spawn(engine_handle.clone());
+    crate::lock::write_or_recover(&shared_tree, "SOX component tree")
+        .set_channel_write_queue(write_queue.clone());
+
     // Load persisted user-added components from disk (survives restarts).
     {
         let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
@@ -210,8 +218,6 @@ async fn run_sox_server(
     cleanup_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut tree_refresh_interval = tokio::time::interval(Duration::from_secs(1));
-    // Channel writes go through one bounded queue and one writer (R-40).
-    let mut write_queue = write_queue::SoxWriteQueue::spawn(engine_handle.clone());
     tree_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Last refresh-failure warning; the refresh runs every second, so further
     // failures within REFRESH_WARN_INTERVAL are logged at debug.

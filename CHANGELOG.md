@@ -7,6 +7,22 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+On `develop`, not on the field device.
+
+### Fixed
+
+- **A value written over `/live` to a component bridged to an output channel reached neither the output nor stayed in the component** (R-65, S-79). The web editor writes over `/live`. After such a write the server ran the logic at once and dropped the list of what had changed, so no engine write was made; on the next refresh the component was set back to the engine's old value. The same write over SOX/DASP worked. Now the `/live` path hands the resulting channel writes to the same write queue the SOX loop uses (level 17, "sox-logic").
+  - This also applies to a link made, or a component added or removed, over `/live` when the change reaches a channel.
+  - Read before upgrading: values written from the editor to such components now move the outputs. Check what those components hold before the upgrade.
+  - A component renamed to `ch<NNNN>` of an output channel, or a link drawn to a channel, over `/live` now writes its current value at once and no longer on the next one-second pass.
+  - Known limit: if the one-second refresh was already reading the engine when the write was queued, the component shows the old value for one pass and then the new one. The write itself is not lost.
+  - Without the SOX server (`--sox` not given) nothing writes logic values to channels, as before.
+  - No route or auth change: `/live` stays behind the upgrade auth gate.
+
+---
+
 ## [2.14.0] — 2026-12-03
 
 A channel without a value is not taken for 0.0: steps S-75, S-76 and S-77 (R-50, R-64).

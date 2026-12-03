@@ -255,10 +255,12 @@ fn handle_live_msg(
     // on the engine list_channels await — relying on the WS path here
     // keeps the editor responsive regardless.
     if matches!(msg_type, 'l' | 'a' | 'd' | 'n' | 'o') {
-        if let Ok(mut tree) = state.tree.write() {
-            let _ = tree.execute_links();
-            let _ = tree.execute_components();
-        }
+        // A change that reaches a channel is written to the engine here;
+        // dropping it would lose the write (R-65). A poisoned lock is
+        // recovered and logged, not skipped: the op above already changed
+        // the tree.
+        crate::lock::write_or_recover(&state.tree, "SOX component tree")
+            .execute_dataflow_and_forward();
     }
 
     Some(render_live_response(msg_type, reply_num, response))
@@ -666,9 +668,9 @@ fn handle_write_slot_live(state: &LiveState, reply_num: u8, msg: &JsonValue) -> 
     // link-propagated + component-recomputed values on the very next
     // COV tick (avoids up-to-1s lag while waiting on the DASP refresh
     // loop). The DASP loop also runs these every second; calling them
-    // here is idempotent.
-    let _ = tree.execute_links();
-    let _ = tree.execute_components();
+    // here is idempotent. A change that reaches a channel is written to
+    // the engine here; dropping it would lose the write (R-65).
+    tree.execute_dataflow_and_forward();
 
     // Fantom response shape: `W` with msgType + replyNum only.
     Some(json!({ "msgType": "W", "replyNum": reply_num }).to_string())
@@ -1305,6 +1307,146 @@ mod flow_tests {
         assert!(is_error(&reply));
         assert_eq!(reply["replyNum"], 17);
         assert!(reply["cause"].as_str().unwrap().contains("compId"));
+    }
+
+    // ── write that reaches a channel (R-65) ────────
+
+    use crate::sox::write_queue::{SoxWriteQueue, WriteJob};
+    use sandstar_ipc::types::ChannelInfo;
+    use tokio::sync::mpsc;
+
+    const CH_OUT: u32 = 360;
+    const CH_IN: u32 = 1113;
+
+    fn channel(id: u32, direction: &str, cur: f64) -> ChannelInfo {
+        ChannelInfo {
+            id,
+            label: format!("ch {id}"),
+            channel_type: "digital".into(),
+            direction: direction.into(),
+            enabled: true,
+            status: "Ok".into(),
+            cur,
+            raw: cur,
+        }
+    }
+
+    fn channels() -> Vec<ChannelInfo> {
+        vec![channel(CH_OUT, "Out", 0.0), channel(CH_IN, "In", 72.5)]
+    }
+
+    /// A tree with an output and an input channel, and one user component
+    /// with the given name. Returns the connection, the component id and
+    /// the receiving end of the write queue (`None`: the tree has no queue).
+    fn bridged_conn(name: &str, with_queue: bool) -> (Conn, u16, Option<mpsc::Receiver<WriteJob>>) {
+        let mut tree = ComponentTree::from_channels(&channels());
+        let id = tree.next_comp_id();
+        tree.add(comp(id, 0, name));
+        tree.mark_user_added(id);
+        let rx = with_queue.then(|| {
+            let (queue, rx) = SoxWriteQueue::for_test(8);
+            tree.set_channel_write_queue(queue);
+            rx
+        });
+        let manifest_db = tree.manifest_db.clone();
+        let conn = Conn {
+            state: LiveState {
+                tree: Arc::new(std::sync::RwLock::new(tree)),
+                manifest_db,
+                dyn_store: None,
+            },
+            subscribed: HashSet::new(),
+            cov_cache: HashMap::new(),
+            tree_cache: HashMap::new(),
+            compact_cov: false,
+        };
+        (conn, id, rx)
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<WriteJob>) -> Vec<WriteJob> {
+        let mut jobs = Vec::new();
+        while let Ok(job) = rx.try_recv() {
+            jobs.push(job);
+        }
+        jobs
+    }
+
+    #[test]
+    fn a_write_to_an_output_bridge_is_queued_for_the_engine() {
+        let (mut conn, id, rx) = bridged_conn("ch360", true);
+        let mut rx = rx.unwrap();
+        let reply = conn.send_json(write_msg(id, S_FLOAT, &1.0f32.to_be_bytes()));
+        assert_eq!(reply["msgType"], "W");
+        assert_eq!(
+            drain(&mut rx),
+            vec![WriteJob {
+                channel: CH_OUT,
+                value: 1.0,
+                level: 17,
+                who: "sox-logic"
+            }]
+        );
+        assert_eq!(conn.slot(id, S_FLOAT), SlotValue::Float(1.0));
+    }
+
+    #[test]
+    fn the_same_value_again_queues_nothing() {
+        let (mut conn, id, rx) = bridged_conn("ch360", true);
+        let mut rx = rx.unwrap();
+        conn.send_json(write_msg(id, S_FLOAT, &1.0f32.to_be_bytes()));
+        drain(&mut rx);
+        conn.send_json(write_msg(id, S_FLOAT, &1.0f32.to_be_bytes()));
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_write_to_an_input_bridge_or_a_plain_component_queues_nothing() {
+        for name in ["ch1113", "plain"] {
+            let (mut conn, id, rx) = bridged_conn(name, true);
+            let mut rx = rx.unwrap();
+            conn.send_json(write_msg(id, S_FLOAT, &5.0f32.to_be_bytes()));
+            assert!(drain(&mut rx).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_write_to_an_output_bridge_is_not_queued() {
+        let (mut conn, id, rx) = bridged_conn("ch360", true);
+        let mut rx = rx.unwrap();
+        for bad in [f32::NAN, f32::INFINITY] {
+            conn.send_json(write_msg(id, S_FLOAT, &bad.to_be_bytes()));
+            assert!(drain(&mut rx).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_channel_made_over_live_is_queued() {
+        let (mut conn, id, rx) = bridged_conn("plain", true);
+        let mut rx = rx.unwrap();
+        conn.send_json(write_msg(id, S_FLOAT, &1.0f32.to_be_bytes()));
+        assert!(drain(&mut rx).is_empty());
+        // plain.val -> channel 360 component, slot 6 (out).
+        let reply = conn.send_json(json!({
+            "msgType": "l", "replyNum": 1, "op": "a",
+            "fromCompId": id, "fromSlotId": S_FLOAT,
+            "toCompId": crate::sox::sox_handlers::CHANNEL_COMP_BASE, "toSlotId": 6
+        }));
+        assert!(!is_error(&reply), "{reply}");
+        let jobs = drain(&mut rx);
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(
+            (jobs[0].channel, jobs[0].value, jobs[0].level),
+            (CH_OUT, 1.0, 17)
+        );
+    }
+
+    #[test]
+    fn without_a_queue_a_write_changes_the_tree_and_nothing_else() {
+        let (mut conn, id, rx) = bridged_conn("ch360", false);
+        assert!(rx.is_none());
+        let reply = conn.send_json(write_msg(id, S_FLOAT, &1.0f32.to_be_bytes()));
+        assert_eq!(reply["msgType"], "W");
+        assert_eq!(conn.slot(id, S_FLOAT), SlotValue::Float(1.0));
     }
 
     // ── write ──────────────────────────────────────

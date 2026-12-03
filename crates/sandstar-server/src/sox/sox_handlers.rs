@@ -205,6 +205,9 @@ pub struct ComponentTree {
     /// now, for the same reason: (from_comp, to_comp, to_slot). The target
     /// slot keeps its last value. Kept only to log the change once.
     held_links: HashSet<(u16, u16, u8)>,
+    /// Where channel writes go when dataflow runs outside the SOX loop
+    /// (`/live`). `None` when no SOX server runs: nothing is written then.
+    channel_write_queue: Option<super::write_queue::SoxWriteQueue>,
     /// Reverse index: component name → comp_id for O(1) name lookups.
     /// Updated on add, rename, and remove. Used by the channel bridge
     /// ("chXXXX" ConstFloat matching) to avoid O(n) scans.
@@ -243,6 +246,7 @@ impl ComponentTree {
             output_channel_ids: HashSet::new(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
+            channel_write_queue: None,
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
         }
@@ -257,6 +261,7 @@ impl ComponentTree {
             output_channel_ids: HashSet::new(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
+            channel_write_queue: None,
             manifest_db,
             user_added_ids: HashSet::new(),
             dirty: false,
@@ -1850,6 +1855,45 @@ impl ComponentTree {
         }
 
         changed
+    }
+
+    /// Give the tree the queue that takes channel writes to the engine.
+    pub fn set_channel_write_queue(&mut self, queue: super::write_queue::SoxWriteQueue) {
+        self.channel_write_queue = Some(queue);
+    }
+
+    /// Run links and components once, and hand the channel writes that
+    /// result to the engine queue. For callers outside the SOX loop.
+    ///
+    /// The SOX loop does the same every second, but only for changes made
+    /// in its own pass. A change made here and not forwarded is lost: the
+    /// next refresh sees the channel component differ from the engine and
+    /// copies the engine's old value back over the bridged component
+    /// (R-65). Writes go at level 17 as "sox-logic", as in the loop.
+    ///
+    /// Returns the number of writes queued.
+    pub fn execute_dataflow_and_forward(&mut self) -> usize {
+        let mut changed = self.execute_links();
+        changed.extend(self.execute_components());
+        let writes = self.collect_channel_writes(&changed);
+        let Some(queue) = &self.channel_write_queue else {
+            return 0;
+        };
+        let mut queued = 0;
+        for (channel_id, value) in writes {
+            if queue.submit(super::write_queue::WriteJob {
+                channel: channel_id,
+                value,
+                level: 17,
+                who: "sox-logic",
+            }) {
+                // Per client message, so not at info: a client could fill
+                // the log. The queue counts and reports what it drops.
+                tracing::debug!(channel_id, value, "SOX: logic→channel write queued (live)");
+                queued += 1;
+            }
+        }
+        queued
     }
 
     /// Collect channel write commands produced by logic→channel dataflow.
