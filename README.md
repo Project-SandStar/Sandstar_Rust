@@ -188,7 +188,7 @@ Built-in, Sedona-free control primitives:
 - **Lead sequencers** with N-stage hysteresis
 - **35 built-in components:** arithmetic (Add, Sub, Mul, Div, Min, Max, Avg), logic (And, Or, Not, Mux), timing (Delay, Ramp, Tpd, Ewma), HVAC (Deadband, Economizer, Tstat), scheduling (WeeklySchedule, HolidaySchedule), constants
 - **TOML configuration** (`control.toml`) with `[[loop]]`, `[[sequencer]]`, `[[component]]` sections
-- **Channel-to-logic bridge** — rename a `ConstFloat` to `"chXXXX"` (e.g. `ch1713`) to proxy live sensor data into the component graph
+- **Channel-to-logic bridge** — rename a `ConstFloat` to `"chXXXX"` (e.g. `ch1713`) to proxy live sensor data into the component graph; the value is copied only while the channel is `ok`, otherwise the component keeps its last value (on `develop` after 2.13.0)
 
 Convert legacy Sedona `.sax` files:
 
