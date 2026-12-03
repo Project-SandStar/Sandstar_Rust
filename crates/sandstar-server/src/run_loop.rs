@@ -1007,10 +1007,13 @@ mod tests {
 
             // IPC: a changed file is loaded; REST then finds it unchanged.
             std::fs::write(&control, control_toml(2.0)).unwrap();
-            assert!(matches!(
-                d.ipc(EngineCommand::ReloadConfig).await,
-                EngineResponse::Ok
-            ));
+            match d.ipc(EngineCommand::ReloadConfig).await {
+                EngineResponse::Done(text) => assert!(
+                    text.ends_with("; control: reloaded 1 loops, 0 components"),
+                    "{text}"
+                ),
+                other => panic!("expected Done, got {other:?}"),
+            }
             let text = d.reload().await.unwrap();
             assert!(text.ends_with("; control: unchanged"), "{text}");
 

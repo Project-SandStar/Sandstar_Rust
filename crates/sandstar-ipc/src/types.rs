@@ -92,6 +92,14 @@ pub enum EngineResponse {
 
     /// Error message.
     Error(String),
+
+    /// Success with a one-line result for the operator (for example the
+    /// reload summary).
+    ///
+    /// Keep this and any later variant at the end: bincode encodes a
+    /// variant by its position, so inserting one earlier would change the
+    /// encoding of every variant after it.
+    Done(String),
 }
 
 /// Summary info for a single channel.

@@ -113,7 +113,7 @@ Read the journal soon after the start: it is volatile and holds well under an ho
    - with `--cluster` and no mTLS certificates (the packaged unit): `roxWarp: no mTLS configured, cluster listener disabled` and `cluster listener not started`, so port 7443 is not listening (S-36). With certificates expect `starting mTLS listener`; `mTLS config failed` means the certificate files need fixing.
 5. **Warnings:** count ERROR and WARN lines from the start time and compare them with the known types for this device (for example BACnet `comm fault` when a BACnet drop-in is active). Investigate anything new.
 6. **Data:** `curl -s http://localhost:8085/api/status` and spot-read a few channels with `/api/read`.
-7. **Reload (optional; an unchanged configuration changes nothing):** `sandstar-cli reload` prints `ok` and exits 0. In the engine log:
+7. **Reload (optional; an unchanged configuration changes nothing):** `sandstar-cli reload` prints `ok` and exits 0. Builds after 2.11.0 print the summary on a second line, so the log is only needed for the first item below. In the engine log:
    - `loaded tables count=<n> skipped=0`;
    - `config reloaded via IPC` with a summary that says `0 modified` for an unchanged configuration (from 2.11.0; 2.10.0 counts the auto-detected sensor channels as modified, 2 on device 1-6);
    - from 2.11.0 the summary ends with what happened to the control loops: `control: unchanged`, `control: reloaded <n> loops, <m> components`, `control: no control file` or `control: disabled`. `control: reloaded` on a file nobody edited needs a look: every loop restarted from its initial state.

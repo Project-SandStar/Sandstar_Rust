@@ -196,7 +196,7 @@ fn execute<H: HalRead + HalWrite + HalDiagnostics>(
                 match reload::reload_all(engine, config_dir, config.read_only, control) {
                     Ok(summary) => {
                         info!(%summary, "config reloaded via IPC");
-                        EngineResponse::Ok
+                        EngineResponse::Done(summary)
                     }
                     Err(e) => EngineResponse::Error(format!("reload failed: {}", e)),
                 }
@@ -701,8 +701,22 @@ mod tests {
             .1
         };
 
-        assert!(matches!(reload(&mut runner), EngineResponse::Ok));
+        // The reply carries the summary, so the CLI can show what happened
+        // to the control loops (S-66).
+        match reload(&mut runner) {
+            EngineResponse::Done(text) => assert!(
+                text.ends_with("; control: reloaded 1 loops, 0 components"),
+                "{text}"
+            ),
+            other => panic!("expected Done, got {other:?}"),
+        }
         assert_eq!(runner.loop_count(), 1);
+        match reload(&mut runner) {
+            EngineResponse::Done(text) => {
+                assert!(text.ends_with("; control: unchanged"), "{text}")
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
 
         std::fs::write(&control, BAD_CONTROL_TOML).unwrap();
         let resp = reload(&mut runner);
