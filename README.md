@@ -2,7 +2,7 @@
 
 Embedded IoT control engine for BeagleBone, replacing a C/C++ system.
 
-**Version:** 2.13.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.13.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,209 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
+**Version:** 2.14.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.13.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,236 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
 
 ## Overview
 
@@ -188,7 +188,7 @@ Built-in, Sedona-free control primitives:
 - **Lead sequencers** with N-stage hysteresis
 - **35 built-in components:** arithmetic (Add, Sub, Mul, Div, Min, Max, Avg), logic (And, Or, Not, Mux), timing (Delay, Ramp, Tpd, Ewma), HVAC (Deadband, Economizer, Tstat), scheduling (WeeklySchedule, HolidaySchedule), constants
 - **TOML configuration** (`control.toml`) with `[[loop]]`, `[[sequencer]]`, `[[component]]` sections
-- **Channel-to-logic bridge** — rename a `ConstFloat` to `"chXXXX"` (e.g. `ch1713`) to proxy live sensor data into the component graph; the value is copied only while the channel is `ok`, otherwise the component keeps its last value (on `develop` after 2.13.0)
+- **Channel-to-logic bridge** — rename a `ConstFloat` to `"chXXXX"` (e.g. `ch1713`) to proxy live sensor data into the component graph; the value is copied only while the channel is `ok`, otherwise the component keeps its last value (from 2.14.0)
 
 Convert legacy Sedona `.sax` files:
 
@@ -264,7 +264,7 @@ cargo test -p sandstar-server
 cargo test -- --ignored
 ```
 
-3,209 tests across the workspace in 2.13.0 (3,179 in 2.12.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
+3,236 tests across the workspace in 2.14.0 (3,209 in 2.13.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
 
 ## Development
 

@@ -7,9 +7,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
-## [Unreleased]
+## [2.14.0] — 2026-12-03
 
-On `develop`, not on the field device.
+A channel without a value is not taken for 0.0: steps S-75, S-76 and S-77 (R-50, R-64).
 
 ### Behavior changes (read before upgrading)
 
