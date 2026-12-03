@@ -5,7 +5,7 @@
 //! against the engine's channel store. Also supports standalone components
 //! (arithmetic, logic, timing, HVAC, scheduling) via `[[component]]` sections.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -220,6 +220,11 @@ pub struct ControlRunner {
     /// that was not loaded from a file. `reload` compares against it.
     source: Option<String>,
 }
+
+/// The name control loops and components write to the priority array under.
+/// A reload releases the levels of removed loops by this name, so it must
+/// stay the only writer that uses it.
+pub const WRITER: &str = "control";
 
 /// What `ControlRunner::reload` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,7 +468,7 @@ impl ControlRunner {
                         channel,
                         ctrl_loop.write_level,
                         Some(value),
-                        "control",
+                        WRITER,
                         0.0,
                     ) {
                         debug!(
@@ -480,7 +485,7 @@ impl ControlRunner {
                     channel,
                     ctrl_loop.write_level,
                     Some(pid_out),
-                    "control",
+                    WRITER,
                     0.0,
                 ) {
                     debug!(
@@ -537,7 +542,7 @@ impl ControlRunner {
                     comp.output_channel,
                     comp.write_level,
                     Some(value),
-                    "control",
+                    WRITER,
                     0.0,
                 ) {
                     debug!(
@@ -587,6 +592,21 @@ impl ControlRunner {
             .filter_map(|i| components.get(i).copied())
             .collect();
         (loops.len(), components.len())
+    }
+
+    /// Every (channel, write level) this runner writes to: each output of
+    /// each loop and the output of each component, enabled or not.
+    pub fn output_slots(&self) -> BTreeSet<(u32, u8)> {
+        let loops = self.loops.iter().flat_map(|l| {
+            l.output_channels
+                .iter()
+                .map(move |&channel| (channel, l.write_level))
+        });
+        let components = self
+            .components
+            .iter()
+            .map(|c| (c.output_channel, c.write_level));
+        loops.chain(components).collect()
     }
 
     /// Number of configured loops.

@@ -12,7 +12,7 @@
 //! unchanged_count, consecutive_fail_count) for unchanged channels, avoiding
 //! disruption to watch subscriptions and poll cycles.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -22,7 +22,7 @@ use sandstar_engine::Engine;
 use sandstar_hal::{HalDiagnostics, HalRead, HalWrite};
 use tracing::{error, info, warn};
 
-use crate::control::{ControlReload, ControlRunner};
+use crate::control::{self, ControlReload, ControlRunner};
 use crate::loader;
 
 /// The control runner a reload may replace, with the settings that decide
@@ -88,6 +88,7 @@ pub fn reload_all<H: HalRead + HalWrite + HalDiagnostics>(
         }
         return Ok(format!("{summary}; control: no control file"));
     }
+    let written_before = control.runner.output_slots();
     match control.runner.reload(&path) {
         Ok(ControlReload::Unchanged) => Ok(format!("{summary}; control: unchanged")),
         Ok(ControlReload::Replaced {
@@ -100,13 +101,130 @@ pub fn reload_all<H: HalRead + HalWrite + HalDiagnostics>(
                 loops,
                 components, kept_loops, kept_components, "control config reloaded"
             );
+            let released =
+                release_orphaned_outputs(engine, &written_before, &control.runner.output_slots());
+            let released = released.reply_suffix();
             Ok(format!(
                 "{summary}; control: reloaded {loops} loops, {components} components \
-                 (state kept: {kept_loops} loops, {kept_components} components)"
+                 (state kept: {kept_loops} loops, {kept_components} components){released}"
             ))
         }
         Err(e) => Err(control_failure(&e, &summary, control.runner)),
     }
+}
+
+/// What `release_orphaned_outputs` did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Released {
+    /// Levels that are free now.
+    released: usize,
+    /// Of those, levels where writing the value of the next level to the
+    /// output failed: the level is free, the output may not have followed.
+    write_failed: usize,
+    /// Levels that are still set although they should have been released.
+    stuck: usize,
+}
+
+impl Released {
+    /// The end of the reload reply; empty when there was nothing to release.
+    /// A level that could not be released is named here, not only in the
+    /// log: the reload itself succeeded, but the output is still pinned.
+    fn reply_suffix(&self) -> String {
+        let mut text = String::new();
+        if self.released > 0 {
+            text.push_str(&format!("; released {} control outputs", self.released));
+            if self.write_failed > 0 {
+                text.push_str(&format!(" ({} output writes failed)", self.write_failed));
+            }
+        }
+        if self.stuck > 0 {
+            text.push_str(&format!(
+                "; could not release {} control outputs",
+                self.stuck
+            ));
+        }
+        text
+    }
+}
+
+/// Release the priority levels that the control runner wrote before a reload
+/// and no longer writes after it (a removed loop or component, a dropped
+/// output channel, another write level). Left in place, such a level would
+/// keep every lower-priority writer off the output until the next restart.
+///
+/// Only a level whose writer is the control runner is released; a level
+/// someone else wrote (SOX writes to level 8 too) is left alone. The writer
+/// is known by name only: a REST or IPC client that writes under the name
+/// of the control runner is taken for it. Releasing does not move an output that has no
+/// other level set: the channel keeps its last value.
+fn release_orphaned_outputs<H: HalRead + HalWrite + HalDiagnostics>(
+    engine: &mut Engine<H>,
+    before: &BTreeSet<(u32, u8)>,
+    after: &BTreeSet<(u32, u8)>,
+) -> Released {
+    // The value and writer at a level, if a value is set there.
+    fn writer_at<H: HalRead + HalWrite + HalDiagnostics>(
+        engine: &Engine<H>,
+        channel: u32,
+        level: u8,
+    ) -> Option<String> {
+        engine
+            .channels
+            .get(channel)
+            .and_then(|ch| ch.priority_array.as_ref())
+            .and_then(|array| array.levels().get(usize::from(level).checked_sub(1)?))
+            .filter(|slot| slot.value.is_some())
+            .map(|slot| slot.who.clone())
+    }
+
+    let mut done = Released::default();
+    for &(channel, level) in before.difference(after) {
+        match writer_at(engine, channel, level).as_deref() {
+            // Never written, or already released.
+            None => {}
+            Some(control::WRITER) => {
+                let result = engine.channel_write_level(channel, level, None, control::WRITER, 0.0);
+                // The engine clears the level before it writes the value of
+                // the next level to hardware, and an error from that write
+                // does not always put the level back. So the array, not the
+                // result, says whether the level is free.
+                let still_set = writer_at(engine, channel, level).is_some();
+                match (still_set, result) {
+                    (false, Ok(_)) => {
+                        info!(
+                            channel,
+                            level, "released the level of a removed control output"
+                        );
+                        done.released += 1;
+                    }
+                    (false, Err(e)) => {
+                        warn!(
+                            channel, level, error = %e,
+                            "released the level of a removed control output, but writing \
+                             the value of the next level to the output failed"
+                        );
+                        done.released += 1;
+                        done.write_failed += 1;
+                    }
+                    (true, result) => {
+                        warn!(
+                            channel, level, error = ?result.err(),
+                            "could not release the level of a removed control output; \
+                             it stays set until it is released by hand or the service restarts"
+                        );
+                        done.stuck += 1;
+                    }
+                }
+            }
+            Some(other) => info!(
+                channel,
+                level,
+                writer = other,
+                "a removed control output has a level written by someone else; left alone"
+            ),
+        }
+    }
+    done
 }
 
 /// The error for a control file that could not be reloaded: the cause, and
@@ -446,6 +564,256 @@ mod reload_all_tests {
             no_control: false,
             path: None,
         }
+    }
+
+    // ── levels of removed control outputs (S-68) ──
+
+    use sandstar_engine::channel::{Channel, ChannelDirection, ChannelType};
+    use sandstar_engine::value::ValueConv;
+
+    fn engine_with_outputs(ids: &[u32]) -> Engine<MockHal> {
+        let mut engine = engine();
+        for &id in ids {
+            let ch = Channel::new(
+                id,
+                ChannelType::Pwm,
+                ChannelDirection::Out,
+                0,
+                id,
+                false,
+                ValueConv::default(),
+                &format!("ch{id}"),
+            );
+            engine.channels.add(ch).unwrap();
+            engine.channels.get_mut(id).unwrap().enabled = true;
+        }
+        engine
+    }
+
+    fn zone(outputs: &str, level: u8) -> String {
+        format!(
+            "[[loop]]\nname = \"zone\"\nfeedback_channel = 4\nsetpoint_channel = 75\n\
+             output_channels = {outputs}\nwrite_level = {level}\n[loop.pid]\nkp = 1.0\n"
+        )
+    }
+
+    const FAN: &str = "[[component]]\nname = \"fan\"\ntype = \"const_float\"\nvalue = 1.0\n\
+                       output_channel = 38\n";
+
+    /// The value and writer at `level` of `channel`, and the effective value.
+    fn slot(engine: &Engine<MockHal>, channel: u32, level: usize) -> (Option<f64>, String) {
+        let array = engine
+            .channels
+            .get(channel)
+            .unwrap()
+            .priority_array
+            .as_ref();
+        array
+            .map(|a| {
+                let l = &a.levels()[level - 1];
+                (l.value, l.who.clone())
+            })
+            .unwrap_or((None, String::new()))
+    }
+
+    fn effective(engine: &Engine<MockHal>, channel: u32) -> Option<f64> {
+        let array = engine
+            .channels
+            .get(channel)
+            .unwrap()
+            .priority_array
+            .as_ref();
+        array.and_then(|a| a.effective().0)
+    }
+
+    /// A config directory with `text` as control.toml, loaded into a runner.
+    fn loaded(text: &str, engine: &mut Engine<MockHal>) -> (TempDir, ControlRunner) {
+        let dir = TempDir::new().unwrap();
+        write_config_dir(dir.path());
+        std::fs::write(dir.path().join("control.toml"), text).unwrap();
+        let mut runner = ControlRunner::new();
+        reload_all(engine, dir.path(), false, Some(&mut target(&mut runner))).unwrap();
+        (dir, runner)
+    }
+
+    fn reload_with(
+        text: &str,
+        dir: &TempDir,
+        engine: &mut Engine<MockHal>,
+        runner: &mut ControlRunner,
+    ) -> Result<String, String> {
+        std::fs::write(dir.path().join("control.toml"), text).unwrap();
+        reload_all(engine, dir.path(), false, Some(&mut target(runner)))
+    }
+
+    fn control_writes(engine: &mut Engine<MockHal>, channel: u32, level: u8, value: f64) {
+        engine
+            .channel_write_level(channel, level, Some(value), control::WRITER, 0.0)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_removed_loop_gives_its_level_back_to_the_writer_below() {
+        let mut engine = engine_with_outputs(&[35, 37, 38]);
+        let (dir, mut runner) = loaded(&format!("{}{FAN}", zone("[35, 37]", 8)), &mut engine);
+        control_writes(&mut engine, 35, 8, 60.0);
+        control_writes(&mut engine, 37, 8, 40.0);
+        control_writes(&mut engine, 38, 8, 1.0);
+        engine
+            .channel_write_level(35, 17, Some(10.0), "logic", 0.0)
+            .unwrap();
+        assert_eq!(effective(&engine, 35), Some(60.0));
+
+        // The loop goes, the component stays.
+        let text = reload_with(FAN, &dir, &mut engine, &mut runner).unwrap();
+        assert!(
+            text.ends_with("(state kept: 0 loops, 1 components); released 2 control outputs"),
+            "{text}"
+        );
+        // 35: the level-17 writer has the output again.
+        assert_eq!(slot(&engine, 35, 8).0, None);
+        assert_eq!(effective(&engine, 35), Some(10.0));
+        // 37: nothing below, so no level is set and nothing new was written.
+        assert_eq!(slot(&engine, 37, 8).0, None);
+        assert_eq!(effective(&engine, 37), None);
+        // 38: still written by the component that is still there.
+        assert_eq!(slot(&engine, 38, 8), (Some(1.0), "control".to_string()));
+    }
+
+    #[test]
+    fn a_dropped_output_or_an_old_write_level_is_released_and_the_rest_is_not() {
+        let mut engine = engine_with_outputs(&[35, 37]);
+        let (dir, mut runner) = loaded(&zone("[35, 37]", 8), &mut engine);
+        control_writes(&mut engine, 35, 8, 60.0);
+        control_writes(&mut engine, 37, 8, 40.0);
+
+        // One output less: only that one is released.
+        let text = reload_with(&zone("[35]", 8), &dir, &mut engine, &mut runner).unwrap();
+        assert!(text.ends_with("; released 1 control outputs"), "{text}");
+        assert_eq!(slot(&engine, 35, 8).0, Some(60.0));
+        assert_eq!(slot(&engine, 37, 8).0, None);
+
+        // Another write level: the old level is released.
+        let text = reload_with(&zone("[35]", 9), &dir, &mut engine, &mut runner).unwrap();
+        assert!(text.ends_with("; released 1 control outputs"), "{text}");
+        assert_eq!(slot(&engine, 35, 8).0, None);
+
+        // A comment: the loop is the same, nothing is released.
+        control_writes(&mut engine, 35, 9, 55.0);
+        let commented = format!("# note\n{}", zone("[35]", 9));
+        let text = reload_with(&commented, &dir, &mut engine, &mut runner).unwrap();
+        assert!(
+            text.ends_with("(state kept: 1 loops, 0 components)"),
+            "{text}"
+        );
+        assert_eq!(slot(&engine, 35, 9).0, Some(55.0));
+    }
+
+    #[test]
+    fn a_level_someone_else_wrote_or_nobody_wrote_is_left_alone() {
+        let mut engine = engine_with_outputs(&[35, 37]);
+        let (dir, mut runner) = loaded(&zone("[35, 37]", 8), &mut engine);
+        // 35: an operator wrote level 8 after the loop did. 37: never written.
+        engine
+            .channel_write_level(35, 8, Some(22.0), "sox", 0.0)
+            .unwrap();
+
+        let text = reload_with(FAN, &dir, &mut engine, &mut runner).unwrap();
+        assert!(
+            text.ends_with("(state kept: 0 loops, 0 components)"),
+            "nothing was released, so the reply does not say so: {text}"
+        );
+        assert_eq!(slot(&engine, 35, 8), (Some(22.0), "sox".to_string()));
+        assert_eq!(slot(&engine, 37, 8).0, None);
+    }
+
+    #[test]
+    fn a_bad_control_file_releases_nothing() {
+        let mut engine = engine_with_outputs(&[35]);
+        let (dir, mut runner) = loaded(&zone("[35]", 8), &mut engine);
+        control_writes(&mut engine, 35, 8, 60.0);
+
+        let err = reload_with(BAD_CONTROL_TOML, &dir, &mut engine, &mut runner).unwrap_err();
+        assert!(err.contains("control config reload failed"), "{err}");
+        assert_eq!(slot(&engine, 35, 8), (Some(60.0), "control".to_string()));
+        assert_eq!(runner.loop_count(), 1);
+    }
+
+    /// On an output type the engine cannot write (it stores the level and
+    /// returns an error), the level is still released and counted.
+    #[test]
+    fn a_level_on_an_output_the_engine_cannot_write_is_released_too() {
+        let mut engine = engine_with_outputs(&[35]);
+        let ch = Channel::new(
+            36,
+            ChannelType::Analog,
+            ChannelDirection::Out,
+            0,
+            36,
+            false,
+            ValueConv::default(),
+            "ch36",
+        );
+        engine.channels.add(ch).unwrap();
+        engine.channels.get_mut(36).unwrap().enabled = true;
+        let (dir, mut runner) = loaded(&zone("[36]", 8), &mut engine);
+        // Level 17 first, then the loop: both writes fail and both are stored.
+        assert!(engine
+            .channel_write_level(36, 17, Some(10.0), "logic", 0.0)
+            .is_err());
+        assert!(engine
+            .channel_write_level(36, 8, Some(60.0), control::WRITER, 0.0)
+            .is_err());
+        assert_eq!(slot(&engine, 36, 8).0, Some(60.0));
+
+        let text = reload_with(FAN, &dir, &mut engine, &mut runner).unwrap();
+        assert!(
+            text.ends_with("; released 1 control outputs (1 output writes failed)"),
+            "{text}"
+        );
+        assert_eq!(slot(&engine, 36, 8).0, None);
+        assert_eq!(effective(&engine, 36), Some(10.0));
+    }
+
+    #[test]
+    fn the_reply_names_levels_that_could_not_be_released() {
+        let suffix = |released, write_failed, stuck| {
+            Released {
+                released,
+                write_failed,
+                stuck,
+            }
+            .reply_suffix()
+        };
+        assert_eq!(suffix(0, 0, 0), "");
+        assert_eq!(suffix(2, 0, 0), "; released 2 control outputs");
+        assert_eq!(
+            suffix(2, 1, 0),
+            "; released 2 control outputs (1 output writes failed)"
+        );
+        assert_eq!(suffix(0, 0, 1), "; could not release 1 control outputs");
+        assert_eq!(
+            suffix(1, 0, 2),
+            "; released 1 control outputs; could not release 2 control outputs"
+        );
+    }
+
+    /// A channel that is gone from the engine, or a slot the new file hands
+    /// to another item, does not make the reload fail.
+    #[test]
+    fn a_missing_channel_and_a_slot_that_changed_hands_are_no_error() {
+        let mut engine = engine_with_outputs(&[38]);
+        // Channel 35 does not exist in this engine.
+        let (dir, mut runner) = loaded(&format!("{}{FAN}", zone("[35]", 8)), &mut engine);
+        control_writes(&mut engine, 38, 8, 1.0);
+
+        // "fan" is replaced by a loop that writes the same channel and level.
+        let text = reload_with(&zone("[38]", 8), &dir, &mut engine, &mut runner).unwrap();
+        assert!(
+            text.ends_with("(state kept: 0 loops, 0 components)"),
+            "{text}"
+        );
+        assert_eq!(slot(&engine, 38, 8).0, Some(1.0));
     }
 
     #[test]
