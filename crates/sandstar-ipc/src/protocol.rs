@@ -287,6 +287,33 @@ mod tests {
         }
     }
 
+    /// `Done` was appended to the enum (S-66). The variants before it keep
+    /// their position, so a client and a server built from different
+    /// versions still agree on them.
+    #[test]
+    fn done_round_trips_and_older_variants_keep_their_encoding() {
+        use crate::types::EngineResponse;
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &EngineResponse::Done("3 tables".into())).unwrap();
+        let back: EngineResponse = read_frame(&mut Cursor::new(&buf)).unwrap().unwrap();
+        assert!(matches!(back, EngineResponse::Done(ref m) if m == "3 tables"));
+
+        // Variant index is a u32 LE; a String is a u64 LE length and bytes.
+        assert_eq!(
+            bincode::serialize(&EngineResponse::Ok).unwrap(),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            bincode::serialize(&EngineResponse::Error("x".into())).unwrap(),
+            [9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'x']
+        );
+        assert_eq!(
+            bincode::serialize(&EngineResponse::Done("x".into())).unwrap(),
+            [10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'x']
+        );
+    }
+
     #[test]
     fn test_frame_all_response_variants() {
         use crate::types::{
