@@ -20,6 +20,15 @@ On `develop`, not on the field device.
   - Known limit: if the one-second refresh was already reading the engine when the write was queued, the component shows the old value for one pass and then the new one. The write itself is not lost.
   - Without the SOX server (`--sox` not given) nothing writes logic values to channels, as before.
   - No route or auth change: `/live` stays behind the upgrade auth gate.
+- **A SOX channel component could come to stand for another channel, and a logic write could go to that other channel** (R-66, S-80). Each engine channel has a component in the SOX tree. The tree matched components to channels by their place in the engine's channel list. That list is in no fixed order, and a reload that adds or removes a virtual channel changes it, while the tree is built once at start. After such a reload a component took the slots of another channel; a link drawn to it then read the other channel, or wrote to it at level 17. Now a channel is found by its id.
+  - Channel components are numbered in channel id order. They used to be numbered in an order that changed with every start, so a saved link to a channel component could point at another channel after a restart. With the same set of channels the numbers now stay the same.
+  - A channel that a reload removes keeps its component, which reads `Unknown` and keeps its last value. Bridges and links hold on it (as for any channel that is not `ok`) and nothing is written through it. A write from a SOX client to that component is not sent either. The log has one `SOX: channels are no longer in the engine` warning naming them, and `SOX: channels are back in the engine` if they return.
+  - A channel that a reload adds gets its component at the next start, as before; the log has one `SOX: channels have no component` line.
+  - Whether a channel is an output is taken from every refresh, not only from the list at start.
+  - A SOX write counts as a channel write only for a channel component; a user component with a high id that carries a channel number is no longer taken for one.
+  - `GET /api/read?filter=…` looked up the dynamic tags of a channel by its place in the list as well; it now uses the same numbering as the tree.
+  - Read before upgrading: the component ids of the channel components change once with this version. A saved link to or from a channel component should be checked after the upgrade. Bridges by name (`ch<NNNN>`) and `ChannelRead` are not affected.
+  - Known limit: links are still saved by component id. If a channel is added and the server restarted, the components after it move up by one and a saved link to one of them points at its neighbour.
 
 ---
 

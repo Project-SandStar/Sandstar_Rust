@@ -195,8 +195,20 @@ pub struct ComponentTree {
     /// Per-component execution state for stateful components (timers, counters, ramps).
     component_state: HashMap<u16, ComponentState>,
     /// Channel IDs that are output channels (direction = "out"/"AO"/"DO"/"do"/"ao").
-    /// Populated at tree build time from ChannelInfo.direction.
+    /// Taken from ChannelInfo.direction at tree build time and on every
+    /// refresh (`update_from_channels`).
     output_channel_ids: HashSet<i32>,
+    /// Channel id → the component that stands for it (R-66). The engine
+    /// lists channels in no particular order and a reload can add or remove
+    /// one, so a channel is found by its id, never by its place in the list.
+    channel_comp_by_id: HashMap<u32, u16>,
+    /// Channels that have a component but were absent from the last
+    /// refresh (removed by a reload). Their component reads `Unknown` and a
+    /// write that reaches it is not sent. Also the "warned once" record.
+    missing_channels: HashSet<u32>,
+    /// Channels seen in a refresh that have no component (added by a
+    /// reload after the tree was built); logged once each.
+    unmapped_channels: HashSet<u32>,
     /// Bridged components (`ChannelRead`, `ch<NNNN>`) whose channel has no
     /// usable value right now, with that channel. They keep their last value
     /// (R-64). Kept only to log the change once, not on every tick.
@@ -244,6 +256,9 @@ impl ComponentTree {
             persist_path: None,
             component_state: HashMap::new(),
             output_channel_ids: HashSet::new(),
+            channel_comp_by_id: HashMap::new(),
+            missing_channels: HashSet::new(),
+            unmapped_channels: HashSet::new(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
             channel_write_queue: None,
@@ -259,6 +274,9 @@ impl ComponentTree {
             next_id: 0,
             channel_comp_end: CHANNEL_COMP_BASE,
             output_channel_ids: HashSet::new(),
+            channel_comp_by_id: HashMap::new(),
+            missing_channels: HashSet::new(),
+            unmapped_channels: HashSet::new(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
             channel_write_queue: None,
@@ -832,10 +850,17 @@ impl ComponentTree {
             links: Vec::new(),
         });
 
-        // Map each channel to a component under io (compId = 100 + index)
+        // Map each channel to a component under io (compId = 100 + index).
+        // The list is put in channel id order first: the engine's order is
+        // that of a hash map and differs from one process to the next, and
+        // links are saved by component id (R-66).
+        let mut ordered: Vec<&ChannelInfo> = channels.iter().collect();
+        ordered.sort_by_key(|ch| ch.id);
+        ordered.dedup_by_key(|ch| ch.id);
         // Auto-layout: grid of 6 columns, spaced 30 units apart
-        for (i, ch) in channels.iter().enumerate() {
+        for (i, ch) in ordered.iter().copied().enumerate() {
             let comp_id = CHANNEL_COMP_BASE + i as u16;
+            tree.channel_comp_by_id.insert(ch.id, comp_id);
             let col = (i % 6) as u8;
             let row = (i / 6) as u8;
             let x = 2 + col * 30; // grid x position
@@ -854,15 +879,10 @@ impl ComponentTree {
         }
 
         // Record the upper bound of channel comp_ids
-        tree.channel_comp_end = CHANNEL_COMP_BASE + channels.len() as u16;
+        tree.channel_comp_end = CHANNEL_COMP_BASE + ordered.len() as u16;
 
         // Record which channel IDs are outputs so the bridge can detect them at runtime.
-        for ch in channels {
-            let d = ch.direction.to_lowercase();
-            if d == "out" || d == "ao" || d == "do" {
-                tree.output_channel_ids.insert(ch.id as i32);
-            }
-        }
+        tree.output_channel_ids = output_channel_ids_of(channels);
 
         tree
     }
@@ -1062,8 +1082,27 @@ impl ComponentTree {
         // Track output channel value changes so we can sync them to ConstFloat bridges.
         let mut output_ch_values: Vec<(i32, SlotValue)> = Vec::new();
 
-        for (i, ch) in channels.iter().enumerate() {
-            let comp_id = CHANNEL_COMP_BASE + i as u16;
+        // Directions can change with a reload; a channel that left the list
+        // is no output either.
+        self.output_channel_ids = output_channel_ids_of(channels);
+
+        // Logged once per refresh, not once per channel: an engine that
+        // answers with an empty list would otherwise write a line for each.
+        let (mut new_unmapped, mut back, mut left): (Vec<u32>, Vec<u32>, Vec<u32>) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let mut seen: HashSet<u32> = HashSet::with_capacity(channels.len());
+        for ch in channels {
+            seen.insert(ch.id);
+            // By channel id, never by place in the list (R-66).
+            let Some(&comp_id) = self.channel_comp_by_id.get(&ch.id) else {
+                if self.unmapped_channels.insert(ch.id) {
+                    new_unmapped.push(ch.id);
+                }
+                continue;
+            };
+            if self.missing_channels.remove(&ch.id) {
+                back.push(ch.id);
+            }
             if let Some(comp) = self.components.get_mut(&comp_id) {
                 let mut new_slots = channel_slots(ch);
                 // Preserve existing meta value (contains canvas position coordinates)
@@ -1086,6 +1125,57 @@ impl ComponentTree {
                     changed.push(comp_id);
                 }
             }
+        }
+
+        self.unmapped_channels.retain(|id| seen.contains(id));
+
+        // A channel that left the list (removed by a reload) keeps its
+        // component, so links to it stay, but the component no longer
+        // vouches for a value: it reads `Unknown`, which the bridges and
+        // links hold on (R-64), and nothing is written through it.
+        let gone: Vec<(u32, u16)> = self
+            .channel_comp_by_id
+            .iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .map(|(id, comp_id)| (*id, *comp_id))
+            .collect();
+        for (channel_id, comp_id) in gone {
+            if self.missing_channels.insert(channel_id) {
+                left.push(channel_id);
+            }
+            if let Some(status) = self
+                .components
+                .get_mut(&comp_id)
+                .and_then(|comp| comp.slots.get_mut(7))
+            {
+                let unknown = SlotValue::Str("Unknown".into());
+                if status.value != unknown {
+                    status.value = unknown;
+                    changed.push(comp_id);
+                }
+            }
+        }
+
+        if !left.is_empty() {
+            tracing::warn!(
+                count = left.len(),
+                channels = %id_sample(&mut left),
+                "SOX: channels are no longer in the engine; their components read Unknown and are not written"
+            );
+        }
+        if !back.is_empty() {
+            tracing::info!(
+                count = back.len(),
+                channels = %id_sample(&mut back),
+                "SOX: channels are back in the engine"
+            );
+        }
+        if !new_unmapped.is_empty() {
+            tracing::info!(
+                count = new_unmapped.len(),
+                channels = %id_sample(&mut new_unmapped),
+                "SOX: channels have no component; they get one at the next start"
+            );
         }
 
         // Sync output channel values → ConstFloat bridges ("chXXXX" components).
@@ -1937,6 +2027,10 @@ impl ComponentTree {
             if !has_link_to_out && !is_output {
                 continue;
             }
+            // The engine no longer has this channel (R-66).
+            if self.missing_channels.contains(&channel_id) {
+                continue;
+            }
             // Read the current "out" slot value (slot 6).
             let value = match comp.slots.get(6) {
                 Some(slot) => match &slot.value {
@@ -2045,6 +2139,51 @@ fn channel_type_name(direction: &str) -> String {
 /// Meta bit layout: bits 0-3 = security, bits 16-23 = x, bits 24-31 = y
 fn encode_meta_with_pos(x: u8, y: u8) -> i32 {
     0x01 | ((x as i32) << 16) | ((y as i32) << 24)
+}
+
+/// The first few ids of a list, in order, for a log line.
+fn id_sample(ids: &mut [u32]) -> String {
+    const SHOWN: usize = 8;
+    ids.sort_unstable();
+    let mut text = ids
+        .iter()
+        .take(SHOWN)
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if ids.len() > SHOWN {
+        text.push_str(",...");
+    }
+    text
+}
+
+/// The component id each channel gets in a tree built from `channels`:
+/// channel id order, from `CHANNEL_COMP_BASE` (R-66). For callers that have
+/// the channel list but not the tree. It matches the tree only while the
+/// engine has the channels the tree was built from.
+pub fn channel_comp_ids(channels: &[ChannelInfo]) -> HashMap<u32, u16> {
+    let mut ids: Vec<u32> = channels.iter().map(|ch| ch.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            let offset = u16::try_from(i).ok()?;
+            Some((id, CHANNEL_COMP_BASE.checked_add(offset)?))
+        })
+        .collect()
+}
+
+/// Ids of the channels whose direction makes them outputs.
+fn output_channel_ids_of(channels: &[ChannelInfo]) -> HashSet<i32> {
+    channels
+        .iter()
+        .filter(|ch| {
+            let d = ch.direction.to_lowercase();
+            d == "out" || d == "ao" || d == "do"
+        })
+        .map(|ch| ch.id as i32)
+        .collect()
 }
 
 fn channel_slots_with_pos(ch: &ChannelInfo, x: u8, y: u8) -> Vec<VirtualSlot> {
@@ -6449,10 +6588,10 @@ impl WriteRequest {
     /// If this write targets a channel-mapped component, return the
     /// engine channel ID and the float value to write.
     ///
-    /// Channel components have comp_id >= CHANNEL_COMP_BASE.
-    /// Slot 6 ("out") is the primary writable output.
+    /// Only a channel component counts, and only while the engine has its
+    /// channel. Slot 6 ("out") is the primary writable output.
     pub fn to_channel_write(&self, tree: &ComponentTree) -> Option<(u32, f64)> {
-        if self.comp_id < CHANNEL_COMP_BASE {
+        if !tree.is_channel_comp(self.comp_id) {
             return None;
         }
         // Only slot 6 ("out") is writable for channel components.
@@ -6465,6 +6604,16 @@ impl WriteRequest {
             SlotValue::Int(id) => *id as u32,
             _ => return None,
         };
+        // Removed by a reload (R-66): the write would wait for a channel
+        // of that id to come back.
+        if tree.missing_channels.contains(&channel_id) {
+            tracing::warn!(
+                comp_id = self.comp_id,
+                channel_id,
+                "SOX: write to a channel that is no longer in the engine; not sent"
+            );
+            return None;
+        }
         let value = match &self.value {
             SlotValue::Float(v) => *v as f64,
             SlotValue::Double(v) => *v,
@@ -12190,7 +12339,8 @@ mod tests {
         };
         let channels = vec![sensor("Ok", 1.0), output.clone()];
         let mut tree = ComponentTree::from_channels(&channels);
-        let (src, dst) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
+        // Components are in channel id order: 360, then 1113.
+        let (dst, src) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
         assert!(tree.add_link(src, 6, dst, 6));
 
         // The sensor drops and reports 0.0. That must not switch the output off.
@@ -12202,6 +12352,264 @@ mod tests {
         tree.update_from_channels(&[sensor("Ok", 0.0), output]);
         let changed = tree.execute_links();
         assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 0.0)]);
+    }
+
+    // ---- a channel is found by its id, not by its place in the list (R-66) ----
+
+    fn chan(id: u32, direction: &str, cur: f64) -> ChannelInfo {
+        ChannelInfo {
+            id,
+            label: format!("ch {id}"),
+            channel_type: "analog".into(),
+            direction: direction.into(),
+            enabled: true,
+            status: "Ok".into(),
+            cur,
+            raw: 0.0,
+        }
+    }
+
+    /// (channel id, out, status) of a channel component.
+    fn chan_comp(tree: &ComponentTree, comp_id: u16) -> (SlotValue, SlotValue, SlotValue) {
+        let s = &tree.get(comp_id).expect("channel component").slots;
+        (s[2].value.clone(), s[6].value.clone(), s[7].value.clone())
+    }
+
+    #[test]
+    fn components_are_numbered_in_channel_id_order_whatever_the_list_order() {
+        let a = ComponentTree::from_channels(&[
+            chan(2100, "In", 3.0),
+            chan(1113, "In", 1.0),
+            chan(1713, "In", 2.0),
+        ]);
+        let b = ComponentTree::from_channels(&[
+            chan(1713, "In", 2.0),
+            chan(2100, "In", 3.0),
+            chan(1113, "In", 1.0),
+        ]);
+        for (i, id) in [1113, 1713, 2100].into_iter().enumerate() {
+            let comp_id = CHANNEL_COMP_BASE + i as u16;
+            assert_eq!(chan_comp(&a, comp_id).0, SlotValue::Int(id));
+            assert_eq!(chan_comp(&b, comp_id).0, SlotValue::Int(id));
+            assert_eq!(a.get(comp_id).unwrap().name, format!("ch_{id}"));
+        }
+        assert_eq!(a.channel_comp_end, CHANNEL_COMP_BASE + 3);
+    }
+
+    #[test]
+    fn a_refresh_in_another_order_updates_each_channel_s_own_component() {
+        let mut tree = ComponentTree::from_channels(&[
+            chan(1113, "In", 1.0),
+            chan(1713, "In", 2.0),
+            chan(2100, "In", 3.0),
+        ]);
+        tree.update_from_channels(&[
+            chan(2100, "In", 30.0),
+            chan(1113, "In", 10.0),
+            chan(1713, "In", 20.0),
+        ]);
+        let expect = [(1113, 10.0), (1713, 20.0), (2100, 30.0)];
+        for (i, (id, cur)) in expect.into_iter().enumerate() {
+            let (ch, out, _) = chan_comp(&tree, CHANNEL_COMP_BASE + i as u16);
+            assert_eq!(ch, SlotValue::Int(id));
+            assert_eq!(out, SlotValue::Float(cur));
+        }
+    }
+
+    #[test]
+    fn a_channel_leaving_the_list_does_not_move_the_others_or_their_writes() {
+        let list = vec![
+            chan(1113, "In", 1.0),
+            chan(1713, "In", 2.0),
+            chan(2100, "In", 3.0),
+        ];
+        let mut tree = ComponentTree::from_channels(&list);
+        let (c1113, c1713, c2100) = (
+            CHANNEL_COMP_BASE,
+            CHANNEL_COMP_BASE + 1,
+            CHANNEL_COMP_BASE + 2,
+        );
+        tree.add(make_source_comp(200, 6, "const", 55.0));
+        assert!(tree.add_link(200, 1, c1713, 6));
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(1713, 55.0)]);
+
+        // A reload removes 1113; the engine lists the two that are left.
+        let changed = tree.update_from_channels(&list[1..]);
+        assert!(changed.contains(&c1113));
+        assert_eq!(chan_comp(&tree, c1713).0, SlotValue::Int(1713));
+        assert_eq!(chan_comp(&tree, c2100).0, SlotValue::Int(2100));
+        assert_eq!(chan_comp(&tree, c2100).1, SlotValue::Float(3.0));
+        // The one that left keeps its id and value but vouches for nothing.
+        let (ch, out, status) = chan_comp(&tree, c1113);
+        assert_eq!(ch, SlotValue::Int(1113));
+        assert_eq!(out, SlotValue::Float(1.0));
+        assert_eq!(status, SlotValue::Str("Unknown".into()));
+
+        // The link still writes its own channel, and only that one.
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(1713, 55.0)]);
+
+        // The one that left is reported once, not on every refresh.
+        assert!(!tree.update_from_channels(&list[1..]).contains(&c1113));
+    }
+
+    #[test]
+    fn a_channel_that_left_is_not_read_and_not_written_until_it_is_back() {
+        let list = vec![chan(360, "Out", 0.0), chan(1113, "In", 21.0)];
+        let mut tree = ComponentTree::from_channels(&list);
+        let (c360, c1113) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
+        // 1113 feeds a component; a constant is linked to output 360.
+        tree.add(make_source_comp(200, 6, "reader", 0.0));
+        assert!(tree.add_link(c1113, 6, 200, 1));
+        tree.add(make_source_comp(201, 6, "const", 1.0));
+        assert!(tree.add_link(201, 1, c360, 6));
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(
+            tree.get(200).unwrap().slots[1].value,
+            SlotValue::Float(21.0)
+        );
+
+        // Both leave. The reader keeps 21.0; nothing is written to 360.
+        tree.update_from_channels(&[]);
+        tree.get_mut(201).unwrap().slots[1].value = SlotValue::Float(0.0);
+        let changed = tree.execute_links();
+        assert!(changed.contains(&c360));
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+        assert_eq!(
+            tree.get(200).unwrap().slots[1].value,
+            SlotValue::Float(21.0)
+        );
+
+        // Back: the engine holds 1.0 on 360, the link says 0.0, so it is written.
+        tree.update_from_channels(&[chan(360, "Out", 1.0), chan(1113, "In", 22.0)]);
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 0.0)]);
+        assert_eq!(
+            tree.get(200).unwrap().slots[1].value,
+            SlotValue::Float(22.0)
+        );
+    }
+
+    #[test]
+    fn a_channel_added_after_the_start_leaves_the_components_alone() {
+        let mut tree =
+            ComponentTree::from_channels(&[chan(1113, "In", 1.0), chan(2100, "In", 3.0)]);
+        let before = tree.len();
+        // 1713 sorts between the two; it has no component until a restart.
+        tree.update_from_channels(&[
+            chan(1113, "In", 10.0),
+            chan(1713, "In", 20.0),
+            chan(2100, "In", 30.0),
+        ]);
+        assert_eq!(tree.len(), before);
+        assert_eq!(
+            chan_comp(&tree, CHANNEL_COMP_BASE),
+            (
+                SlotValue::Int(1113),
+                SlotValue::Float(10.0),
+                SlotValue::Str("Ok".into())
+            )
+        );
+        assert_eq!(
+            chan_comp(&tree, CHANNEL_COMP_BASE + 1),
+            (
+                SlotValue::Int(2100),
+                SlotValue::Float(30.0),
+                SlotValue::Str("Ok".into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_channel_whose_direction_changes_is_bridged_the_new_way() {
+        let mut tree = ComponentTree::from_channels(&[chan(360, "In", 5.0)]);
+        // A user component named after the channel: a read bridge while 360 is an input.
+        let id = 200;
+        tree.add(make_source_comp(id, 6, "ch360", 9.0));
+        tree.mark_user_added(id);
+        tree.execute_components();
+        assert_eq!(tree.get(id).unwrap().slots[1].value, SlotValue::Float(5.0));
+
+        // A reload makes 360 an output: the component now drives the channel.
+        tree.update_from_channels(&[chan(360, "Out", 5.0)]);
+        tree.get_mut(id).unwrap().slots[1].value = SlotValue::Float(7.0);
+        let changed = tree.execute_components();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 7.0)]);
+    }
+
+    #[test]
+    fn a_client_write_to_a_channel_that_left_is_not_sent() {
+        let list = vec![chan(360, "Out", 0.0), chan(1113, "In", 21.0)];
+        let mut tree = ComponentTree::from_channels(&list);
+        let write = |comp_id: u16| WriteRequest {
+            comp_id,
+            slot_id: 6,
+            value: SlotValue::Float(1.0),
+        };
+        assert_eq!(
+            write(CHANNEL_COMP_BASE).to_channel_write(&tree),
+            Some((360, 1.0))
+        );
+
+        tree.update_from_channels(&list[1..]);
+        assert_eq!(write(CHANNEL_COMP_BASE).to_channel_write(&tree), None);
+
+        tree.update_from_channels(&list);
+        assert_eq!(
+            write(CHANNEL_COMP_BASE).to_channel_write(&tree),
+            Some((360, 1.0))
+        );
+    }
+
+    #[test]
+    fn a_client_write_to_a_component_that_is_no_channel_is_no_channel_write() {
+        let mut tree = ComponentTree::from_channels(&[chan(360, "Out", 0.0)]);
+        // A user component above the channel range that happens to look like one.
+        let mut fake = make_channel_comp(300, 6, "fake", 360, 0.0);
+        fake.comp_id = 300;
+        tree.add(fake);
+        let write = WriteRequest {
+            comp_id: 300,
+            slot_id: 6,
+            value: SlotValue::Float(1.0),
+        };
+        assert_eq!(write.to_channel_write(&tree), None);
+    }
+
+    #[test]
+    fn the_numbering_helper_agrees_with_the_tree() {
+        let list = vec![
+            chan(2100, "In", 3.0),
+            chan(360, "Out", 0.0),
+            chan(1713, "In", 2.0),
+        ];
+        let tree = ComponentTree::from_channels(&list);
+        let ids = channel_comp_ids(&list);
+        assert_eq!(ids.len(), 3);
+        for (channel_id, comp_id) in ids {
+            assert_eq!(
+                chan_comp(&tree, comp_id).0,
+                SlotValue::Int(channel_id as i32)
+            );
+        }
+    }
+
+    #[test]
+    fn many_channels_leaving_at_once_are_all_marked() {
+        let list: Vec<ChannelInfo> = (1..=40).map(|i| chan(1000 + i, "In", 1.0)).collect();
+        let mut tree = ComponentTree::from_channels(&list);
+        let changed = tree.update_from_channels(&[]);
+        assert_eq!(changed.len(), 40);
+        assert!(tree.update_from_channels(&[]).is_empty());
+        assert_eq!(tree.update_from_channels(&list).len(), 40);
+    }
+
+    #[test]
+    fn a_list_with_one_id_twice_builds_one_component_for_it() {
+        let tree = ComponentTree::from_channels(&[chan(1113, "In", 1.0), chan(1113, "In", 2.0)]);
+        assert_eq!(tree.channel_comp_end, CHANNEL_COMP_BASE + 1);
     }
 
     // ---- Save/Hibernate invoke tests ----
