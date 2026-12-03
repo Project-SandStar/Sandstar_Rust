@@ -7,9 +7,7 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
-## [Unreleased]
-
-On `develop`, not on the field device.
+## [2.15.0] — 2026-12-04
 
 ### Fixed
 
