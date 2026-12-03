@@ -5,7 +5,7 @@
 //! against the engine's channel store. Also supports standalone components
 //! (arithmetic, logic, timing, HVAC, scheduling) via `[[component]]` sections.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 // ── TOML deserialization structs ─────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct ControlToml {
     #[serde(rename = "loop", default)]
     loops: Vec<LoopConfig>,
@@ -31,7 +31,7 @@ struct ControlToml {
     component: Vec<ComponentConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct LoopConfig {
     name: String,
     feedback_channel: u32,
@@ -44,7 +44,7 @@ struct LoopConfig {
     enable_query: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct PidConfig {
     #[serde(default = "default_kp")]
     kp: f64,
@@ -66,13 +66,13 @@ struct PidConfig {
     exec_interval_ms: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct SeqConfig {
     #[serde(default = "default_hysteresis")]
     hysteresis: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct ComponentConfig {
     name: String,
     #[serde(rename = "type")]
@@ -103,14 +103,14 @@ struct ComponentConfig {
     decimals: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct ScheduleEntryConfig {
     hour: u8,
     minute: u8,
     value: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct BoolScheduleEntryConfig {
     hour: u8,
     minute: u8,
@@ -163,6 +163,10 @@ pub struct ControlLoop {
     pub enable_query: Option<String>,
     /// Whether this loop is currently enabled.
     enabled: bool,
+    /// The definition this loop was built from; `None` for a loop that did
+    /// not come from a control file. A reload keeps the state of a loop
+    /// whose definition did not change.
+    def: Option<LoopConfig>,
 }
 
 /// All supported component types.
@@ -199,6 +203,8 @@ pub struct ComponentInstance {
     pub write_level: u8,
     pub kind: ComponentKind,
     pub enabled: bool,
+    /// The definition this component was built from; see `ControlLoop::def`.
+    def: Option<ComponentConfig>,
 }
 
 /// The control runner -- holds all configured control loops and components.
@@ -215,14 +221,25 @@ pub struct ControlRunner {
     source: Option<String>,
 }
 
+/// The name control loops and components write to the priority array under.
+/// A reload releases the levels of removed loops by this name, so it must
+/// stay the only writer that uses it.
+pub const WRITER: &str = "control";
+
 /// What `ControlRunner::reload` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlReload {
     /// The file has the text the runner was built from; nothing was touched.
     Unchanged,
-    /// The runner was rebuilt from the file; all loop and component state
-    /// starts fresh.
-    Replaced { loops: usize, components: usize },
+    /// The runner was rebuilt from the file. `kept_loops` of the `loops` and
+    /// `kept_components` of the `components` have the definition they had
+    /// before and kept their state; the others start fresh.
+    Replaced {
+        loops: usize,
+        components: usize,
+        kept_loops: usize,
+        kept_components: usize,
+    },
 }
 
 impl ControlRunner {
@@ -239,18 +256,25 @@ impl ControlRunner {
 
     /// Load `path` again. A file with the same text as the one this runner
     /// was built from leaves the runner alone, so PID integrals, sequencer
-    /// and timer state and the enabled flags survive. A changed file replaces
-    /// the runner. On an error the runner stays as it was.
+    /// and timer state and the enabled flags survive. A changed file rebuilds
+    /// the runner, and every loop and component whose definition is the same
+    /// as before keeps its state (see `adopt_state`). On an error the runner
+    /// stays as it was.
     pub fn reload(&mut self, path: &Path) -> Result<ControlReload, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
         if self.source.as_deref() == Some(content.as_str()) {
             return Ok(ControlReload::Unchanged);
         }
-        let runner = Self::from_text(content, path)?;
+        let mut runner = Self::from_text(content, path)?;
+        // `adopt_state` empties `self`: nothing between it and the
+        // assignment below may fail, or the old runner would be lost.
+        let (kept_loops, kept_components) = runner.adopt_state(self);
         let done = ControlReload::Replaced {
             loops: runner.loop_count(),
             components: runner.component_count(),
+            kept_loops,
+            kept_components,
         };
         *self = runner;
         Ok(done)
@@ -272,6 +296,7 @@ impl ControlRunner {
         let mut loops = Vec::with_capacity(toml_cfg.loops.len());
 
         for lc in toml_cfg.loops {
+            let def = lc.clone();
             // Validate write level.
             if lc.write_level == 0 || lc.write_level > 17 {
                 return Err(format!(
@@ -339,6 +364,7 @@ impl ControlRunner {
                 sequencer,
                 enable_query: lc.enable_query,
                 enabled: true,
+                def: Some(def),
             });
         }
 
@@ -356,12 +382,13 @@ impl ControlRunner {
             let kind = build_component_kind(&cc)?;
 
             components.push(ComponentInstance {
-                name: cc.name,
-                input_channels: cc.input_channels,
+                name: cc.name.clone(),
+                input_channels: cc.input_channels.clone(),
                 output_channel: cc.output_channel,
                 write_level: cc.write_level,
                 kind,
                 enabled: true,
+                def: Some(cc),
             });
         }
 
@@ -441,7 +468,7 @@ impl ControlRunner {
                         channel,
                         ctrl_loop.write_level,
                         Some(value),
-                        "control",
+                        WRITER,
                         0.0,
                     ) {
                         debug!(
@@ -458,7 +485,7 @@ impl ControlRunner {
                     channel,
                     ctrl_loop.write_level,
                     Some(pid_out),
-                    "control",
+                    WRITER,
                     0.0,
                 ) {
                     debug!(
@@ -515,7 +542,7 @@ impl ControlRunner {
                     comp.output_channel,
                     comp.write_level,
                     Some(value),
-                    "control",
+                    WRITER,
                     0.0,
                 ) {
                     debug!(
@@ -527,6 +554,59 @@ impl ControlRunner {
                 }
             }
         }
+    }
+
+    /// Take over the state of `old` for every loop and component that is
+    /// defined exactly as before, and return how many loops and components
+    /// that was. `old` is left without the items that were taken.
+    ///
+    /// An item is taken only if its name occurs once in the old runner and
+    /// once in this one and every field of its definition is equal. Anything
+    /// else (a changed gain, channel or level, a duplicate name, an item not
+    /// loaded from a file) starts fresh: state built up under one definition
+    /// must not drive an output under another.
+    fn adopt_state(&mut self, old: &mut ControlRunner) -> (usize, usize) {
+        let loops = adopt(
+            &mut self.loops,
+            std::mem::take(&mut old.loops),
+            |l| l.name.as_str(),
+            |a, b| a.def.is_some() && a.def == b.def,
+            "loop",
+        );
+        let components = adopt(
+            &mut self.components,
+            std::mem::take(&mut old.components),
+            |c| c.name.as_str(),
+            |a, b| a.def.is_some() && a.def == b.def,
+            "component",
+        );
+        // The held sets are by index; follow the items to their new place.
+        self.held_loops = old
+            .held_loops
+            .iter()
+            .filter_map(|i| loops.get(i).copied())
+            .collect();
+        self.held_components = old
+            .held_components
+            .iter()
+            .filter_map(|i| components.get(i).copied())
+            .collect();
+        (loops.len(), components.len())
+    }
+
+    /// Every (channel, write level) this runner writes to: each output of
+    /// each loop and the output of each component, enabled or not.
+    pub fn output_slots(&self) -> BTreeSet<(u32, u8)> {
+        let loops = self.loops.iter().flat_map(|l| {
+            l.output_channels
+                .iter()
+                .map(move |&channel| (channel, l.write_level))
+        });
+        let components = self
+            .components
+            .iter()
+            .map(|c| (c.output_channel, c.write_level));
+        loops.chain(components).collect()
     }
 
     /// Number of configured loops.
@@ -569,6 +649,61 @@ impl Default for ControlRunner {
 }
 
 // ── Helper functions ────────────────────────────────────────
+
+/// Replace each item of `new` by the item of `old` with the same name when
+/// `same` says the two are defined alike and the name is unique on both
+/// sides. Returns old index -> new index for the items that were replaced.
+/// An item that had a namesake but was not replaced is logged: its state
+/// starts fresh.
+fn adopt<T>(
+    new: &mut [T],
+    old: Vec<T>,
+    name: impl Fn(&T) -> &str,
+    same: impl Fn(&T, &T) -> bool,
+    what: &'static str,
+) -> HashMap<usize, usize> {
+    // Name -> index, or None when the name occurs more than once.
+    fn index_by_name<'a, T>(
+        items: &'a [T],
+        name: &impl Fn(&T) -> &str,
+    ) -> HashMap<&'a str, Option<usize>> {
+        let mut map = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            map.entry(name(item))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        map
+    }
+
+    let mut moved = HashMap::new();
+    let mut reset = Vec::new();
+    {
+        let old_index = index_by_name(&old, &name);
+        let new_index = index_by_name(new, &name);
+        for (j, item) in new.iter().enumerate() {
+            let Some(found) = old_index.get(name(item)) else {
+                continue; // a new name: nothing to keep or lose
+            };
+            let unique_here = new_index.get(name(item)) == Some(&Some(j));
+            match found {
+                Some(i) if unique_here && same(&old[*i], item) => {
+                    moved.insert(*i, j);
+                }
+                _ => reset.push(name(item).to_string()),
+            }
+        }
+    }
+    for (i, item) in old.into_iter().enumerate() {
+        if let Some(slot) = moved.get(&i).and_then(|j| new.get_mut(*j)) {
+            *slot = item;
+        }
+    }
+    for item_name in reset {
+        info!(kind = what, name = %item_name, "control definition changed, state starts fresh");
+    }
+    moved
+}
 
 /// Read one control-loop input. Anything but a finite `Ok` value is an
 /// error naming the channel: a Down/Disabled channel reads cur = 0.0 and a
@@ -975,7 +1110,9 @@ mod tests {
             runner.reload(&path),
             Ok(ControlReload::Replaced {
                 loops: 1,
-                components: 0
+                components: 0,
+                kept_loops: 0,
+                kept_components: 0,
             })
         );
         assert_eq!(runner.loops[0].pid.kp, 2.0);
@@ -983,6 +1120,282 @@ mod tests {
         assert!(runner.loops[0].enabled);
         // The new text is now the reference.
         assert_eq!(runner.reload(&path), Ok(ControlReload::Unchanged));
+    }
+
+    // ── reload of a changed file: state of unchanged items (S-67) ──
+
+    const ZONE: &str = "[[loop]]\nname = \"zone\"\nfeedback_channel = 4\nsetpoint_channel = 75\n\
+                        output_channels = [35]\n[loop.pid]\nkp = 1.0\nki = 1.0\n";
+
+    fn hall(kp: f64) -> String {
+        format!(
+            "[[loop]]\nname = \"hall\"\nfeedback_channel = 5\nsetpoint_channel = 76\n\
+             output_channels = [36]\n[loop.pid]\nkp = {kp:?}\nki = 1.0\n"
+        )
+    }
+
+    fn delay(name: &str, delay_ms: u64) -> String {
+        format!(
+            "[[component]]\nname = \"{name}\"\ntype = \"delay_on\"\ninput_channels = [80]\n\
+             output_channel = 90\ndelay_ms = {delay_ms}\n"
+        )
+    }
+
+    fn engine_for_two_loops() -> Engine<MockHal> {
+        let engine = make_engine(&[
+            (4, ChannelDirection::In),
+            (75, ChannelDirection::In),
+            (35, ChannelDirection::Out),
+            (5, ChannelDirection::In),
+            (76, ChannelDirection::In),
+            (36, ChannelDirection::Out),
+        ]);
+        for (channel, value) in [(4, 70.0), (75, 77.0), (5, 60.0), (76, 66.0)] {
+            seed_hal_value(&engine, channel, value);
+        }
+        engine
+    }
+
+    /// Load `text`, run two cycles so both PIDs have state, and return the
+    /// runner with the outputs of loop 0 and loop 1.
+    fn run_two_loops(path: &Path, text: &str) -> (ControlRunner, f64, f64) {
+        fs::write(path, text).unwrap();
+        let mut runner = ControlRunner::load(path).unwrap();
+        let fresh = runner.loops[0].pid.output();
+        let mut engine = engine_for_two_loops();
+        let t0 = Instant::now();
+        runner.execute(&mut engine, t0);
+        runner.execute(&mut engine, t0 + Duration::from_millis(1000));
+        let (a, b) = (runner.loops[0].pid.output(), runner.loops[1].pid.output());
+        assert_ne!(a, fresh, "the fixture must leave PID state behind");
+        assert_ne!(b, fresh, "the fixture must leave PID state behind");
+        (runner, a, b)
+    }
+
+    #[test]
+    fn a_changed_loop_starts_fresh_and_the_unchanged_one_keeps_its_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        let (mut runner, zone_out, _) = run_two_loops(&path, &format!("{ZONE}{}", hall(1.0)));
+        let fresh = ControlRunner::load(&path).unwrap().loops[1].pid.output();
+        assert!(runner.set_enabled("zone", false));
+        assert!(runner.set_enabled("hall", false));
+
+        fs::write(&path, format!("{ZONE}{}", hall(2.0))).unwrap();
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 2,
+                components: 0,
+                kept_loops: 1,
+                kept_components: 0,
+            })
+        );
+        // zone: same definition, same state, still switched off.
+        assert_eq!(runner.loops[0].name, "zone");
+        assert_eq!(runner.loops[0].pid.output(), zone_out);
+        assert!(!runner.loops[0].enabled);
+        // hall: new gain, new controller, enabled like any new loop.
+        assert_eq!(runner.loops[1].pid.kp, 2.0);
+        assert_eq!(runner.loops[1].pid.output(), fresh);
+        assert!(runner.loops[1].enabled);
+    }
+
+    #[test]
+    fn a_comment_or_a_new_order_keeps_every_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        let (mut runner, zone_out, hall_out) =
+            run_two_loops(&path, &format!("{ZONE}{}", hall(1.0)));
+
+        // Other order, a comment, and one more component.
+        fs::write(
+            &path,
+            format!("# tuned 2026\n{}{ZONE}{}", hall(1.0), delay("d1", 500)),
+        )
+        .unwrap();
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 2,
+                components: 1,
+                kept_loops: 2,
+                kept_components: 0,
+            })
+        );
+        assert_eq!(runner.loops[0].name, "hall");
+        assert_eq!(runner.loops[0].pid.output(), hall_out);
+        assert_eq!(runner.loops[1].name, "zone");
+        assert_eq!(runner.loops[1].pid.output(), zone_out);
+    }
+
+    #[test]
+    fn a_removed_loop_is_gone_and_the_rest_keeps_its_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        let (mut runner, _, hall_out) = run_two_loops(&path, &format!("{ZONE}{}", hall(1.0)));
+
+        fs::write(&path, hall(1.0)).unwrap();
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 1,
+                components: 0,
+                kept_loops: 1,
+                kept_components: 0,
+            })
+        );
+        assert_eq!(runner.loops[0].name, "hall");
+        assert_eq!(runner.loops[0].pid.output(), hall_out);
+    }
+
+    #[test]
+    fn a_name_used_twice_is_never_matched() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        // Two loops called "zone" before; one "zone" after, defined like both.
+        let (mut runner, _, _) = run_two_loops(&path, &format!("{ZONE}{ZONE}"));
+        let fresh = ControlRunner::load(&path).unwrap().loops[0].pid.output();
+        fs::write(&path, ZONE).unwrap();
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 1,
+                components: 0,
+                kept_loops: 0,
+                kept_components: 0,
+            })
+        );
+        assert_eq!(runner.loops[0].pid.output(), fresh);
+
+        // One "zone" before; two after.
+        let (mut runner, _, _) = run_two_loops(&path, &format!("{ZONE}{}", hall(1.0)));
+        fs::write(&path, format!("{ZONE}{ZONE}")).unwrap();
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 2,
+                components: 0,
+                kept_loops: 0,
+                kept_components: 0,
+            })
+        );
+        assert_eq!(runner.loops[0].pid.output(), fresh);
+        assert_eq!(runner.loops[1].pid.output(), fresh);
+    }
+
+    /// Components carry timer state, the enabled flag and their place in the
+    /// held set; a changed one starts fresh.
+    #[test]
+    fn component_state_and_the_held_marks_follow_the_items() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        fs::write(
+            &path,
+            format!("{}{}", delay("keep", 500), delay("change", 500)),
+        )
+        .unwrap();
+        let mut runner = ControlRunner::load(&path).unwrap();
+        // Channel 80 does not exist: both components are held.
+        let mut engine = make_engine(&[(90, ChannelDirection::Out)]);
+        runner.execute(&mut engine, Instant::now());
+        assert_eq!(runner.held_components.len(), 2);
+        assert!(runner.set_enabled("keep", false));
+        // Give "keep" state that a fresh DelayOn does not have.
+        let fresh = format!("{:?}", runner.components[0].kind);
+        let t0 = Instant::now();
+        execute_component(&mut runner.components[0].kind, &[1.0], t0);
+        let used = format!("{:?}", runner.components[0].kind);
+        assert_ne!(used, fresh, "the fixture must leave timer state behind");
+
+        // "change" gets another delay and moves to the front.
+        fs::write(
+            &path,
+            format!("{}{}", delay("change", 900), delay("keep", 500)),
+        )
+        .unwrap();
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 0,
+                components: 2,
+                kept_loops: 0,
+                kept_components: 1,
+            })
+        );
+        assert_eq!(runner.components[1].name, "keep");
+        assert_eq!(format!("{:?}", runner.components[1].kind), used);
+        assert!(!runner.components[1].enabled);
+        assert_eq!(runner.components[0].name, "change");
+        assert!(runner.components[0].enabled);
+        // "keep" was held at index 0 and is held at index 1; the rebuilt
+        // "change" is not marked, so its next hold is logged again.
+        assert_eq!(runner.held_components, HashSet::from([1]));
+    }
+
+    /// Any field of the definition counts, not only the PID gains; a loop
+    /// with a sequencer keeps its stage state when nothing changed.
+    #[test]
+    fn a_changed_level_or_channel_resets_and_a_sequencer_loop_is_kept() {
+        let staged = |level: u8, out: &str| {
+            format!(
+                "[[loop]]\nname = \"zone\"\nfeedback_channel = 4\nsetpoint_channel = 75\n\
+                 output_channels = {out}\nwrite_level = {level}\n[loop.pid]\nkp = 1.0\nki = 1.0\n\
+                 [loop.sequencer]\nhysteresis = 0.5\n"
+            )
+        };
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        let kept = |runner: &mut ControlRunner| match runner.reload(&path).unwrap() {
+            ControlReload::Replaced { kept_loops, .. } => kept_loops,
+            other => panic!("expected Replaced, got {other:?}"),
+        };
+
+        let (mut runner, _, _) =
+            run_two_loops(&path, &format!("{}{}", staged(8, "[35, 37]"), hall(1.0)));
+        let used = format!("{:?}", runner.loops[0]);
+
+        // A comment only: the sequencer loop is the same object as before.
+        fs::write(
+            &path,
+            format!("# note\n{}{}", staged(8, "[35, 37]"), hall(1.0)),
+        )
+        .unwrap();
+        assert_eq!(kept(&mut runner), 2);
+        assert_eq!(format!("{:?}", runner.loops[0]), used);
+
+        // Another write level, then another output list: "zone" starts fresh.
+        for text in [staged(9, "[35, 37]"), staged(9, "[35]")] {
+            fs::write(&path, format!("{text}{}", hall(1.0))).unwrap();
+            assert_eq!(kept(&mut runner), 1, "only hall is kept");
+            let fresh = ControlRunner::load(&path).unwrap();
+            assert_eq!(
+                format!("{:?}", runner.loops[0]),
+                format!("{:?}", fresh.loops[0])
+            );
+        }
+    }
+
+    /// A loop that was not loaded from a file has no definition to compare
+    /// and is never carried over.
+    #[test]
+    fn a_hand_built_loop_is_not_matched() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("control.toml");
+        fs::write(&path, ZONE).unwrap();
+        let mut runner = ControlRunner::new();
+        let mut hand_built = ControlRunner::load(&path).unwrap().loops.remove(0);
+        hand_built.def = None;
+        runner.loops.push(hand_built);
+        assert_eq!(
+            runner.reload(&path),
+            Ok(ControlReload::Replaced {
+                loops: 1,
+                components: 0,
+                kept_loops: 0,
+                kept_components: 0,
+            })
+        );
     }
 
     #[test]
@@ -1021,7 +1434,9 @@ mod tests {
             runner.reload(&path),
             Ok(ControlReload::Replaced {
                 loops: 1,
-                components: 0
+                components: 0,
+                kept_loops: 0,
+                kept_components: 0,
             })
         );
         assert_eq!(runner.loop_count(), 1);
@@ -1271,6 +1686,7 @@ output_channels = [3]
         seq.hysteresis = 0.5;
 
         runner.loops.push(ControlLoop {
+            def: None,
             name: "test_cooling".to_string(),
             feedback_channel: 4,
             setpoint_channel: 75,
@@ -1327,6 +1743,7 @@ output_channels = [3]
         let pid = PidController::new();
 
         runner.loops.push(ControlLoop {
+            def: None,
             name: "disabled_loop".to_string(),
             feedback_channel: 4,
             setpoint_channel: 75,
@@ -1365,6 +1782,7 @@ output_channels = [3]
         let pid = PidController::new();
 
         runner.loops.push(ControlLoop {
+            def: None,
             name: "bad_feedback".to_string(),
             feedback_channel: 4,
             setpoint_channel: 75,
@@ -1393,6 +1811,7 @@ output_channels = [3]
         let pid = PidController::new();
 
         runner.loops.push(ControlLoop {
+            def: None,
             name: "test".to_string(),
             feedback_channel: 1,
             setpoint_channel: 2,
@@ -1443,6 +1862,7 @@ output_channels = [3]
         pid.direct = true;
 
         runner.loops.push(ControlLoop {
+            def: None,
             name: "single_out".to_string(),
             feedback_channel: 4,
             setpoint_channel: 75,
@@ -1678,6 +2098,7 @@ output_channel = 1
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "damper_calc".to_string(),
             input_channels: vec![16, 10],
             output_channel: 22,
@@ -1721,6 +2142,7 @@ output_channel = 1
         pid.out_min = 0.0;
         pid.out_max = 100.0;
         ControlLoop {
+            def: None,
             name: "sp_test".to_string(),
             feedback_channel: 4,
             setpoint_channel,
@@ -1793,6 +2215,7 @@ output_channel = 1
 
     fn thermostat_component(input: u32) -> ComponentInstance {
         ComponentInstance {
+            def: None,
             name: "tstat".to_string(),
             input_channels: vec![input],
             output_channel: 22,
@@ -1875,6 +2298,7 @@ kp = 1.0
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "ramp_test".to_string(),
             input_channels: vec![],
             output_channel: 30,
@@ -1937,6 +2361,7 @@ kp = 1.0
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "schedule".to_string(),
             input_channels: vec![100, 101],
             output_channel: 75,
@@ -2004,6 +2429,7 @@ write_level = 8
     fn test_set_enabled_component() {
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "test_comp".to_string(),
             input_channels: vec![],
             output_channel: 1,
@@ -2024,6 +2450,7 @@ write_level = 8
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "disabled".to_string(),
             input_channels: vec![],
             output_channel: 1,
@@ -2048,6 +2475,7 @@ write_level = 8
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "const_sp".to_string(),
             input_channels: vec![],
             output_channel: 75,
@@ -2084,6 +2512,7 @@ write_level = 8
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "adder".to_string(),
             input_channels: vec![1, 2],
             output_channel: 3,
@@ -2119,6 +2548,7 @@ write_level = 8
 
         let mut runner = ControlRunner::new();
         runner.components.push(ComponentInstance {
+            def: None,
             name: "heat".to_string(),
             input_channels: vec![4],
             output_channel: 90,

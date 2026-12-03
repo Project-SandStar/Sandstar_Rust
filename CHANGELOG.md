@@ -7,6 +7,18 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [2.12.0] — 2026-12-03
+
+Control reload release: steps S-66 to S-68.
+
+### Behavior changes (read before upgrading)
+- A reload with a changed `control.toml` no longer resets every loop and component. A loop or component whose name is unique and whose definition is the same as before keeps its state (PID integral, sequencer and timer state, enabled flag); one whose definition changed in any field, or whose name occurs twice, starts fresh and is named in the log (`control definition changed, state starts fresh`). A comment or a new order of the entries therefore resets nothing. The reply says how many kept their state: `control: reloaded <n> loops, <m> components (state kept: <a> loops, <b> components)` (R-29, S-67).
+- A reload releases the priority level of a control output that the new `control.toml` no longer writes: the outputs of a removed loop or component, an output channel dropped from a loop, or the old level after `write_level` changed. Before, that level stayed set until the service restarted and kept every lower-priority writer off the output. **The output can move at the reload:** if a lower-priority level is set, the output goes to its value; if none is set, the output keeps its last value. Only a level written by the control runner is released; a level someone else wrote (for example over SOX) is left alone. The reply ends with `; released <k> control outputs` when any was released, with `(<n> output writes failed)` if the value of the next level could not be written to an output, and with `; could not release <m> control outputs` if a level is still set; the log names each channel and level (R-29, S-68).
+
+### Changed
+- `sandstar-cli reload` prints the reload summary on a second line after `ok` (for example `channels: 0 added, 0 removed, 0 modified, 16 unchanged | tables=17 | polls: … | errors=0; control: unchanged`); with `--json` the reply has a `message` field. Before, the summary was only in the engine log (S-66).
+- IPC: new reply variant `EngineResponse::Done(String)`, appended to the enum. `sandstar-cli` and the engine are installed from the same package; a 2.11.0 or older `sandstar-cli` talking to a newer engine cannot decode the reply to `reload` and prints an error although the reload ran.
+
 ## [2.11.0] — 2026-11-27
 
 Reload and control-loop release: steps S-58 to S-64.

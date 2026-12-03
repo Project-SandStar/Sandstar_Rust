@@ -248,6 +248,7 @@ fn print_response(response: EngineResponse, as_json: bool) {
 fn print_json(response: EngineResponse) {
     let output = match response {
         EngineResponse::Ok => json!({"ok": true}),
+        EngineResponse::Done(message) => done_json(&message),
         EngineResponse::Value {
             channel,
             status,
@@ -272,10 +273,25 @@ fn print_json(response: EngineResponse) {
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 
+/// JSON for a success that carries a result line.
+fn done_json(message: &str) -> serde_json::Value {
+    json!({"ok": true, "message": message})
+}
+
+/// Text for a success that carries a result line. The first line stays
+/// `ok`, as for a plain success, so a script that reads it keeps working.
+fn done_text(message: &str) -> String {
+    format!("ok\n{message}")
+}
+
 fn print_text(response: EngineResponse) {
     match response {
         EngineResponse::Ok => {
             println!("ok");
+        }
+
+        EngineResponse::Done(message) => {
+            println!("{}", done_text(&message));
         }
 
         EngineResponse::Value {
@@ -888,6 +904,20 @@ mod tests {
     fn test_shutdown_subcommand() {
         let cli = try_parse(&["sandstar-cli", "shutdown"]).unwrap();
         assert!(matches!(cli.command, Commands::Shutdown));
+    }
+
+    #[test]
+    fn a_result_line_follows_ok_in_text_and_is_a_field_in_json() {
+        let summary = "channels: 0 added | errors=0; control: unchanged";
+        let text = done_text(summary);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("ok"));
+        assert_eq!(lines.next(), Some(summary));
+        assert_eq!(lines.next(), None);
+
+        let v = done_json(summary);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["message"], summary);
     }
 
     #[test]

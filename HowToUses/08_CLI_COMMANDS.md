@@ -45,7 +45,9 @@ cargo run -p sandstar-cli -- tables
 
 ### Engine Control
 ```bash
-# Reload configuration
+# Reload configuration (tables.csv, database.zinc, control.toml).
+# Prints "ok", then a summary line that ends with what happened to the
+# control loops, e.g. "...; control: unchanged".
 cargo run -p sandstar-cli -- reload
 
 # Graceful shutdown

@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.11.0` (`Cargo.toml`, 2026-11-27); `CHANGELOG.md` covers 2.9.0 to 2.11.0. Tag `v2.10.0` (2026-11-26) is on `master`. Earlier tags: `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.10.0+90b4be3` (2026-11-26; version + git hash, readable from `/api/about` `buildInfo`). 2.11.0 is not deployed yet.
-**Workspace:** 7 crates. Tests: 3163 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Current version:** workspace `2.12.0` (`Cargo.toml`, 2026-12-03); `CHANGELOG.md` covers 2.9.0 to 2.12.0. Tag `v2.11.0` (2026-12-03) is on `master`. Earlier tags: `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.11.0+a8e0cd2` (2026-12-03; version + git hash, readable from `/api/about` `buildInfo`).
+**Workspace:** 7 crates. Tests: 3179 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -250,7 +250,7 @@ Router: `router_with_auth` in `crates/sandstar-server/src/rest/mod.rs`, plus rou
   - Watches of closed `/api/ws` connections are closed by one shared task that retries after a timeout (pauses growing from 10 s to 10 min) and gives up after the 1 h lease. A push result taken before a client `refresh` or re-subscribe is dropped, so an older `update` never follows a newer `snapshot`.
   - `localIo` marks the points `Down` (`RemoteDown`) instead of `Fault` and stops the round.
 - Signals: SIGINT (Ctrl+C) and SIGTERM (`systemctl stop`) stop the event loop and run the graceful shutdown; SIGHUP reloads the configuration directory. A SIGHUP that arrives while a poll cycle has the engine is carried out when that poll returns.
-- Reload: SIGHUP, `sandstar-cli reload` and `POST /api/reload` do the same thing. `tables.csv` and `database.zinc` are reloaded first; if that fails nothing changes and `control.toml` is not read. Then `control.toml` (or the `--control-config` file) is read, unless the server runs with `--no-control` or read-only. A file with the same text as the loaded one is left alone, so PID integrals, sequencer and timer state survive; a changed file rebuilds every loop and component from scratch; a file that cannot be read or parsed gives an error reply and the loaded loops keep running. If the file is gone, the loaded loops keep running until restart.
+- Reload: SIGHUP, `sandstar-cli reload` and `POST /api/reload` do the same thing. `tables.csv` and `database.zinc` are reloaded first; if that fails nothing changes and `control.toml` is not read. Then `control.toml` (or the `--control-config` file) is read, unless the server runs with `--no-control` or read-only. A file with the same text as the loaded one is left alone, so PID integrals, sequencer and timer state survive; a changed file rebuilds every loop and component from scratch in 2.11.0; from 2.12.0 the reload keeps the state of each loop and component whose name is unique and whose definition is unchanged, and reset only the others, and release the priority level of every output the new file no longer writes (only levels the control runner wrote; the output goes to the next lower level if one is set, otherwise it keeps its last value); a file that cannot be read or parsed gives an error reply and the loaded loops keep running. If the file is gone, the loaded loops keep running until restart. The REST reply and, from 2.12.0, the `sandstar-cli reload` output carry the summary, which ends with the control result (`control: unchanged`, `control: reloaded <n> loops, <m> components`, …).
 
 ---
 
@@ -291,7 +291,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
   3. `cargo test --workspace --no-fail-fast`
   4. `cargo check -p sandstar-server --no-default-features --features linux-hal,svm`
   5. `docs` reminder (not a gate): lists documents from `tools/docs-map.tsv` whose code paths changed on the branch while the document did not (rule: `.claude/rules/workflow.md` "Doküman disiplini").
-- **Tests:** 3163 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+- **Tests:** 3179 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
 - **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
@@ -371,7 +371,8 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-04-29 | tag v2.9.1 | 14.0G fix-pack (`44de90b`); `Cargo.toml` still says 2.9.0 |
 | 2026-11 | 2.9.0+hash | Maintenance steps S-5 to S-52 deployed as hash builds; field device on `2.9.0+1beb2b1` (2026-11-24) |
 | 2026-11-25 | 2.10.0 | Hardening release: version number for S-5 to S-52 (auth layering, input validation, driver recovery, package cleanup); see `CHANGELOG.md` |
-| 2026-11-27 | 2.11.0 | Reload and control loops: a sensor channel without its table reads as fault, every reload path reloads `control.toml` and keeps loop state when the file is unchanged, a SIGHUP during a poll is not lost, event loop moved to `run_loop.rs` (S-58 to S-64); see `CHANGELOG.md` |
+| 2026-11-27 | 2.11.0 | Reload and control loops: a sensor channel without its table reads as fault, every reload path reloads `control.toml` and keeps loop state when the file is unchanged, a SIGHUP during a poll is not lost, event loop moved to `run_loop.rs` (S-58 to S-64); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.11.0+a8e0cd2` |
+| 2026-12-03 | 2.12.0 | Control reload: `sandstar-cli reload` prints the summary, a changed `control.toml` keeps the state of loops and components whose definition did not change, and the priority levels of removed control outputs are released (S-66 to S-68); see `CHANGELOG.md` |
 
 ---
 
