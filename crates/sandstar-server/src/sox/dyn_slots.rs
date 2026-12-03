@@ -379,10 +379,38 @@ impl DynValue {
 /// Serializable form of the entire store (for JSON persistence).
 #[derive(Serialize, Deserialize)]
 struct PersistData {
-    /// Version tag for forward compatibility.
+    /// 1: every tag under its component id. 2: tags of channel components
+    /// under their channel id in `channel_slots` (R-68).
     version: u32,
     /// Component ID → tag dictionary.
     slots: HashMap<u16, HashMap<String, DynValue>>,
+    /// Channel id → tag dictionary, for components that stand for a
+    /// channel: their component id is given anew at every start.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    channel_slots: HashMap<u32, Tags>,
+}
+
+type Tags = HashMap<String, DynValue>;
+
+/// The version `save` writes.
+const PERSIST_VERSION: u32 = 2;
+
+/// What `bind_channels` did with the loaded tags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelBind {
+    /// Channels whose tags from the file went onto their component.
+    pub placed: usize,
+    /// Channels with tags in the file that the engine does not have; the
+    /// tags are kept and written back.
+    pub waiting: Vec<u32>,
+    /// Channel components whose tags come from a file that did not record
+    /// channels; taken as the tags of the channel at that id now.
+    pub assumed: usize,
+    /// Tag dictionaries dropped: they sat under a channel component's id
+    /// in a file that keeps channel tags by channel id, so they are no
+    /// channel's (left by a component that is gone, or set before the
+    /// binding).
+    pub dropped: usize,
 }
 
 /// Dynamic slot store — side-car for all components.
@@ -409,6 +437,22 @@ pub struct DynSlotStore {
     interner: TagNameInterner,
     /// comp_id → list of computed (virtual) slot definitions.
     computed: HashMap<u16, Vec<ComputedSlot>>,
+    /// Channel component id → channel id, as the tree has them (R-68).
+    /// Empty until `bind_channels`.
+    channel_of: HashMap<u16, u32>,
+    /// The same, the other way.
+    comp_of: HashMap<u32, u16>,
+    /// Whether `bind_channels` ran since the last load.
+    bound: bool,
+    /// Tags by channel id whose channel has no component: read from the
+    /// file before the binding, or their channel is not in the engine.
+    /// Counted in `total` and `bytes`.
+    waiting: HashMap<u32, Tags>,
+    /// Version of the file that was loaded, if one was.
+    loaded_version: Option<u32>,
+    /// The loaded file is of an older version and no copy of it was kept
+    /// yet; `save` keeps one before it rewrites the file.
+    copy_owed: std::sync::atomic::AtomicBool,
 }
 
 impl DynSlotStore {
@@ -424,7 +468,113 @@ impl DynSlotStore {
             dirty: false,
             interner: TagNameInterner::new(),
             computed: HashMap::new(),
+            channel_of: HashMap::new(),
+            comp_of: HashMap::new(),
+            bound: false,
+            waiting: HashMap::new(),
+            loaded_version: None,
+            copy_owed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Tell the store which component stands for which channel, as the
+    /// component tree has them now (R-68). Tags loaded by channel id go
+    /// onto their component; those of a channel that is not there wait and
+    /// are written back. Called after `load`; a second call takes the
+    /// tags off the old components first.
+    pub fn bind_channels(&mut self, comp_of: &HashMap<u32, u16>) -> ChannelBind {
+        let mut out = ChannelBind::default();
+        // Unbind: tags go back under their channel.
+        for (comp, channel) in std::mem::take(&mut self.channel_of) {
+            if let Some(tags) = self.slots.remove(&comp) {
+                self.waiting.insert(channel, tags);
+            }
+        }
+        self.comp_of = comp_of.clone();
+        self.channel_of = comp_of.iter().map(|(ch, comp)| (*comp, *ch)).collect();
+        let first = !self.bound;
+        // A file from before channel records has channel tags by
+        // component id; a later one has none there.
+        let by_comp_id_file = first && self.loaded_version.is_some_and(|v| v < PERSIST_VERSION);
+        let by_channel_file = first && self.loaded_version.is_some_and(|v| v >= PERSIST_VERSION);
+        self.bound = true;
+
+        let mut channels: Vec<(u32, u16)> = comp_of.iter().map(|(ch, c)| (*ch, *c)).collect();
+        channels.sort_unstable();
+        for (channel, comp) in channels {
+            match self.waiting.remove(&channel) {
+                Some(tags) => {
+                    // The channel's own record is believed over tags that
+                    // sit under the component id.
+                    if let Some(old) = self.slots.insert(comp, tags) {
+                        self.forget(&old);
+                        out.dropped += 1;
+                    }
+                    out.placed += 1;
+                }
+                None if by_comp_id_file && self.slots.contains_key(&comp) => out.assumed += 1,
+                None if by_channel_file => {
+                    if let Some(old) = self.slots.remove(&comp) {
+                        self.forget(&old);
+                        out.dropped += 1;
+                    }
+                }
+                None => {}
+            }
+        }
+        out.waiting = self.waiting.keys().copied().collect();
+        out.waiting.sort_unstable();
+        // Pinned to their channel at the next save, so that a later change
+        // of the channels does not move them again.
+        if out.assumed > 0 || out.dropped > 0 {
+            self.dirty = true;
+        }
+        if out.assumed > 0 {
+            warn!(
+                components = out.assumed,
+                "dyn_slots: tags on channel components come from a file that did not record their channels; taken as the tags of the channels at those ids now"
+            );
+        }
+        if out.dropped > 0 {
+            warn!(
+                dropped = out.dropped,
+                "dyn_slots: tags under a channel component's id that are not that channel's were dropped"
+            );
+        }
+        if !out.waiting.is_empty() {
+            warn!(
+                channels = ?out.waiting,
+                "dyn_slots: tags wait for channels the engine does not have; they are kept in the file and come back with the channel"
+            );
+        }
+        out
+    }
+
+    /// Mark the store as changed, so that the next save pass writes it.
+    /// For a save that failed: what is in memory is not on disk.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether `bind_channels` ran since the last load.
+    pub fn is_bound(&self) -> bool {
+        self.bound
+    }
+
+    /// The tags of a channel: those on its component, or those that wait
+    /// for it.
+    pub fn tags_of_channel(&self, channel_id: u32) -> Option<&HashMap<String, DynValue>> {
+        match self.comp_of.get(&channel_id) {
+            Some(comp) => self.slots.get(comp),
+            None => self.waiting.get(&channel_id),
+        }
+    }
+
+    /// Take a dictionary that left the store out of the counts.
+    fn forget(&mut self, tags: &Tags) {
+        self.total = self.total.saturating_sub(tags.len());
+        let freed: usize = tags.iter().map(|(k, v)| entry_bytes(k, v)).sum();
+        self.bytes = self.bytes.saturating_sub(freed);
     }
 
     /// Create a store with default limits.
@@ -844,11 +994,33 @@ impl DynSlotStore {
     }
 
     /// Serialize the store to a JSON file.
+    ///
+    /// Tags of channel components are written under their channel id. A
+    /// file of an older version is copied to `<path>.bak` first; without
+    /// the copy it is not rewritten.
     pub fn save(&self, path: &str) -> Result<(), String> {
-        let data = PersistData {
-            version: 1,
-            slots: self.slots.clone(),
+        use std::sync::atomic::Ordering;
+        if self.copy_owed.load(Ordering::Relaxed) && Path::new(path).exists() {
+            keep_copy_of(path).map_err(|e| {
+                format!("keep {path}.bak before the file changes version: {e}; not rewritten")
+            })?;
+            self.copy_owed.store(false, Ordering::Relaxed);
+        }
+        let mut data = PersistData {
+            version: PERSIST_VERSION,
+            slots: HashMap::new(),
+            channel_slots: self.waiting.clone(),
         };
+        for (comp, tags) in &self.slots {
+            match self.channel_of.get(comp) {
+                Some(channel) => {
+                    data.channel_slots.insert(*channel, tags.clone());
+                }
+                None => {
+                    data.slots.insert(*comp, tags.clone());
+                }
+            }
+        }
         let json =
             serde_json::to_string_pretty(&data).map_err(|e| format!("serialize dyn_slots: {e}"))?;
 
@@ -882,13 +1054,32 @@ impl DynSlotStore {
             Ok(d) => d,
             Err(e) => {
                 // Corrupt file: log warning and start fresh rather than blocking startup.
-                warn!(path, error = %e, "dyn_slots: corrupt persistence file, starting empty");
+                // The next save writes over it, so what it held is kept beside it.
+                let aside = format!("{path}.corrupt");
+                let kept = std::fs::copy(path, &aside).is_ok();
+                warn!(
+                    path,
+                    error = %e,
+                    kept_as_corrupt = kept,
+                    "dyn_slots: corrupt persistence file, starting empty"
+                );
                 return Ok(0);
             }
         };
 
+        if data.version > PERSIST_VERSION {
+            warn!(
+                path,
+                version = data.version,
+                "dyn_slots: the file is of a newer version; what this version knows of it is loaded"
+            );
+        }
+
         // Validate and count.
         let mut total = 0usize;
+        for tags in data.channel_slots.values() {
+            total += tags.len().min(self.max_per_comp);
+        }
         for (comp_id, tags) in &data.slots {
             if tags.len() > self.max_per_comp {
                 warn!(
@@ -912,16 +1103,33 @@ impl DynSlotStore {
         // Apply (trusting the file for now, just count accurately).
         // Intern loaded names that pass the rule; a legacy name of any
         // length stays out of the interner (R-48).
-        for tags in data.slots.values() {
+        for tags in data.slots.values().chain(data.channel_slots.values()) {
             for key in tags.keys().filter(|k| is_valid_tag_name(k)) {
                 self.interner.intern(key);
             }
         }
         self.slots = data.slots;
-        self.total = self.slots.values().map(|t| t.len()).sum();
+        // By channel id until `bind_channels` says which component each is.
+        self.waiting = data.channel_slots;
+        self.channel_of.clear();
+        self.comp_of.clear();
+        self.bound = false;
+        self.loaded_version = Some(data.version);
+        // Any other version loses something when this one rewrites it.
+        self.copy_owed.store(
+            data.version != PERSIST_VERSION,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.total = self
+            .slots
+            .values()
+            .chain(self.waiting.values())
+            .map(|t| t.len())
+            .sum();
         self.bytes = self
             .slots
             .values()
+            .chain(self.waiting.values())
             .flat_map(|t| t.iter())
             .fold(0usize, |acc, (k, v)| acc.saturating_add(entry_bytes(k, v)));
         self.dirty = false;
@@ -931,6 +1139,7 @@ impl DynSlotStore {
         let legacy = self
             .slots
             .values()
+            .chain(self.waiting.values())
             .flat_map(|t| t.iter())
             .filter(|(k, v)| check_entry(k, v).is_err())
             .count();
@@ -958,6 +1167,19 @@ impl DynSlotStore {
         );
         Ok(self.total)
     }
+}
+
+/// Keep the file as it is in `<path>.bak`. The copy is complete before an
+/// older one is replaced.
+fn keep_copy_of(path: &str) -> std::io::Result<()> {
+    let backup = format!("{path}.bak");
+    let fresh = format!("{backup}.tmp");
+    std::fs::copy(path, &fresh)?;
+    let placed = std::fs::rename(&fresh, &backup);
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    placed
 }
 
 impl Default for DynSlotStore {
@@ -2199,5 +2421,293 @@ mod tests {
         store.remove(2, "Long Legacy Name");
         assert_eq!(store.total_bytes(), recount(&store));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- tags of channel components are kept by channel id (R-68) ----
+
+    fn tags_file(dir: &tempfile::TempDir) -> String {
+        dir.path()
+            .join("dyn_slots.json")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Channel id → component id, in channel id order from 100, as the tree
+    /// gives them.
+    fn comps_for(channels: &[u32]) -> HashMap<u32, u16> {
+        let mut ids = channels.to_vec();
+        ids.sort_unstable();
+        ids.into_iter()
+            .enumerate()
+            .map(|(i, ch)| (ch, 100 + i as u16))
+            .collect()
+    }
+
+    fn zone(name: &str) -> DynValue {
+        DynValue::Str(name.into())
+    }
+
+    fn saved_json(path: &str) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn channel_tags_stay_with_their_channel_when_the_component_ids_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let mut store = DynSlotStore::with_defaults();
+        store.bind_channels(&comps_for(&[360, 1113]));
+        // 1113 is component 101 now; 300 is a user component.
+        store.set(101, "zone".into(), zone("north")).unwrap();
+        store.set(300, "note".into(), zone("mine")).unwrap();
+        store.save(&path).unwrap();
+
+        let json = saved_json(&path);
+        assert_eq!(json["version"], 2);
+        assert!(json["channel_slots"]["1113"]["zone"].is_object());
+        assert!(json["slots"].get("101").is_none());
+        assert!(json["slots"]["300"]["note"].is_object());
+
+        // A channel was added below 1113: it is component 102 now.
+        let mut store = DynSlotStore::with_defaults();
+        assert_eq!(store.load(&path).unwrap(), 2);
+        let bind = store.bind_channels(&comps_for(&[360, 500, 1113]));
+        assert_eq!(bind.placed, 1);
+        assert_eq!((bind.assumed, bind.dropped), (0, 0));
+        assert!(bind.waiting.is_empty());
+        assert_eq!(store.get(102, "zone"), Some(&zone("north")));
+        assert_eq!(store.get(101, "zone"), None);
+        assert_eq!(
+            store.tags_of_channel(1113).unwrap().get("zone"),
+            Some(&zone("north"))
+        );
+        assert!(store.tags_of_channel(500).is_none());
+        assert_eq!(store.get(300, "note"), Some(&zone("mine")));
+        // Nothing changed that the file does not say already.
+        assert!(!store.is_dirty());
+        assert_eq!(store.total_count(), 2);
+    }
+
+    #[test]
+    fn tags_of_a_channel_that_is_gone_wait_in_the_file_and_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let mut store = DynSlotStore::with_defaults();
+        store.bind_channels(&comps_for(&[360, 1113]));
+        store.set(101, "zone".into(), zone("north")).unwrap();
+        store.save(&path).unwrap();
+        let bytes = store.total_bytes();
+
+        // A start without 1113.
+        let mut store = DynSlotStore::with_defaults();
+        store.load(&path).unwrap();
+        let bind = store.bind_channels(&comps_for(&[360]));
+        assert_eq!(bind.waiting, vec![1113]);
+        assert_eq!(bind.placed, 0);
+        assert!(store.comp_ids().is_empty());
+        // Still counted, still readable by channel, still in the file.
+        assert_eq!(store.total_count(), 1);
+        assert_eq!(store.total_bytes(), bytes);
+        assert!(store.tags_of_channel(1113).is_some());
+        store.set(100, "zone".into(), zone("south")).unwrap();
+        store.save(&path).unwrap();
+        let json = saved_json(&path);
+        assert!(json["channel_slots"]["1113"]["zone"].is_object());
+        assert!(json["channel_slots"]["360"]["zone"].is_object());
+
+        // 1113 is back.
+        let mut store = DynSlotStore::with_defaults();
+        store.load(&path).unwrap();
+        let bind = store.bind_channels(&comps_for(&[360, 1113]));
+        assert_eq!(bind.placed, 2);
+        assert!(bind.waiting.is_empty());
+        assert_eq!(store.get(101, "zone"), Some(&zone("north")));
+        assert_eq!(store.get(100, "zone"), Some(&zone("south")));
+        assert_eq!(store.total_count(), 2);
+    }
+
+    #[test]
+    fn a_file_without_channel_records_is_taken_as_it_stands_and_kept_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let old = r#"{"version":1,"slots":{"101":{"zone":{"type":"Str","val":"north"}},"300":{"note":{"type":"Str","val":"mine"}},"1713":{"x":{"type":"Int","val":1}}}}"#;
+        std::fs::write(&path, old).unwrap();
+
+        let mut store = DynSlotStore::with_defaults();
+        assert_eq!(store.load(&path).unwrap(), 3);
+        // Before a tree is bound the tags are where the file has them.
+        assert!(!store.is_bound());
+        assert!(store.tags_of_channel(1113).is_none());
+        let bind = store.bind_channels(&comps_for(&[360, 1113]));
+        assert_eq!(bind.assumed, 1);
+        assert_eq!((bind.placed, bind.dropped), (0, 0));
+        assert_eq!(
+            store.tags_of_channel(1113).unwrap().get("zone"),
+            Some(&zone("north"))
+        );
+        // Pinned at the next save.
+        assert!(store.take_dirty());
+        store.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), old);
+        let json = saved_json(&path);
+        assert_eq!(json["version"], 2);
+        assert!(json["channel_slots"]["1113"]["zone"].is_object());
+        assert!(json["slots"]["300"]["note"].is_object());
+        // A tag under an id that is no component stays as it is.
+        assert!(json["slots"]["1713"]["x"].is_object());
+
+        // One copy: a second save leaves it alone.
+        std::fs::write(format!("{path}.bak"), "kept").unwrap();
+        store.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_file_without_channel_tags_is_not_rewritten_by_the_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        // As on the field device: one entry, under an id that is no component.
+        let old = r#"{"version":1,"slots":{"1713":{"x":{"type":"Int","val":1}}}}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut store = DynSlotStore::with_defaults();
+        store.load(&path).unwrap();
+        let bind = store.bind_channels(&comps_for(&[360, 1113, 1713]));
+        assert_eq!(bind, ChannelBind::default());
+        assert!(!store.is_dirty());
+        assert!(store.tags_of_channel(1713).is_none());
+        assert_eq!(store.get(1713, "x"), Some(&DynValue::Int(1)));
+        assert!(!Path::new(&format!("{path}.bak")).exists());
+    }
+
+    #[test]
+    fn the_old_file_is_not_rewritten_when_no_copy_of_it_can_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let old = r#"{"version":1,"slots":{"300":{"note":{"type":"Str","val":"mine"}}}}"#;
+        std::fs::write(&path, old).unwrap();
+        std::fs::create_dir(format!("{path}.bak.tmp")).unwrap();
+
+        let mut store = DynSlotStore::with_defaults();
+        store.load(&path).unwrap();
+        store.bind_channels(&comps_for(&[360]));
+        store.set(300, "more".into(), DynValue::Int(2)).unwrap();
+        assert!(store.save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+
+        // Once the copy can be made the save goes through.
+        std::fs::remove_dir(format!("{path}.bak.tmp")).unwrap();
+        store.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), old);
+        assert_eq!(saved_json(&path)["version"], 2);
+    }
+
+    #[test]
+    fn tags_for_a_channel_by_both_ids_keep_the_channel_s_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let both = r#"{"version":2,"slots":{"101":{"zone":{"type":"Str","val":"by component"}}},"channel_slots":{"1113":{"zone":{"type":"Str","val":"by channel"}},"oops":{}}}"#;
+        std::fs::write(&path, both).unwrap();
+        // A key that is no channel id: the file is not read, as any corrupt file.
+        let mut store = DynSlotStore::with_defaults();
+        assert_eq!(store.load(&path).unwrap(), 0);
+
+        let both = both.replace(r#","oops":{}"#, "");
+        std::fs::write(&path, &both).unwrap();
+        let mut store = DynSlotStore::with_defaults();
+        assert_eq!(store.load(&path).unwrap(), 2);
+        let bind = store.bind_channels(&comps_for(&[360, 1113]));
+        assert_eq!((bind.placed, bind.dropped), (1, 1));
+        assert_eq!(store.get(101, "zone"), Some(&zone("by channel")));
+        assert_eq!(store.total_count(), 1);
+        assert!(store.is_dirty());
+    }
+
+    #[test]
+    fn tags_left_under_an_id_that_is_a_channel_s_now_are_dropped_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        // 101 was a user component when this was saved; it is gone.
+        let file = r#"{"version":2,"slots":{"101":{"note":{"type":"Str","val":"left behind"}}}}"#;
+        std::fs::write(&path, file).unwrap();
+        let mut store = DynSlotStore::with_defaults();
+        assert_eq!(store.load(&path).unwrap(), 1);
+        let bind = store.bind_channels(&comps_for(&[360, 1113]));
+        assert_eq!(bind.dropped, 1);
+        assert!(store.tags_of_channel(1113).is_none());
+        assert_eq!(store.total_count(), 0);
+        assert_eq!(store.total_bytes(), 0);
+        assert!(store.is_dirty());
+    }
+
+    #[test]
+    fn a_file_of_version_0_is_taken_as_one_without_channel_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let old = r#"{"version":0,"slots":{"101":{"zone":{"type":"Str","val":"north"}}}}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut store = DynSlotStore::with_defaults();
+        store.load(&path).unwrap();
+        let bind = store.bind_channels(&comps_for(&[360, 1113]));
+        assert_eq!((bind.assumed, bind.dropped), (1, 0));
+        store.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(format!("{path}.bak")).unwrap(), old);
+    }
+
+    #[test]
+    fn a_file_of_a_newer_version_is_kept_beside_before_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let newer =
+            r#"{"version":3,"slots":{"300":{"note":{"type":"Str","val":"mine"}}},"later":{"a":1}}"#;
+        std::fs::write(&path, newer).unwrap();
+        let mut store = DynSlotStore::with_defaults();
+        assert_eq!(store.load(&path).unwrap(), 1);
+        store.bind_channels(&comps_for(&[360]));
+        store.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            newer
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_beside_before_it_is_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        // No version; and a key that is no id.
+        for bad in [
+            r#"{"slots":{"300":{"note":{"type":"Str","val":"mine"}}}}"#,
+            r#"{"version":2,"slots":{},"channel_slots":{"oops":{}}}"#,
+            "not json",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let mut store = DynSlotStore::with_defaults();
+            assert_eq!(store.load(&path).unwrap(), 0);
+            assert_eq!(
+                std::fs::read_to_string(format!("{path}.corrupt")).unwrap(),
+                bad
+            );
+            store.set(300, "x".into(), DynValue::Int(1)).unwrap();
+            store.save(&path).unwrap();
+            assert_eq!(saved_json(&path)["version"], 2);
+        }
+    }
+
+    #[test]
+    fn binding_again_moves_the_tags_with_their_channels() {
+        let mut store = DynSlotStore::with_defaults();
+        store.bind_channels(&comps_for(&[360, 1113]));
+        store.set(101, "zone".into(), zone("north")).unwrap();
+        store.set(100, "zone".into(), zone("south")).unwrap();
+        let bind = store.bind_channels(&comps_for(&[200, 1113]));
+        assert_eq!(bind.placed, 1);
+        assert_eq!(bind.waiting, vec![360]);
+        assert_eq!(store.get(101, "zone"), Some(&zone("north")));
+        assert_eq!(store.get(100, "zone"), None);
+        assert_eq!(store.total_count(), 2);
     }
 }

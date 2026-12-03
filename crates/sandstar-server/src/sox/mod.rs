@@ -203,10 +203,10 @@ async fn run_sox_server(
 
     // Read before the dyn store is locked: the tree lock comes first
     // wherever both are held.
-    let moved_at_load = crate::lock::read_or_recover(&shared_tree, "SOX component tree")
-        .last_load()
-        .moved
-        .clone();
+    let (moved_at_load, channel_comps) = {
+        let tree = crate::lock::read_or_recover(&shared_tree, "SOX component tree");
+        (tree.last_load().moved.clone(), tree.channel_comps().clone())
+    };
 
     // Load persisted dynamic tags from disk (survives restarts).
     {
@@ -220,6 +220,8 @@ async fn run_sox_server(
         if !moved_at_load.is_empty() {
             ds.move_components(&moved_at_load);
         }
+        // Tags of channel components are kept by channel id (R-68).
+        ds.bind_channels(&channel_comps);
     }
 
     let mut subscriptions = SubscriptionManager::new();
@@ -689,7 +691,9 @@ async fn run_sox_server(
                 if let Ok(mut ds) = dyn_store_handle.write() {
                     if ds.take_dirty() {
                         if let Err(e) = ds.save(&dyn_persist_path) {
-                            warn!("dyn_slots: failed to save: {e}");
+                            // Not on disk: try again at the next pass.
+                            ds.mark_dirty();
+                            warn!("dyn_slots: failed to save, will try again: {e}");
                         }
                     }
                 }
