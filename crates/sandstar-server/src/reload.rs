@@ -90,10 +90,19 @@ pub fn reload_all<H: HalRead + HalWrite + HalDiagnostics>(
     }
     match control.runner.reload(&path) {
         Ok(ControlReload::Unchanged) => Ok(format!("{summary}; control: unchanged")),
-        Ok(ControlReload::Replaced { loops, components }) => {
-            info!(loops, components, "control config reloaded");
+        Ok(ControlReload::Replaced {
+            loops,
+            components,
+            kept_loops,
+            kept_components,
+        }) => {
+            info!(
+                loops,
+                components, kept_loops, kept_components, "control config reloaded"
+            );
             Ok(format!(
-                "{summary}; control: reloaded {loops} loops, {components} components"
+                "{summary}; control: reloaded {loops} loops, {components} components \
+                 (state kept: {kept_loops} loops, {kept_components} components)"
             ))
         }
         Err(e) => Err(control_failure(&e, &summary, control.runner)),
@@ -455,7 +464,9 @@ mod reload_all_tests {
         )
         .unwrap();
         assert!(
-            first.ends_with("; control: reloaded 1 loops, 0 components"),
+            first.ends_with(
+                "; control: reloaded 1 loops, 0 components (state kept: 0 loops, 0 components)"
+            ),
             "{first}"
         );
         assert_eq!(engine.tables.count(), 1);
@@ -481,8 +492,12 @@ mod reload_all_tests {
             Some(&mut target(&mut runner)),
         )
         .unwrap();
+        // Only a comment was added: the loop is defined as before and keeps
+        // its state (S-67).
         assert!(
-            third.ends_with("; control: reloaded 1 loops, 0 components"),
+            third.ends_with(
+                "; control: reloaded 1 loops, 0 components (state kept: 1 loops, 0 components)"
+            ),
             "{third}"
         );
     }
@@ -605,7 +620,9 @@ mod reload_all_tests {
         control.path = Some(&path);
         let text = reload_all(&mut engine, dir.path(), false, Some(&mut control)).unwrap();
         assert!(
-            text.ends_with("; control: reloaded 1 loops, 0 components"),
+            text.ends_with(
+                "; control: reloaded 1 loops, 0 components (state kept: 0 loops, 0 components)"
+            ),
             "{text}"
         );
     }

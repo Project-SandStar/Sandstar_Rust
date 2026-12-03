@@ -705,7 +705,9 @@ mod tests {
         // to the control loops (S-66).
         match reload(&mut runner) {
             EngineResponse::Done(text) => assert!(
-                text.ends_with("; control: reloaded 1 loops, 0 components"),
+                text.ends_with(
+                    "; control: reloaded 1 loops, 0 components (state kept: 0 loops, 0 components)"
+                ),
                 "{text}"
             ),
             other => panic!("expected Done, got {other:?}"),
