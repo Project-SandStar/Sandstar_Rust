@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::conversion::filters::{RateLimitState, SmoothState, SpikeState};
+use crate::conversion::filters::{RateLimitState, SmoothState, SpikeCandidate, SpikeState};
 use crate::error::{EngineError, Result};
 use crate::priority::PriorityArray;
 use crate::value::ValueConv;
@@ -84,6 +84,8 @@ pub struct Channel {
     // SDP810 I2C garbage/spike tracking
     pub last_valid_value: f64,
     pub spike_reading_count: u32,
+    /// Rejected SDP810 readings that may turn out to be a new level.
+    pub spike_candidate: SpikeCandidate,
     /// Zinc tags from database.zinc (tag_name → raw cell value).
     /// Populated during load_database() for SVM bridge tag resolution.
     pub tags: HashMap<String, String>,
@@ -130,6 +132,7 @@ impl Channel {
             priority_array: None,
             last_valid_value: 0.0,
             spike_reading_count: 0,
+            spike_candidate: SpikeCandidate::default(),
             tags: HashMap::new(),
         }
     }
@@ -149,6 +152,10 @@ impl Channel {
         }
 
         if !(0.0..=I2C_RAW_MAX).contains(&raw) {
+            // A bus error is no evidence of a new level: it ends a run of
+            // rejected readings, so garbage that repeats is never taken
+            // for one (see check_sdp810_spike).
+            self.spike_candidate.clear();
             // Garbage reading — return last valid or 0
             if self.last_valid_value != 0.0 {
                 self.last_valid_value
@@ -164,34 +171,44 @@ impl Channel {
     ///
     /// Rejects values that changed >5x from baseline.
     /// Also rejects sudden drops to ~0 when baseline >50.
+    ///
+    /// A rejected reading returns the baseline. `SPIKE_CONFIRM_READINGS`
+    /// rejected readings in a row that agree with each other are a new
+    /// level (fan on, fan off): the last one becomes the baseline and is
+    /// returned (R-30). A non-finite value is returned as it is, never
+    /// becomes the baseline and ends a run of rejected readings.
     pub fn check_sdp810_spike(&mut self, cur: f64) -> f64 {
         if !self.is_sdp810() {
             return cur;
         }
+        if !cur.is_finite() {
+            self.spike_candidate.clear();
+            return cur;
+        }
 
-        self.spike_reading_count += 1;
+        self.spike_reading_count = self.spike_reading_count.saturating_add(1);
 
         // Need a baseline
         if self.last_valid_value == 0.0 || self.spike_reading_count < 3 {
             self.last_valid_value = cur;
+            self.spike_candidate.clear();
             return cur;
         }
 
         let baseline = self.last_valid_value;
 
-        // Check for sudden drop to near-zero
-        if baseline.abs() > ZERO_DROP_BASELINE && cur.abs() < 1.0 {
+        // A sudden drop to near-zero, or a rise of more than 5x.
+        let zero_drop = baseline.abs() > ZERO_DROP_BASELINE && cur.abs() < 1.0;
+        let rise = baseline.abs() > 1e-10 && (cur / baseline).abs() > SDP810_SPIKE_RATIO;
+        if zero_drop || rise {
+            if self.spike_candidate.rejected(cur, SDP810_SPIKE_RATIO) {
+                self.last_valid_value = cur;
+                return cur;
+            }
             return baseline;
         }
 
-        // Check for spike (>5x change)
-        if baseline.abs() > 1e-10 {
-            let ratio = (cur / baseline).abs();
-            if ratio > SDP810_SPIKE_RATIO {
-                return baseline;
-            }
-        }
-
+        self.spike_candidate.clear();
         self.last_valid_value = cur;
         cur
     }
@@ -519,6 +536,95 @@ mod tests {
 
         // Sudden drop to near-zero when baseline > 50
         assert_eq!(ch.check_sdp810_spike(0.5), 100.0);
+    }
+
+    // ── a real step is followed, a glitch is not (R-30, S-71) ──
+
+    /// An SDP810 channel whose baseline has settled at `base`.
+    fn sdp810_at(base: f64) -> Channel {
+        let mut ch = make_channel(612, ChannelType::I2c);
+        for _ in 0..4 {
+            assert_eq!(ch.check_sdp810_spike(base), base);
+        }
+        ch
+    }
+
+    fn feed(ch: &mut Channel, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&v| ch.check_sdp810_spike(v)).collect()
+    }
+
+    #[test]
+    fn sdp810_follows_a_lasting_rise_at_the_third_reading() {
+        let mut ch = sdp810_at(2.0);
+        assert_eq!(feed(&mut ch, &[50.0, 52.0, 51.0]), [2.0, 2.0, 51.0]);
+        assert_eq!(feed(&mut ch, &[60.0]), [60.0]);
+    }
+
+    #[test]
+    fn sdp810_follows_a_lasting_drop_to_zero() {
+        let mut ch = sdp810_at(80.0);
+        assert_eq!(feed(&mut ch, &[0.3, 0.1, 0.2]), [80.0, 80.0, 0.2]);
+    }
+
+    #[test]
+    fn sdp810_rejects_a_glitch_of_one_or_two_readings() {
+        let mut ch = sdp810_at(100.0);
+        assert_eq!(feed(&mut ch, &[600.0, 100.0]), [100.0, 100.0]);
+        assert_eq!(feed(&mut ch, &[0.5, 0.4, 101.0]), [100.0, 100.0, 101.0]);
+        assert_eq!(feed(&mut ch, &[600.0, 610.0, 102.0]), [101.0, 101.0, 102.0]);
+    }
+
+    #[test]
+    fn sdp810_never_takes_readings_that_do_not_agree_for_a_level() {
+        let mut ch = sdp810_at(100.0);
+        for out in feed(&mut ch, &[900.0, 0.5, 9000.0, -700.0, 0.2, 600.0]) {
+            assert_eq!(out, 100.0);
+        }
+        assert_eq!(ch.last_valid_value, 100.0);
+    }
+
+    #[test]
+    fn sdp810_ignores_a_non_finite_value() {
+        let mut ch = sdp810_at(100.0);
+        assert!(ch.check_sdp810_spike(f64::NAN).is_nan());
+        assert_eq!(ch.last_valid_value, 100.0);
+        assert_eq!(feed(&mut ch, &[600.0]), [100.0]);
+
+        // It ends a run: the readings around it are not "in a row".
+        let mut ch = sdp810_at(100.0);
+        let out = feed(&mut ch, &[600.0, 600.0, f64::NAN, 600.0, 600.0]);
+        assert_eq!(out[..2], [100.0, 100.0]);
+        assert_eq!(out[3..], [100.0, 100.0]);
+        assert_eq!(feed(&mut ch, &[600.0]), [600.0]);
+    }
+
+    /// A garbage raw reading (bus error) is swapped for the last value by
+    /// validate_i2c_raw; whatever that converts to, garbage that repeats
+    /// must never be confirmed as a level.
+    #[test]
+    fn sdp810_garbage_raw_readings_never_confirm_a_level() {
+        let mut ch = sdp810_at(100.0);
+        for _ in 0..20 {
+            // What the engine does per read: validate the raw value, then
+            // check the converted one. 900 stands for a conversion of the
+            // substituted raw value that lands outside the spike band.
+            ch.validate_i2c_raw(65530.0);
+            assert_eq!(ch.check_sdp810_spike(900.0), 100.0);
+        }
+        assert_eq!(ch.last_valid_value, 100.0);
+
+        // And a bus error in the middle of a real run starts it again.
+        let mut ch = sdp810_at(100.0);
+        assert_eq!(feed(&mut ch, &[600.0, 600.0]), [100.0, 100.0]);
+        ch.validate_i2c_raw(-1.0);
+        assert_eq!(feed(&mut ch, &[600.0, 600.0, 600.0]), [100.0, 100.0, 600.0]);
+    }
+
+    #[test]
+    fn sdp810_does_not_take_a_drifting_run_for_a_level() {
+        let mut ch = sdp810_at(100.0);
+        let out = feed(&mut ch, &[600.0, 2900.0, 14000.0, 60000.0]);
+        assert_eq!(out, [100.0; 4]);
     }
 
     #[test]
