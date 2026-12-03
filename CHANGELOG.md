@@ -7,6 +7,47 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [2.15.0] — 2026-12-04
+
+### Fixed
+
+- **A value written over `/live` to a component bridged to an output channel reached neither the output nor stayed in the component** (R-65, S-79). The web editor writes over `/live`. After such a write the server ran the logic at once and dropped the list of what had changed, so no engine write was made; on the next refresh the component was set back to the engine's old value. The same write over SOX/DASP worked. Now the `/live` path hands the resulting channel writes to the same write queue the SOX loop uses (level 17, "sox-logic").
+  - This also applies to a link made, or a component added or removed, over `/live` when the change reaches a channel.
+  - Read before upgrading: values written from the editor to such components now move the outputs. Check what those components hold before the upgrade.
+  - A component renamed to `ch<NNNN>` of an output channel, or a link drawn to a channel, over `/live` now writes its current value at once and no longer on the next one-second pass.
+  - Known limit: if the one-second refresh was already reading the engine when the write was queued, the component shows the old value for one pass and then the new one. The write itself is not lost.
+  - Without the SOX server (`--sox` not given) nothing writes logic values to channels, as before.
+  - No route or auth change: `/live` stays behind the upgrade auth gate.
+- **A SOX channel component could come to stand for another channel, and a logic write could go to that other channel** (R-66, S-80). Each engine channel has a component in the SOX tree. The tree matched components to channels by their place in the engine's channel list. That list is in no fixed order, and a reload that adds or removes a virtual channel changes it, while the tree is built once at start. After such a reload a component took the slots of another channel; a link drawn to it then read the other channel, or wrote to it at level 17. Now a channel is found by its id.
+  - Channel components are numbered in channel id order. They used to be numbered in an order that changed with every start, so a saved link to a channel component could point at another channel after a restart. With the same set of channels the numbers now stay the same.
+  - A channel that a reload removes keeps its component, which reads `Unknown` and keeps its last value. Bridges and links hold on it (as for any channel that is not `ok`) and nothing is written through it. A write from a SOX client to that component is not sent either. The log has one `SOX: channels are no longer in the engine` warning naming them, and `SOX: channels are back in the engine` if they return.
+  - A channel that a reload adds gets its component at the next start, as before; the log has one `SOX: channels have no component` line.
+  - Whether a channel is an output is taken from every refresh, not only from the list at start.
+  - A SOX write counts as a channel write only for a channel component; a user component with a high id that carries a channel number is no longer taken for one.
+  - `GET /api/read?filter=…` looked up the dynamic tags of a channel by its place in the list as well; it now uses the same numbering as the tree.
+  - Read before upgrading: the component ids of the channel components change once with this version. A saved link to or from a channel component should be checked after the upgrade. Bridges by name (`ch<NNNN>`) and `ChannelRead` are not affected.
+  - Links to channel components are saved with their channel from S-81 on (next item); a file saved before that cannot say which channel its links meant.
+- **Saved SOX components are fitted to the channels of each start** (R-66, R-67, S-81). `sox_components.json` holds the user components and their links by component id; the channel components are rebuilt from the channel list at every start. Two things went wrong at load:
+  - A saved link **into** a channel component did nothing after a restart. The logic works a link from the copy on its target, the target was a channel component, and those are not saved. The editor still showed the wire; the output was not written.
+  - When channels had been added, a saved user component whose id now belonged to a channel component replaced that channel component. The channel had no component, and the refresh then overwrote the user component's slots with the channel's.
+
+  Now the file also records which channel each channel component stood for (`channel_comps`), and the load:
+  - translates every link end that names a channel component to the id that channel has now;
+  - gives a user component whose id is taken by a channel component a free id; its parent, children, links and dynamic tags follow;
+  - puts the copy of a link back on its channel end, so a saved link into a channel writes again;
+  - sets aside a link whose channel the engine does not have at this start. Such a link is kept in the file by channel id (`parked_links`) and is back on its components at the first start that has the channel. A start without any channel (the engine did not answer) costs no wiring. A returning link meets the rules of a drawn one; if its target slot got another source while it waited, the later one stands and the returning link is dropped (counted in the warning).
+  - drops only a link that names an id which was nothing when the file was saved, or a component that is not in the file.
+
+  When the load changed anything, the log has one `SOX: saved components were fitted to the channels of this start` warning with the counts, the file as it was is kept as `sox_components.json.bak` (the copy before it as `.bak.1`), and the file is rewritten at the next save. If the copy cannot be written the file and the older copies are left as they are (`copy_kept=false` on the warning). While links are set aside, every start logs `SOX: saved links wait for channels the engine does not have` with the channels.
+  - Read before upgrading: a link into a channel that was saved by this version starts writing after a restart, where it used to stop. Check the saved links before the upgrade.
+  - A file written before this version does not say which channel its links meant. Its links to channel components are kept as they are and are not made to write; the log has `SOX: saved links to channel components come from a file that did not record their channels` at every start until they are removed or drawn again.
+  - An older version can still read a file written by this one.
+  - A user component whose saved parent is gone is put under the `control` folder. Entries of the channel record that cannot be right (an id outside the channel range, an id or channel listed twice) are ignored and counted in the warning.
+  - Removing a link that exists only on its source now reports success (it was removed before as well, but reported as not found).
+  - Not covered: dynamic tags attached to **channel** components are stored by component id and do not follow their channel when the set of channels changes.
+
+---
+
 ## [2.14.0] — 2026-12-03
 
 A channel without a value is not taken for 0.0: steps S-75, S-76 and S-77 (R-50, R-64).

@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.14.0` (`Cargo.toml`, 2026-12-03); `CHANGELOG.md` covers 2.9.0 to 2.14.0. Latest tag `v2.13.0` (2026-12-03) is on `master`; 2.14.0 is not tagged yet. Earlier tags: `v2.12.0` and `v2.11.0` (both 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.13.0+ae7c6f7` (2026-12-03; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3236 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Current version:** workspace `2.15.0` (`Cargo.toml`, 2026-12-04); `CHANGELOG.md` covers 2.9.0 to 2.15.0. Latest tag `v2.14.0` (2026-12-03) is on `master`. Earlier tags: `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.14.0+4887f62` (2026-12-03; version + git hash, readable from `/api/about` `buildInfo`).
+**Workspace:** 7 crates. Tests: 3274 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -374,7 +374,8 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-11-27 | 2.11.0 | Reload and control loops: a sensor channel without its table reads as fault, every reload path reloads `control.toml` and keeps loop state when the file is unchanged, a SIGHUP during a poll is not lost, event loop moved to `run_loop.rs` (S-58 to S-64); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.11.0+a8e0cd2` |
 | 2026-12-03 | 2.12.0 | Control reload: `sandstar-cli reload` prints the summary, a changed `control.toml` keeps the state of loops and components whose definition did not change, and the priority levels of removed control outputs are released (S-66 to S-68); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.12.0+5a1a4c3` |
 | 2026-12-03 | 2.13.0 | Sensor read path: the spike detectors follow a real change of level after 3 agreeing readings, and a read of a polled hardware input returns the value of its last poll and no longer reads the hardware (R-30; S-71, S-72); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.13.0+ae7c6f7` |
-| 2026-12-03 | 2.14.0 | A channel without a value is not taken for 0.0: a virtual channel nobody has written reads `Unknown`, and a SOX bridge or link from a channel that is not `ok` carries nothing (R-50, R-64; S-75 to S-77); see `CHANGELOG.md`. Not deployed yet |
+| 2026-12-03 | 2.14.0 | A channel without a value is not taken for 0.0: a virtual channel nobody has written reads `Unknown`, and a SOX bridge or link from a channel that is not `ok` carries nothing (R-50, R-64; S-75 to S-77); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.14.0+4887f62` |
+| 2026-12-04 | 2.15.0 | SOX logic and channels: a value written to a bridged output over `/live` reaches the channel; channel components are found by channel id, not list place; saved components and links are fitted to the channels of each start (R-65, R-66, R-67; S-79 to S-82); see `CHANGELOG.md` |
 
 ---
 

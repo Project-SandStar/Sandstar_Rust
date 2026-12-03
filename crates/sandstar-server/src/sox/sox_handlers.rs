@@ -78,7 +78,7 @@ pub const SLOT_FLAG_OPERATOR: u8 = 0x08;
 // ---- Links ----
 
 /// A Sedona component link (wiring an output slot to an input slot).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Link {
     pub from_comp: u16,
     pub from_slot: u8,
@@ -170,6 +170,9 @@ pub const NO_PARENT: u16 = 0xFFFF;
 /// never deleted, neither by request nor as part of a subtree.
 pub const FIRST_USER_COMP_ID: u16 = 7;
 
+/// The `control` folder every tree has; user logic lives under it.
+pub const CONTROL_FOLDER_COMP_ID: u16 = 6;
+
 /// Base comp_id for channel-mapped components.
 pub const CHANNEL_COMP_BASE: u16 = 100;
 
@@ -195,8 +198,29 @@ pub struct ComponentTree {
     /// Per-component execution state for stateful components (timers, counters, ramps).
     component_state: HashMap<u16, ComponentState>,
     /// Channel IDs that are output channels (direction = "out"/"AO"/"DO"/"do"/"ao").
-    /// Populated at tree build time from ChannelInfo.direction.
+    /// Taken from ChannelInfo.direction at tree build time and on every
+    /// refresh (`update_from_channels`).
     output_channel_ids: HashSet<i32>,
+    /// Channel id → the component that stands for it (R-66). The engine
+    /// lists channels in no particular order and a reload can add or remove
+    /// one, so a channel is found by its id, never by its place in the list.
+    channel_comp_by_id: HashMap<u32, u16>,
+    /// Channels that have a component but were absent from the last
+    /// refresh (removed by a reload). Their component reads `Unknown` and a
+    /// write that reaches it is not sent. Also the "warned once" record.
+    missing_channels: HashSet<u32>,
+    /// Channels seen in a refresh that have no component (added by a
+    /// reload after the tree was built); logged once each.
+    unmapped_channels: HashSet<u32>,
+    /// Links to channel components that came from a file which did not
+    /// record channels (R-66). They are kept as saved and their copy on
+    /// the channel component is not put back; drawing one again clears it.
+    unverified_links: HashSet<Link>,
+    /// Saved links whose channel the engine did not have at load. Not in
+    /// any component; written back to the file as they are.
+    parked_links: Vec<ParkedLink>,
+    /// What the last `load_user_components` changed.
+    last_load: LoadReconcile,
     /// Bridged components (`ChannelRead`, `ch<NNNN>`) whose channel has no
     /// usable value right now, with that channel. They keep their last value
     /// (R-64). Kept only to log the change once, not on every tick.
@@ -205,12 +229,141 @@ pub struct ComponentTree {
     /// now, for the same reason: (from_comp, to_comp, to_slot). The target
     /// slot keeps its last value. Kept only to log the change once.
     held_links: HashSet<(u16, u16, u8)>,
+    /// Where channel writes go when dataflow runs outside the SOX loop
+    /// (`/live`). `None` when no SOX server runs: nothing is written then.
+    channel_write_queue: Option<super::write_queue::SoxWriteQueue>,
     /// Reverse index: component name → comp_id for O(1) name lookups.
     /// Updated on add, rename, and remove. Used by the channel bridge
     /// ("chXXXX" ConstFloat matching) to avoid O(n) scans.
     name_to_comp: HashMap<String, u16>,
     /// Name intern table for deduplication and fast ID-based comparison.
     pub name_table: super::name_intern::NameInternTable,
+}
+
+/// Which channel a channel component stood for when the file was saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedChannelComp {
+    pub comp_id: u16,
+    pub channel: u32,
+}
+
+/// What loading the saved components changed to fit them to the channels
+/// of this start (R-66, R-67). See [`ComponentTree::load_user_components`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoadReconcile {
+    /// User components whose saved id is a channel component's id now:
+    /// (saved id, id given).
+    pub moved: Vec<(u16, u16)>,
+    /// Link ends and parents that named a channel component whose id is
+    /// another one now.
+    pub channel_refs_renumbered: usize,
+    /// Links dropped because they named an id that was nothing when the
+    /// file was saved, or a component that is not there.
+    pub links_dropped: usize,
+    /// Links set aside at this load because the engine does not have their
+    /// channel. They stay in the file and come back with the channel.
+    pub links_parked: usize,
+    /// Links that had been set aside and are back, their channel being there.
+    pub links_unparked: usize,
+    /// Every link set aside after this load.
+    pub parked_total: usize,
+    /// The channels the set-aside links wait for.
+    pub channels_missing: Vec<u32>,
+    /// Entries of the file's channel record that were not believed: an id
+    /// outside the channel range or a user component's, an id or a channel
+    /// listed twice.
+    pub record_entries_ignored: usize,
+    /// Link copies put back on channel components.
+    pub links_restored: usize,
+    /// Links to channel components that the file cannot vouch for.
+    pub links_unverified: usize,
+    /// Saved components left out: a second one with the same id, or one
+    /// for which no id was free.
+    pub components_dropped: usize,
+    /// Components put under the control folder because their saved parent
+    /// is gone.
+    pub reparented: usize,
+}
+
+impl LoadReconcile {
+    /// Whether what is in the tree now differs from what the file holds.
+    pub fn differs_from_file(&self) -> bool {
+        !self.moved.is_empty()
+            || self.channel_refs_renumbered > 0
+            || self.links_dropped > 0
+            || self.components_dropped > 0
+            || self.reparented > 0
+            || self.links_parked > 0
+            || self.links_unparked > 0
+            || self.record_entries_ignored > 0
+    }
+}
+
+/// Where a saved component id points after a restart.
+enum SavedRef {
+    /// The same id.
+    Same(u16),
+    /// Another id: a moved user component or a renumbered channel component.
+    Now(u16),
+    /// A channel component by today's numbering, but the file does not say
+    /// which channel it meant.
+    Unverified(u16),
+    /// A channel component whose channel the engine does not have now.
+    Missing(u32),
+    /// Nothing, and nothing when the file was saved.
+    Nothing,
+}
+
+/// Keep the saved file as it is in `<path>.bak`, and the copy that was
+/// there in `<path>.bak.1`. The new copy is complete before an older one is
+/// touched: a copy that fails (disk full, power) leaves both as they were.
+fn keep_copy_of(path: &str) -> std::io::Result<()> {
+    let backup = format!("{path}.bak");
+    let fresh = format!("{backup}.tmp");
+    std::fs::copy(path, &fresh)?;
+    let placed = (|| {
+        if Path::new(&backup).exists() {
+            std::fs::rename(&backup, format!("{backup}.1"))?;
+        }
+        std::fs::rename(&fresh, &backup)
+    })();
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    placed
+}
+
+/// What `reconcile_loaded` hands to the load.
+struct Reconciled {
+    outcome: LoadReconcile,
+    /// Links the file cannot vouch for, with the ids of this start.
+    unverified: HashSet<Link>,
+    /// Links still waiting for their channel.
+    parked: Vec<ParkedLink>,
+    /// Links whose channel is back, and whether each was unverified. Not
+    /// in any component yet.
+    returning: Vec<(Link, bool)>,
+}
+
+/// A saved link with an end on a channel the engine does not have. It is
+/// kept in the file by channel id and put back when the channel is there:
+/// a start with channels missing must not cost the wiring.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ParkedLink {
+    /// Component id of the source; not used when `from_channel` is set.
+    pub from_comp: u16,
+    pub from_slot: u8,
+    /// Component id of the target; not used when `to_channel` is set.
+    pub to_comp: u16,
+    pub to_slot: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_channel: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_channel: Option<u32>,
+    /// It came from a file that did not record channels (see
+    /// `PersistData::unverified_links`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 /// JSON persistence format for user-added SOX components.
@@ -226,6 +379,18 @@ pub struct PersistData {
     /// Old JSON files without this field work fine (defaults to empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub name_table: Vec<String>,
+    /// The channel each channel component stood for at save time, so that
+    /// links to channel components can follow their channel when the ids
+    /// change (R-66). `None` in a file written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_comps: Option<Vec<SavedChannelComp>>,
+    /// Links to channel components carried over from a file without
+    /// `channel_comps`: which channel they meant is not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_links: Vec<Link>,
+    /// Links waiting for a channel the engine did not have at the last load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked_links: Vec<ParkedLink>,
 }
 
 impl ComponentTree {
@@ -241,8 +406,15 @@ impl ComponentTree {
             persist_path: None,
             component_state: HashMap::new(),
             output_channel_ids: HashSet::new(),
+            channel_comp_by_id: HashMap::new(),
+            missing_channels: HashSet::new(),
+            unmapped_channels: HashSet::new(),
+            unverified_links: HashSet::new(),
+            parked_links: Vec::new(),
+            last_load: LoadReconcile::default(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
+            channel_write_queue: None,
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
         }
@@ -255,8 +427,15 @@ impl ComponentTree {
             next_id: 0,
             channel_comp_end: CHANNEL_COMP_BASE,
             output_channel_ids: HashSet::new(),
+            channel_comp_by_id: HashMap::new(),
+            missing_channels: HashSet::new(),
+            unmapped_channels: HashSet::new(),
+            unverified_links: HashSet::new(),
+            parked_links: Vec::new(),
+            last_load: LoadReconcile::default(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
+            channel_write_queue: None,
             manifest_db,
             user_added_ids: HashSet::new(),
             dirty: false,
@@ -629,6 +808,8 @@ impl ComponentTree {
             self.remove_link(old_from_comp, old_from_slot, to_comp, to_slot);
         }
 
+        // Drawn now, between the components as they are now.
+        self.unverified_links.remove(&link);
         if let Some(comp) = self.components.get_mut(&to_comp) {
             comp.links.push(link.clone());
         }
@@ -656,6 +837,7 @@ impl ComponentTree {
             to_comp,
             to_slot,
         };
+        self.unverified_links.remove(&link);
         let mut removed = false;
         // Remove from both components
         if let Some(comp) = self.components.get_mut(&to_comp) {
@@ -667,7 +849,13 @@ impl ComponentTree {
         }
         if from_comp != to_comp {
             if let Some(comp) = self.components.get_mut(&from_comp) {
+                // A link can live on its source alone: one saved into a
+                // channel, loaded from a file that could not vouch for it.
+                let before = comp.links.len();
                 comp.links.retain(|l| l != &link);
+                if comp.links.len() < before {
+                    removed = true;
+                }
             }
         }
         removed
@@ -827,10 +1015,17 @@ impl ComponentTree {
             links: Vec::new(),
         });
 
-        // Map each channel to a component under io (compId = 100 + index)
+        // Map each channel to a component under io (compId = 100 + index).
+        // The list is put in channel id order first: the engine's order is
+        // that of a hash map and differs from one process to the next, and
+        // links are saved by component id (R-66).
+        let mut ordered: Vec<&ChannelInfo> = channels.iter().collect();
+        ordered.sort_by_key(|ch| ch.id);
+        ordered.dedup_by_key(|ch| ch.id);
         // Auto-layout: grid of 6 columns, spaced 30 units apart
-        for (i, ch) in channels.iter().enumerate() {
+        for (i, ch) in ordered.iter().copied().enumerate() {
             let comp_id = CHANNEL_COMP_BASE + i as u16;
+            tree.channel_comp_by_id.insert(ch.id, comp_id);
             let col = (i % 6) as u8;
             let row = (i / 6) as u8;
             let x = 2 + col * 30; // grid x position
@@ -849,15 +1044,10 @@ impl ComponentTree {
         }
 
         // Record the upper bound of channel comp_ids
-        tree.channel_comp_end = CHANNEL_COMP_BASE + channels.len() as u16;
+        tree.channel_comp_end = CHANNEL_COMP_BASE + ordered.len() as u16;
 
         // Record which channel IDs are outputs so the bridge can detect them at runtime.
-        for ch in channels {
-            let d = ch.direction.to_lowercase();
-            if d == "out" || d == "ao" || d == "do" {
-                tree.output_channel_ids.insert(ch.id as i32);
-            }
-        }
+        tree.output_channel_ids = output_channel_ids_of(channels);
 
         tree
     }
@@ -942,11 +1132,41 @@ impl ComponentTree {
             .filter(|name| live_names.contains(name.as_str()))
             .collect();
 
+        let mut channel_comps: Vec<SavedChannelComp> = self
+            .channel_comp_by_id
+            .iter()
+            .map(|(channel, comp_id)| SavedChannelComp {
+                comp_id: *comp_id,
+                channel: *channel,
+            })
+            .collect();
+        channel_comps.sort_by_key(|c| c.comp_id);
+        // Only what a saved component still carries.
+        let mut unverified_links: Vec<Link> = self
+            .unverified_links
+            .iter()
+            .filter(|link| user_comps.iter().any(|c| c.links.contains(link)))
+            .cloned()
+            .collect();
+        unverified_links.sort_by_key(|l| (l.from_comp, l.from_slot, l.to_comp, l.to_slot));
+
         let data = PersistData {
             components: user_comps.into_iter().cloned().collect(),
             user_added_ids: self.user_added_ids.iter().copied().collect(),
             next_comp_id: self.next_id,
             name_table: name_entries,
+            channel_comps: Some(channel_comps),
+            unverified_links,
+            // Only those whose component ends are still there.
+            parked_links: self
+                .parked_links
+                .iter()
+                .filter(|p| {
+                    (p.from_channel.is_some() || self.components.contains_key(&p.from_comp))
+                        && (p.to_channel.is_some() || self.components.contains_key(&p.to_comp))
+                })
+                .cloned()
+                .collect(),
         };
 
         let json =
@@ -970,6 +1190,9 @@ impl ComponentTree {
     ///
     /// Restores components, user_added_ids, and next_comp_id counter.
     /// If the file doesn't exist, this is a no-op (fresh start).
+    ///
+    /// The saved ids are first fitted to the channels of this start
+    /// (`reconcile_loaded`); what that changed is in `last_load`.
     pub fn load_user_components(&mut self) -> Result<usize, String> {
         let path = self.resolve_persist_path();
         let path_ref = Path::new(&path);
@@ -981,10 +1204,18 @@ impl ComponentTree {
         let json =
             std::fs::read_to_string(&path).map_err(|e| format!("read error ({path}): {e}"))?;
 
-        let data: PersistData =
+        let mut data: PersistData =
             serde_json::from_str(&json).map_err(|e| format!("deserialize error ({path}): {e}"))?;
 
+        let records_channels = data.channel_comps.is_some();
+        let Reconciled {
+            mut outcome,
+            unverified,
+            parked,
+            returning,
+        } = self.reconcile_loaded(&mut data);
         let count = data.components.len();
+        let loaded_ids: Vec<u16> = data.components.iter().map(|c| c.comp_id).collect();
 
         // Restore interned name table entries (from persistence). A full
         // table is fine here: component names below go through intern_name,
@@ -1026,16 +1257,163 @@ impl ComponentTree {
         // Also check against max existing comp_id
         if let Some(&max_id) = self.components.keys().max() {
             if max_id >= self.next_id {
-                self.next_id = max_id + 1;
+                self.next_id = max_id.saturating_add(1);
             }
         }
+
+        // A link is worked from the copy on its target, and channel
+        // components are not saved: put the copy back on the channel end,
+        // or a saved link into a channel does nothing after a restart.
+        // Not for a link the file cannot vouch for.
+        let mut to_restore: Vec<(u16, Link)> = Vec::new();
+        for id in &loaded_ids {
+            let Some(comp) = self.components.get(id) else {
+                continue;
+            };
+            for link in &comp.links {
+                if unverified.contains(link) {
+                    continue;
+                }
+                for end in [link.from_comp, link.to_comp] {
+                    if self.is_channel_comp(end) {
+                        to_restore.push((end, link.clone()));
+                    }
+                }
+            }
+        }
+        for (channel_comp, link) in to_restore {
+            if let Some(comp) = self.components.get_mut(&channel_comp) {
+                // One incoming link per slot, as `add_link` keeps it: a
+                // file that names two is not given the second.
+                let slot_taken = link.to_comp == channel_comp
+                    && comp.links.iter().any(|l| {
+                        l.to_comp == channel_comp && l.to_slot == link.to_slot && l != &link
+                    });
+                if !slot_taken && !comp.links.contains(&link) {
+                    comp.links.push(link);
+                    outcome.links_restored += 1;
+                }
+            }
+        }
+        self.unverified_links = unverified;
+        outcome.parked_total = parked.len();
+        self.parked_links = parked;
+
+        // Links that waited for a channel which is back. What was drawn
+        // while one waited stands: a returning link whose target slot has
+        // a source by now is dropped, as is one that would close a loop or
+        // name a slot that is not there.
+        for (link, was_unverified) in returning {
+            let slots_exist = match (
+                self.components.get(&link.from_comp),
+                self.components.get(&link.to_comp),
+            ) {
+                (Some(from), Some(to)) => {
+                    self.slot_can_exist(from, link.from_slot)
+                        && self.slot_can_exist(to, link.to_slot)
+                }
+                _ => false,
+            };
+            // Any component's copy counts: a link the file cannot vouch
+            // for has none on its channel end.
+            let slot_taken = self.components.values().any(|comp| {
+                comp.links
+                    .iter()
+                    .any(|l| l.to_comp == link.to_comp && l.to_slot == link.to_slot && l != &link)
+            });
+            if !slots_exist || slot_taken {
+                outcome.links_dropped += 1;
+                continue;
+            }
+            let on_target = self
+                .components
+                .get(&link.to_comp)
+                .is_some_and(|target| target.links.contains(&link));
+            if was_unverified && !on_target {
+                if self.would_create_cycle(link.from_comp, link.to_comp) {
+                    outcome.links_dropped += 1;
+                    continue;
+                }
+                // As it was before it waited: on its user component only.
+                let on_user: Vec<u16> = [link.from_comp, link.to_comp]
+                    .into_iter()
+                    .filter(|end| self.user_added_ids.contains(end))
+                    .collect();
+                for end in on_user {
+                    if let Some(comp) = self.components.get_mut(&end) {
+                        if !comp.links.contains(&link) {
+                            comp.links.push(link.clone());
+                        }
+                    }
+                }
+                self.unverified_links.insert(link);
+                outcome.links_unparked += 1;
+                continue;
+            }
+            match self.try_add_link(link.from_comp, link.from_slot, link.to_comp, link.to_slot) {
+                Ok(()) | Err(LinkError::Duplicate) => outcome.links_unparked += 1,
+                Err(_) => outcome.links_dropped += 1,
+            }
+        }
+        outcome.links_unverified = self.unverified_links.len();
 
         tracing::info!(
             path,
             count,
             next_id = self.next_id,
+            links_restored = outcome.links_restored,
             "SOX: loaded user components from disk"
         );
+        if outcome.differs_from_file() {
+            // The file is rewritten with the ids of this start at the next
+            // save; what it held stays beside it.
+            // Without the copy the file is left alone: it is rewritten
+            // only when something else changes the tree.
+            // The copy before this one is kept too (`.bak.1`): two such
+            // starts in a row must not leave only the later file.
+            let copy_kept = match keep_copy_of(&path) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        path,
+                        error = %e,
+                        "SOX: could not keep a copy of the saved components; the file is not rewritten now"
+                    );
+                    false
+                }
+            };
+            self.dirty |= copy_kept;
+            tracing::warn!(
+                path,
+                moved = ?outcome.moved,
+                channel_refs_renumbered = outcome.channel_refs_renumbered,
+                links_dropped = outcome.links_dropped,
+                links_parked = outcome.links_parked,
+                links_unparked = outcome.links_unparked,
+                record_entries_ignored = outcome.record_entries_ignored,
+                components_dropped = outcome.components_dropped,
+                reparented = outcome.reparented,
+                copy_kept,
+                "SOX: saved components were fitted to the channels of this start"
+            );
+        }
+        if outcome.parked_total > 0 {
+            tracing::warn!(
+                path,
+                links = outcome.parked_total,
+                channels = ?outcome.channels_missing,
+                "SOX: saved links wait for channels the engine does not have; they are kept in the file and come back with the channel"
+            );
+        }
+        if outcome.links_unverified > 0 {
+            tracing::warn!(
+                path,
+                links = outcome.links_unverified,
+                records_channels,
+                "SOX: saved links to channel components come from a file that did not record their channels; check them and draw them again"
+            );
+        }
+        self.last_load = outcome;
         // Report only: nothing is dropped from what the file held.
         let report = self.integrity_report();
         if report != IntegrityReport::default() {
@@ -1049,6 +1427,312 @@ impl ComponentTree {
         Ok(count)
     }
 
+    /// What the last `load_user_components` changed.
+    pub fn last_load(&self) -> &LoadReconcile {
+        &self.last_load
+    }
+
+    /// Fit saved components to the channels of this start, before any of
+    /// them is put in the tree (R-66, R-67).
+    ///
+    /// - A reference to a channel component follows its channel: the file
+    ///   records which channel each channel component stood for.
+    /// - A user component whose id is a channel component's id now gets a
+    ///   free id; every reference to it follows.
+    /// - A link whose channel the engine does not have is set aside
+    ///   (`ParkedLink`) and comes back when the channel does. A link that
+    ///   names an id which was nothing at save time is dropped.
+    /// - A file without the channel record cannot vouch for its links to
+    ///   channel components; they are returned as unverified and left as
+    ///   they are.
+    fn reconcile_loaded(&self, data: &mut PersistData) -> Reconciled {
+        let mut out = LoadReconcile::default();
+
+        // One component per id. `NO_PARENT` is not an id a component can have.
+        let mut ids: HashSet<u16> = HashSet::new();
+        let before = data.components.len();
+        data.components
+            .retain(|c| c.comp_id != NO_PARENT && ids.insert(c.comp_id));
+        out.components_dropped = before - data.components.len();
+
+        // The channel record, entry by entry: an id that cannot have been a
+        // channel component, or an id or a channel listed twice, would send
+        // a link to a channel nobody wired it to.
+        let saved_channels: Option<HashMap<u16, u32>> =
+            data.channel_comps.as_ref().map(|entries| {
+                let mut by_comp: HashMap<u16, u32> = HashMap::new();
+                let mut channels: HashSet<u32> = HashSet::new();
+                for entry in entries {
+                    let believable = entry.comp_id >= CHANNEL_COMP_BASE
+                        && entry.comp_id != NO_PARENT
+                        && !ids.contains(&entry.comp_id)
+                        && !by_comp.contains_key(&entry.comp_id)
+                        && channels.insert(entry.channel);
+                    if believable {
+                        by_comp.insert(entry.comp_id, entry.channel);
+                    } else {
+                        out.record_entries_ignored += 1;
+                    }
+                }
+                by_comp
+            });
+
+        // Ids taken by a channel component now: move the user component to
+        // the first id past the channel components that nothing has.
+        let mut colliding: Vec<u16> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.is_channel_comp(*id))
+            .collect();
+        colliding.sort_unstable();
+        let mut user_map: HashMap<u16, u16> = HashMap::new();
+        let mut unplaced: HashSet<u16> = HashSet::new();
+        let mut given: HashSet<u16> = HashSet::new();
+        let mut candidate = self.channel_comp_end;
+        for old in colliding {
+            let mut found = None;
+            while candidate < NO_PARENT {
+                let id = candidate;
+                candidate += 1;
+                if !ids.contains(&id) && !self.components.contains_key(&id) && given.insert(id) {
+                    found = Some(id);
+                    break;
+                }
+            }
+            match found {
+                Some(new) => {
+                    user_map.insert(old, new);
+                    out.moved.push((old, new));
+                }
+                None => {
+                    unplaced.insert(old);
+                }
+            }
+        }
+        if !unplaced.is_empty() {
+            data.components.retain(|c| !unplaced.contains(&c.comp_id));
+            ids.retain(|id| !unplaced.contains(id));
+            out.components_dropped += unplaced.len();
+        }
+
+        let resolve = |r: u16| -> SavedRef {
+            if ids.contains(&r) {
+                return match user_map.get(&r) {
+                    Some(new) => SavedRef::Now(*new),
+                    None => SavedRef::Same(r),
+                };
+            }
+            if unplaced.contains(&r) {
+                return SavedRef::Nothing;
+            }
+            match &saved_channels {
+                Some(map) => match map.get(&r) {
+                    Some(channel) => match self.channel_comp_by_id.get(channel) {
+                        Some(now) if *now == r => SavedRef::Same(r),
+                        Some(now) => SavedRef::Now(*now),
+                        None => SavedRef::Missing(*channel),
+                    },
+                    // Nothing when the file was saved; it must not turn
+                    // into whatever channel has that id now.
+                    None if self.is_channel_comp(r) => SavedRef::Nothing,
+                    None => SavedRef::Same(r),
+                },
+                None if self.is_channel_comp(r) => SavedRef::Unverified(r),
+                None => SavedRef::Same(r),
+            }
+        };
+
+        let mut unverified: HashSet<Link> = HashSet::new();
+        let mut parked: HashSet<ParkedLink> = HashSet::new();
+        let mut dropped: HashSet<Link> = HashSet::new();
+        let mut renumbered: HashSet<(u16, u16)> = HashSet::new();
+        let mut newly_parked: HashSet<ParkedLink> = HashSet::new();
+        // `None`: the link leaves the component (dropped or set aside).
+        let mut fit_link = |link: &Link, was_unverified: bool| -> Option<Link> {
+            let mut ends = [link.from_comp, link.to_comp];
+            let mut waits_for: [Option<u32>; 2] = [None, None];
+            let mut doubtful = was_unverified;
+            for (end, waits) in ends.iter_mut().zip(waits_for.iter_mut()) {
+                let moved_user = user_map.contains_key(end);
+                match resolve(*end) {
+                    SavedRef::Same(_) => {}
+                    SavedRef::Now(now) => {
+                        if !moved_user {
+                            renumbered.insert((*end, now));
+                        }
+                        *end = now;
+                    }
+                    SavedRef::Unverified(_) => doubtful = true,
+                    SavedRef::Missing(channel) => *waits = Some(channel),
+                    SavedRef::Nothing => {
+                        dropped.insert(link.clone());
+                        return None;
+                    }
+                }
+            }
+            if waits_for.iter().any(Option::is_some) {
+                newly_parked.insert(ParkedLink {
+                    from_comp: if waits_for[0].is_some() { 0 } else { ends[0] },
+                    from_slot: link.from_slot,
+                    to_comp: if waits_for[1].is_some() { 0 } else { ends[1] },
+                    to_slot: link.to_slot,
+                    from_channel: waits_for[0],
+                    to_channel: waits_for[1],
+                    unverified: doubtful,
+                });
+                return None;
+            }
+            let fitted = Link {
+                from_comp: ends[0],
+                from_slot: link.from_slot,
+                to_comp: ends[1],
+                to_slot: link.to_slot,
+            };
+            if doubtful {
+                unverified.insert(fitted.clone());
+            }
+            Some(fitted)
+        };
+
+        let mut reparented = 0usize;
+        let mut returning: Vec<(Link, bool)> = Vec::new();
+        let carried: HashSet<Link> = data.unverified_links.drain(..).collect();
+        for comp in &mut data.components {
+            if let Some(new) = user_map.get(&comp.comp_id) {
+                comp.comp_id = *new;
+            }
+            if comp.parent_id != NO_PARENT {
+                match resolve(comp.parent_id) {
+                    SavedRef::Now(now) => comp.parent_id = now,
+                    SavedRef::Same(_) | SavedRef::Unverified(_) => {}
+                    // Its parent was a channel component that is gone, or
+                    // nothing at all: left where it is it would hang under
+                    // whatever has that id now. The control folder takes it.
+                    SavedRef::Missing(_) | SavedRef::Nothing => {
+                        comp.parent_id = CONTROL_FOLDER_COMP_ID;
+                        reparented += 1;
+                    }
+                }
+            }
+            comp.children = comp
+                .children
+                .iter()
+                .filter_map(|child| match resolve(*child) {
+                    SavedRef::Same(id) | SavedRef::Now(id) | SavedRef::Unverified(id) => Some(id),
+                    SavedRef::Missing(_) | SavedRef::Nothing => None,
+                })
+                .collect();
+            let mut links: Vec<Link> = Vec::with_capacity(comp.links.len());
+            for link in &comp.links {
+                if let Some(fitted) = fit_link(link, carried.contains(link)) {
+                    if !links.contains(&fitted) {
+                        links.push(fitted);
+                    }
+                }
+            }
+            comp.links = links;
+        }
+        out.links_parked = newly_parked.len();
+        parked.extend(newly_parked);
+
+        // Links set aside at an earlier load: back if their channel is.
+        for waiting in std::mem::take(&mut data.parked_links) {
+            // What a save writes: one end on a channel, the other on a
+            // component of the file. Anything else is not a link that was
+            // set aside, whether its channel is there or not.
+            let one_channel_end = waiting.from_channel.is_some() != waiting.to_channel.is_some();
+            let other_end = if waiting.from_channel.is_some() {
+                waiting.to_comp
+            } else {
+                waiting.from_comp
+            };
+            if !one_channel_end || !ids.contains(&other_end) {
+                out.links_dropped += 1;
+                continue;
+            }
+            // `Ok(Some)`: the end is there. `Ok(None)`: its channel is
+            // still missing. `Err`: its component is not in the file.
+            let end = |comp: u16, channel: Option<u32>| -> Result<Option<u16>, ()> {
+                match channel {
+                    Some(channel) => Ok(self.channel_comp_by_id.get(&channel).copied()),
+                    None if ids.contains(&comp) => {
+                        Ok(Some(user_map.get(&comp).copied().unwrap_or(comp)))
+                    }
+                    None if self.components.contains_key(&comp) && !self.is_channel_comp(comp) => {
+                        Ok(Some(comp))
+                    }
+                    None => Err(()),
+                }
+            };
+            let (Ok(from), Ok(to)) = (
+                end(waiting.from_comp, waiting.from_channel),
+                end(waiting.to_comp, waiting.to_channel),
+            ) else {
+                out.links_dropped += 1;
+                continue;
+            };
+            match (from, to) {
+                (Some(from_comp), Some(to_comp)) => {
+                    // Put back by the caller, once the components are in
+                    // the tree, under the rules a drawn link meets.
+                    returning.push((
+                        Link {
+                            from_comp,
+                            from_slot: waiting.from_slot,
+                            to_comp,
+                            to_slot: waiting.to_slot,
+                        },
+                        waiting.unverified,
+                    ));
+                }
+                _ => {
+                    parked.insert(ParkedLink {
+                        from_comp: from.filter(|_| waiting.from_channel.is_none()).unwrap_or(0),
+                        to_comp: to.filter(|_| waiting.to_channel.is_none()).unwrap_or(0),
+                        ..waiting
+                    });
+                }
+            }
+        }
+
+        // Only ids of components that are in the file.
+        data.user_added_ids = data
+            .user_added_ids
+            .iter()
+            .filter(|id| ids.contains(id))
+            .map(|id| user_map.get(id).copied().unwrap_or(*id))
+            .collect();
+
+        out.reparented = reparented;
+        out.channel_refs_renumbered = renumbered.len();
+        out.links_dropped += dropped.len();
+        let mut parked: Vec<ParkedLink> = parked.into_iter().collect();
+        parked.sort_by_key(|p| {
+            (
+                p.from_channel,
+                p.from_comp,
+                p.from_slot,
+                p.to_channel,
+                p.to_comp,
+                p.to_slot,
+            )
+        });
+        let mut missing: Vec<u32> = parked
+            .iter()
+            .flat_map(|p| [p.from_channel, p.to_channel])
+            .flatten()
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        out.channels_missing = missing;
+        Reconciled {
+            outcome: out,
+            unverified,
+            parked,
+            returning,
+        }
+    }
+
     /// Update slot values for channel-mapped components from fresh channel data.
     ///
     /// Returns the list of comp_ids that had value changes (for COV events).
@@ -1057,8 +1741,27 @@ impl ComponentTree {
         // Track output channel value changes so we can sync them to ConstFloat bridges.
         let mut output_ch_values: Vec<(i32, SlotValue)> = Vec::new();
 
-        for (i, ch) in channels.iter().enumerate() {
-            let comp_id = CHANNEL_COMP_BASE + i as u16;
+        // Directions can change with a reload; a channel that left the list
+        // is no output either.
+        self.output_channel_ids = output_channel_ids_of(channels);
+
+        // Logged once per refresh, not once per channel: an engine that
+        // answers with an empty list would otherwise write a line for each.
+        let (mut new_unmapped, mut back, mut left): (Vec<u32>, Vec<u32>, Vec<u32>) =
+            (Vec::new(), Vec::new(), Vec::new());
+        let mut seen: HashSet<u32> = HashSet::with_capacity(channels.len());
+        for ch in channels {
+            seen.insert(ch.id);
+            // By channel id, never by place in the list (R-66).
+            let Some(&comp_id) = self.channel_comp_by_id.get(&ch.id) else {
+                if self.unmapped_channels.insert(ch.id) {
+                    new_unmapped.push(ch.id);
+                }
+                continue;
+            };
+            if self.missing_channels.remove(&ch.id) {
+                back.push(ch.id);
+            }
             if let Some(comp) = self.components.get_mut(&comp_id) {
                 let mut new_slots = channel_slots(ch);
                 // Preserve existing meta value (contains canvas position coordinates)
@@ -1081,6 +1784,57 @@ impl ComponentTree {
                     changed.push(comp_id);
                 }
             }
+        }
+
+        self.unmapped_channels.retain(|id| seen.contains(id));
+
+        // A channel that left the list (removed by a reload) keeps its
+        // component, so links to it stay, but the component no longer
+        // vouches for a value: it reads `Unknown`, which the bridges and
+        // links hold on (R-64), and nothing is written through it.
+        let gone: Vec<(u32, u16)> = self
+            .channel_comp_by_id
+            .iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .map(|(id, comp_id)| (*id, *comp_id))
+            .collect();
+        for (channel_id, comp_id) in gone {
+            if self.missing_channels.insert(channel_id) {
+                left.push(channel_id);
+            }
+            if let Some(status) = self
+                .components
+                .get_mut(&comp_id)
+                .and_then(|comp| comp.slots.get_mut(7))
+            {
+                let unknown = SlotValue::Str("Unknown".into());
+                if status.value != unknown {
+                    status.value = unknown;
+                    changed.push(comp_id);
+                }
+            }
+        }
+
+        if !left.is_empty() {
+            tracing::warn!(
+                count = left.len(),
+                channels = %id_sample(&mut left),
+                "SOX: channels are no longer in the engine; their components read Unknown and are not written"
+            );
+        }
+        if !back.is_empty() {
+            tracing::info!(
+                count = back.len(),
+                channels = %id_sample(&mut back),
+                "SOX: channels are back in the engine"
+            );
+        }
+        if !new_unmapped.is_empty() {
+            tracing::info!(
+                count = new_unmapped.len(),
+                channels = %id_sample(&mut new_unmapped),
+                "SOX: channels have no component; they get one at the next start"
+            );
         }
 
         // Sync output channel values → ConstFloat bridges ("chXXXX" components).
@@ -1852,6 +2606,45 @@ impl ComponentTree {
         changed
     }
 
+    /// Give the tree the queue that takes channel writes to the engine.
+    pub fn set_channel_write_queue(&mut self, queue: super::write_queue::SoxWriteQueue) {
+        self.channel_write_queue = Some(queue);
+    }
+
+    /// Run links and components once, and hand the channel writes that
+    /// result to the engine queue. For callers outside the SOX loop.
+    ///
+    /// The SOX loop does the same every second, but only for changes made
+    /// in its own pass. A change made here and not forwarded is lost: the
+    /// next refresh sees the channel component differ from the engine and
+    /// copies the engine's old value back over the bridged component
+    /// (R-65). Writes go at level 17 as "sox-logic", as in the loop.
+    ///
+    /// Returns the number of writes queued.
+    pub fn execute_dataflow_and_forward(&mut self) -> usize {
+        let mut changed = self.execute_links();
+        changed.extend(self.execute_components());
+        let writes = self.collect_channel_writes(&changed);
+        let Some(queue) = &self.channel_write_queue else {
+            return 0;
+        };
+        let mut queued = 0;
+        for (channel_id, value) in writes {
+            if queue.submit(super::write_queue::WriteJob {
+                channel: channel_id,
+                value,
+                level: 17,
+                who: "sox-logic",
+            }) {
+                // Per client message, so not at info: a client could fill
+                // the log. The queue counts and reports what it drops.
+                tracing::debug!(channel_id, value, "SOX: logic→channel write queued (live)");
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// Collect channel write commands produced by logic→channel dataflow.
     ///
     /// After `execute_links` and `execute_components`, some link targets may be
@@ -1891,6 +2684,10 @@ impl ComponentTree {
                 .any(|link| link.to_comp == comp_id && link.to_slot == 6);
             let is_output = self.output_channel_ids.contains(&(channel_id as i32));
             if !has_link_to_out && !is_output {
+                continue;
+            }
+            // The engine no longer has this channel (R-66).
+            if self.missing_channels.contains(&channel_id) {
                 continue;
             }
             // Read the current "out" slot value (slot 6).
@@ -2001,6 +2798,51 @@ fn channel_type_name(direction: &str) -> String {
 /// Meta bit layout: bits 0-3 = security, bits 16-23 = x, bits 24-31 = y
 fn encode_meta_with_pos(x: u8, y: u8) -> i32 {
     0x01 | ((x as i32) << 16) | ((y as i32) << 24)
+}
+
+/// The first few ids of a list, in order, for a log line.
+fn id_sample(ids: &mut [u32]) -> String {
+    const SHOWN: usize = 8;
+    ids.sort_unstable();
+    let mut text = ids
+        .iter()
+        .take(SHOWN)
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if ids.len() > SHOWN {
+        text.push_str(",...");
+    }
+    text
+}
+
+/// The component id each channel gets in a tree built from `channels`:
+/// channel id order, from `CHANNEL_COMP_BASE` (R-66). For callers that have
+/// the channel list but not the tree. It matches the tree only while the
+/// engine has the channels the tree was built from.
+pub fn channel_comp_ids(channels: &[ChannelInfo]) -> HashMap<u32, u16> {
+    let mut ids: Vec<u32> = channels.iter().map(|ch| ch.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            let offset = u16::try_from(i).ok()?;
+            Some((id, CHANNEL_COMP_BASE.checked_add(offset)?))
+        })
+        .collect()
+}
+
+/// Ids of the channels whose direction makes them outputs.
+fn output_channel_ids_of(channels: &[ChannelInfo]) -> HashSet<i32> {
+    channels
+        .iter()
+        .filter(|ch| {
+            let d = ch.direction.to_lowercase();
+            d == "out" || d == "ao" || d == "do"
+        })
+        .map(|ch| ch.id as i32)
+        .collect()
 }
 
 fn channel_slots_with_pos(ch: &ChannelInfo, x: u8, y: u8) -> Vec<VirtualSlot> {
@@ -6405,10 +7247,10 @@ impl WriteRequest {
     /// If this write targets a channel-mapped component, return the
     /// engine channel ID and the float value to write.
     ///
-    /// Channel components have comp_id >= CHANNEL_COMP_BASE.
-    /// Slot 6 ("out") is the primary writable output.
+    /// Only a channel component counts, and only while the engine has its
+    /// channel. Slot 6 ("out") is the primary writable output.
     pub fn to_channel_write(&self, tree: &ComponentTree) -> Option<(u32, f64)> {
-        if self.comp_id < CHANNEL_COMP_BASE {
+        if !tree.is_channel_comp(self.comp_id) {
             return None;
         }
         // Only slot 6 ("out") is writable for channel components.
@@ -6421,6 +7263,16 @@ impl WriteRequest {
             SlotValue::Int(id) => *id as u32,
             _ => return None,
         };
+        // Removed by a reload (R-66): the write would wait for a channel
+        // of that id to come back.
+        if tree.missing_channels.contains(&channel_id) {
+            tracing::warn!(
+                comp_id = self.comp_id,
+                channel_id,
+                "SOX: write to a channel that is no longer in the engine; not sent"
+            );
+            return None;
+        }
         let value = match &self.value {
             SlotValue::Float(v) => *v as f64,
             SlotValue::Double(v) => *v,
@@ -12146,7 +12998,8 @@ mod tests {
         };
         let channels = vec![sensor("Ok", 1.0), output.clone()];
         let mut tree = ComponentTree::from_channels(&channels);
-        let (src, dst) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
+        // Components are in channel id order: 360, then 1113.
+        let (dst, src) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
         assert!(tree.add_link(src, 6, dst, 6));
 
         // The sensor drops and reports 0.0. That must not switch the output off.
@@ -12158,6 +13011,889 @@ mod tests {
         tree.update_from_channels(&[sensor("Ok", 0.0), output]);
         let changed = tree.execute_links();
         assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 0.0)]);
+    }
+
+    // ---- a channel is found by its id, not by its place in the list (R-66) ----
+
+    fn chan(id: u32, direction: &str, cur: f64) -> ChannelInfo {
+        ChannelInfo {
+            id,
+            label: format!("ch {id}"),
+            channel_type: "analog".into(),
+            direction: direction.into(),
+            enabled: true,
+            status: "Ok".into(),
+            cur,
+            raw: 0.0,
+        }
+    }
+
+    /// (channel id, out, status) of a channel component.
+    fn chan_comp(tree: &ComponentTree, comp_id: u16) -> (SlotValue, SlotValue, SlotValue) {
+        let s = &tree.get(comp_id).expect("channel component").slots;
+        (s[2].value.clone(), s[6].value.clone(), s[7].value.clone())
+    }
+
+    #[test]
+    fn components_are_numbered_in_channel_id_order_whatever_the_list_order() {
+        let a = ComponentTree::from_channels(&[
+            chan(2100, "In", 3.0),
+            chan(1113, "In", 1.0),
+            chan(1713, "In", 2.0),
+        ]);
+        let b = ComponentTree::from_channels(&[
+            chan(1713, "In", 2.0),
+            chan(2100, "In", 3.0),
+            chan(1113, "In", 1.0),
+        ]);
+        for (i, id) in [1113, 1713, 2100].into_iter().enumerate() {
+            let comp_id = CHANNEL_COMP_BASE + i as u16;
+            assert_eq!(chan_comp(&a, comp_id).0, SlotValue::Int(id));
+            assert_eq!(chan_comp(&b, comp_id).0, SlotValue::Int(id));
+            assert_eq!(a.get(comp_id).unwrap().name, format!("ch_{id}"));
+        }
+        assert_eq!(a.channel_comp_end, CHANNEL_COMP_BASE + 3);
+    }
+
+    #[test]
+    fn a_refresh_in_another_order_updates_each_channel_s_own_component() {
+        let mut tree = ComponentTree::from_channels(&[
+            chan(1113, "In", 1.0),
+            chan(1713, "In", 2.0),
+            chan(2100, "In", 3.0),
+        ]);
+        tree.update_from_channels(&[
+            chan(2100, "In", 30.0),
+            chan(1113, "In", 10.0),
+            chan(1713, "In", 20.0),
+        ]);
+        let expect = [(1113, 10.0), (1713, 20.0), (2100, 30.0)];
+        for (i, (id, cur)) in expect.into_iter().enumerate() {
+            let (ch, out, _) = chan_comp(&tree, CHANNEL_COMP_BASE + i as u16);
+            assert_eq!(ch, SlotValue::Int(id));
+            assert_eq!(out, SlotValue::Float(cur));
+        }
+    }
+
+    #[test]
+    fn a_channel_leaving_the_list_does_not_move_the_others_or_their_writes() {
+        let list = vec![
+            chan(1113, "In", 1.0),
+            chan(1713, "In", 2.0),
+            chan(2100, "In", 3.0),
+        ];
+        let mut tree = ComponentTree::from_channels(&list);
+        let (c1113, c1713, c2100) = (
+            CHANNEL_COMP_BASE,
+            CHANNEL_COMP_BASE + 1,
+            CHANNEL_COMP_BASE + 2,
+        );
+        tree.add(make_source_comp(200, 6, "const", 55.0));
+        assert!(tree.add_link(200, 1, c1713, 6));
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(1713, 55.0)]);
+
+        // A reload removes 1113; the engine lists the two that are left.
+        let changed = tree.update_from_channels(&list[1..]);
+        assert!(changed.contains(&c1113));
+        assert_eq!(chan_comp(&tree, c1713).0, SlotValue::Int(1713));
+        assert_eq!(chan_comp(&tree, c2100).0, SlotValue::Int(2100));
+        assert_eq!(chan_comp(&tree, c2100).1, SlotValue::Float(3.0));
+        // The one that left keeps its id and value but vouches for nothing.
+        let (ch, out, status) = chan_comp(&tree, c1113);
+        assert_eq!(ch, SlotValue::Int(1113));
+        assert_eq!(out, SlotValue::Float(1.0));
+        assert_eq!(status, SlotValue::Str("Unknown".into()));
+
+        // The link still writes its own channel, and only that one.
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(1713, 55.0)]);
+
+        // The one that left is reported once, not on every refresh.
+        assert!(!tree.update_from_channels(&list[1..]).contains(&c1113));
+    }
+
+    #[test]
+    fn a_channel_that_left_is_not_read_and_not_written_until_it_is_back() {
+        let list = vec![chan(360, "Out", 0.0), chan(1113, "In", 21.0)];
+        let mut tree = ComponentTree::from_channels(&list);
+        let (c360, c1113) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
+        // 1113 feeds a component; a constant is linked to output 360.
+        tree.add(make_source_comp(200, 6, "reader", 0.0));
+        assert!(tree.add_link(c1113, 6, 200, 1));
+        tree.add(make_source_comp(201, 6, "const", 1.0));
+        assert!(tree.add_link(201, 1, c360, 6));
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(
+            tree.get(200).unwrap().slots[1].value,
+            SlotValue::Float(21.0)
+        );
+
+        // Both leave. The reader keeps 21.0; nothing is written to 360.
+        tree.update_from_channels(&[]);
+        tree.get_mut(201).unwrap().slots[1].value = SlotValue::Float(0.0);
+        let changed = tree.execute_links();
+        assert!(changed.contains(&c360));
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+        assert_eq!(
+            tree.get(200).unwrap().slots[1].value,
+            SlotValue::Float(21.0)
+        );
+
+        // Back: the engine holds 1.0 on 360, the link says 0.0, so it is written.
+        tree.update_from_channels(&[chan(360, "Out", 1.0), chan(1113, "In", 22.0)]);
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 0.0)]);
+        assert_eq!(
+            tree.get(200).unwrap().slots[1].value,
+            SlotValue::Float(22.0)
+        );
+    }
+
+    #[test]
+    fn a_channel_added_after_the_start_leaves_the_components_alone() {
+        let mut tree =
+            ComponentTree::from_channels(&[chan(1113, "In", 1.0), chan(2100, "In", 3.0)]);
+        let before = tree.len();
+        // 1713 sorts between the two; it has no component until a restart.
+        tree.update_from_channels(&[
+            chan(1113, "In", 10.0),
+            chan(1713, "In", 20.0),
+            chan(2100, "In", 30.0),
+        ]);
+        assert_eq!(tree.len(), before);
+        assert_eq!(
+            chan_comp(&tree, CHANNEL_COMP_BASE),
+            (
+                SlotValue::Int(1113),
+                SlotValue::Float(10.0),
+                SlotValue::Str("Ok".into())
+            )
+        );
+        assert_eq!(
+            chan_comp(&tree, CHANNEL_COMP_BASE + 1),
+            (
+                SlotValue::Int(2100),
+                SlotValue::Float(30.0),
+                SlotValue::Str("Ok".into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_channel_whose_direction_changes_is_bridged_the_new_way() {
+        let mut tree = ComponentTree::from_channels(&[chan(360, "In", 5.0)]);
+        // A user component named after the channel: a read bridge while 360 is an input.
+        let id = 200;
+        tree.add(make_source_comp(id, 6, "ch360", 9.0));
+        tree.mark_user_added(id);
+        tree.execute_components();
+        assert_eq!(tree.get(id).unwrap().slots[1].value, SlotValue::Float(5.0));
+
+        // A reload makes 360 an output: the component now drives the channel.
+        tree.update_from_channels(&[chan(360, "Out", 5.0)]);
+        tree.get_mut(id).unwrap().slots[1].value = SlotValue::Float(7.0);
+        let changed = tree.execute_components();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 7.0)]);
+    }
+
+    #[test]
+    fn a_client_write_to_a_channel_that_left_is_not_sent() {
+        let list = vec![chan(360, "Out", 0.0), chan(1113, "In", 21.0)];
+        let mut tree = ComponentTree::from_channels(&list);
+        let write = |comp_id: u16| WriteRequest {
+            comp_id,
+            slot_id: 6,
+            value: SlotValue::Float(1.0),
+        };
+        assert_eq!(
+            write(CHANNEL_COMP_BASE).to_channel_write(&tree),
+            Some((360, 1.0))
+        );
+
+        tree.update_from_channels(&list[1..]);
+        assert_eq!(write(CHANNEL_COMP_BASE).to_channel_write(&tree), None);
+
+        tree.update_from_channels(&list);
+        assert_eq!(
+            write(CHANNEL_COMP_BASE).to_channel_write(&tree),
+            Some((360, 1.0))
+        );
+    }
+
+    #[test]
+    fn a_client_write_to_a_component_that_is_no_channel_is_no_channel_write() {
+        let mut tree = ComponentTree::from_channels(&[chan(360, "Out", 0.0)]);
+        // A user component above the channel range that happens to look like one.
+        let mut fake = make_channel_comp(300, 6, "fake", 360, 0.0);
+        fake.comp_id = 300;
+        tree.add(fake);
+        let write = WriteRequest {
+            comp_id: 300,
+            slot_id: 6,
+            value: SlotValue::Float(1.0),
+        };
+        assert_eq!(write.to_channel_write(&tree), None);
+    }
+
+    #[test]
+    fn the_numbering_helper_agrees_with_the_tree() {
+        let list = vec![
+            chan(2100, "In", 3.0),
+            chan(360, "Out", 0.0),
+            chan(1713, "In", 2.0),
+        ];
+        let tree = ComponentTree::from_channels(&list);
+        let ids = channel_comp_ids(&list);
+        assert_eq!(ids.len(), 3);
+        for (channel_id, comp_id) in ids {
+            assert_eq!(
+                chan_comp(&tree, comp_id).0,
+                SlotValue::Int(channel_id as i32)
+            );
+        }
+    }
+
+    #[test]
+    fn many_channels_leaving_at_once_are_all_marked() {
+        let list: Vec<ChannelInfo> = (1..=40).map(|i| chan(1000 + i, "In", 1.0)).collect();
+        let mut tree = ComponentTree::from_channels(&list);
+        let changed = tree.update_from_channels(&[]);
+        assert_eq!(changed.len(), 40);
+        assert!(tree.update_from_channels(&[]).is_empty());
+        assert_eq!(tree.update_from_channels(&list).len(), 40);
+    }
+
+    #[test]
+    fn a_list_with_one_id_twice_builds_one_component_for_it() {
+        let tree = ComponentTree::from_channels(&[chan(1113, "In", 1.0), chan(1113, "In", 2.0)]);
+        assert_eq!(tree.channel_comp_end, CHANNEL_COMP_BASE + 1);
+    }
+
+    // ---- saved components are fitted to the channels of the start (R-66, R-67) ----
+
+    /// A tree over `list` that saves to and loads from `path`.
+    fn tree_at(list: &[ChannelInfo], path: &str) -> ComponentTree {
+        let mut tree = ComponentTree::from_channels(list);
+        tree.set_persist_path(path.to_string());
+        tree
+    }
+
+    fn persist_file(dir: &tempfile::TempDir) -> String {
+        dir.path()
+            .join("sox_components.json")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Two channels, a `reader` fed by input 1113 and a `writer` (1.0)
+    /// linked to output 360, saved. Returns (reader id, writer id).
+    fn save_reader_and_writer(path: &str) -> (Vec<ChannelInfo>, u16, u16) {
+        let list = vec![chan(360, "Out", 0.0), chan(1113, "In", 21.0)];
+        let mut tree = tree_at(&list, path);
+        let (c360, c1113) = (CHANNEL_COMP_BASE, CHANNEL_COMP_BASE + 1);
+        let reader = tree.next_comp_id();
+        tree.add(make_source_comp(reader, 6, "reader", 0.0));
+        tree.mark_user_added(reader);
+        let writer = tree.next_comp_id();
+        tree.add(make_source_comp(writer, 6, "writer", 1.0));
+        tree.mark_user_added(writer);
+        assert!(tree.add_link(c1113, 6, reader, 1));
+        assert!(tree.add_link(writer, 1, c360, 6));
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        tree.save_user_components().unwrap();
+        (list, reader, writer)
+    }
+
+    fn out_of(tree: &ComponentTree, comp_id: u16) -> SlotValue {
+        tree.get(comp_id).unwrap().slots[1].value.clone()
+    }
+
+    fn id_named(tree: &ComponentTree, name: &str) -> u16 {
+        tree.comp_ids()
+            .into_iter()
+            .find(|id| tree.get(*id).unwrap().name == name)
+            .unwrap_or_else(|| panic!("no component named {name}"))
+    }
+
+    #[test]
+    fn a_saved_link_into_a_channel_writes_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+
+        let mut tree = tree_at(&list, &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(out_of(&tree, reader), SlotValue::Float(21.0));
+        assert_eq!(out_of(&tree, writer), SlotValue::Float(1.0));
+
+        // Both links got their copy on the channel end; the file is as it was.
+        assert_eq!(tree.last_load().links_restored, 2);
+        assert!(!tree.last_load().differs_from_file());
+        assert_eq!(tree.last_load().links_unverified, 0);
+        assert!(!tree.take_dirty());
+        assert!(!std::path::Path::new(&format!("{path}.bak")).exists());
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn a_saved_component_whose_id_is_a_channel_s_now_is_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (mut list, reader, writer) = save_reader_and_writer(&path);
+        // Two more channels: their components take the ids the two had.
+        list.push(chan(2000, "In", 5.0));
+        list.push(chan(2001, "In", 6.0));
+
+        let mut tree = tree_at(&list, &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        // The channel components are all there, each its own channel.
+        for (i, id) in [360, 1113, 2000, 2001].into_iter().enumerate() {
+            let comp_id = CHANNEL_COMP_BASE + i as u16;
+            assert_eq!(chan_comp(&tree, comp_id).0, SlotValue::Int(id));
+            assert!(!tree.is_user_added(comp_id));
+        }
+        let (new_reader, new_writer) = (id_named(&tree, "reader"), id_named(&tree, "writer"));
+        assert!(!tree.is_channel_comp(new_reader) && !tree.is_channel_comp(new_writer));
+        assert_ne!(new_reader, new_writer);
+        assert_eq!(
+            tree.last_load().moved,
+            vec![(reader, new_reader), (writer, new_writer)]
+        );
+        assert!(tree.is_user_added(new_reader) && tree.is_user_added(new_writer));
+        // Parent and children follow.
+        let parent = tree.get(6).unwrap();
+        assert!(parent.children.contains(&new_reader) && parent.children.contains(&new_writer));
+        assert!(!parent.children.contains(&reader) && !parent.children.contains(&writer));
+        // So do the links: the logic works as before the restart.
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(out_of(&tree, new_reader), SlotValue::Float(21.0));
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+        // A refresh does not touch the moved components.
+        tree.update_from_channels(&list);
+        assert_eq!(tree.get(new_writer).unwrap().slots.len(), 2);
+
+        // The file is rewritten, and what it held is kept.
+        assert!(tree.last_load().differs_from_file());
+        assert!(tree.take_dirty());
+        let kept = std::fs::read_to_string(format!("{path}.bak")).unwrap();
+        assert_eq!(kept, std::fs::read_to_string(&path).unwrap());
+        tree.save_user_components().unwrap();
+        assert_ne!(kept, std::fs::read_to_string(&path).unwrap());
+
+        // The rewritten file loads without another change.
+        let mut again = tree_at(&list, &path);
+        assert_eq!(again.load_user_components().unwrap(), 2);
+        assert!(!again.last_load().differs_from_file());
+        assert!(!again.take_dirty());
+        let changed = again.execute_links();
+        assert_eq!(again.collect_channel_writes(&changed), vec![(360, 1.0)]);
+    }
+
+    #[test]
+    fn saved_links_follow_their_channels_when_the_ids_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (mut list, _, _) = save_reader_and_writer(&path);
+        // A channel that sorts first moves every channel component up by one.
+        list.push(chan(200, "In", 99.0));
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(chan_comp(&tree, CHANNEL_COMP_BASE).0, SlotValue::Int(200));
+        let changed = tree.execute_links();
+        // Still output 360 and input 1113, not their neighbours.
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(
+            out_of(&tree, id_named(&tree, "reader")),
+            SlotValue::Float(21.0)
+        );
+        assert_eq!(tree.last_load().channel_refs_renumbered, 2);
+        assert_eq!(tree.last_load().links_dropped, 0);
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn a_saved_link_whose_channel_is_gone_is_dropped_and_the_rest_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, _) = save_reader_and_writer(&path);
+
+        // Output 360 is no longer configured.
+        let mut tree = tree_at(&list[1..], &path);
+        tree.load_user_components().unwrap();
+        let (reader, writer) = (id_named(&tree, "reader"), id_named(&tree, "writer"));
+        assert!(tree.get(writer).unwrap().links.is_empty());
+        assert_eq!(tree.get(reader).unwrap().links.len(), 1);
+        let changed = tree.execute_links();
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+        assert_eq!(out_of(&tree, reader), SlotValue::Float(21.0));
+        // Set aside, not dropped.
+        assert_eq!(tree.last_load().links_dropped, 0);
+        assert_eq!(tree.last_load().links_parked, 1);
+        assert_eq!(tree.last_load().channels_missing, vec![360]);
+        assert!(tree.take_dirty());
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+        tree.save_user_components().unwrap();
+
+        // Another start without it: still waiting, and the file is left alone.
+        let mut still = tree_at(&list[1..], &path);
+        still.load_user_components().unwrap();
+        assert_eq!(still.last_load().parked_total, 1);
+        assert!(!still.last_load().differs_from_file());
+        assert!(!still.take_dirty());
+
+        // The channel is back, among others that shift the ids: so is the link.
+        let mut back = list.clone();
+        back.push(chan(200, "In", 9.0));
+        let mut tree = tree_at(&back, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_unparked, 1);
+        assert_eq!(tree.last_load().parked_total, 0);
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(
+            out_of(&tree, id_named(&tree, "reader")),
+            SlotValue::Float(21.0)
+        );
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn a_start_without_any_channel_costs_no_wiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+
+        // The engine did not answer: the tree has no channel component.
+        let mut tree = tree_at(&[], &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        assert_eq!(tree.last_load().links_parked, 2);
+        assert_eq!(tree.last_load().links_dropped, 0);
+        assert_eq!(tree.last_load().channels_missing, vec![360, 1113]);
+        assert!(tree.get(reader).unwrap().links.is_empty());
+        tree.execute_links();
+        assert!(tree.take_dirty());
+        tree.save_user_components().unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_unparked, 2);
+        let changed = tree.execute_links();
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(360, 1.0)]);
+        assert_eq!(out_of(&tree, reader), SlotValue::Float(21.0));
+        assert_eq!(tree.get(writer).unwrap().links.len(), 1);
+    }
+
+    #[test]
+    fn a_link_drawn_while_another_waited_stands_when_that_one_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        // The reader is fed by 1113; start without 1113, so that link waits.
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        let mut tree = tree_at(&list[..1], &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().parked_total, 1);
+        // Meanwhile the operator feeds the reader from the writer.
+        assert!(tree.add_link(writer, 1, reader, 1));
+        tree.save_user_components().unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        // One source on the slot: the one drawn later.
+        let incoming: Vec<&Link> = tree
+            .get(reader)
+            .unwrap()
+            .links
+            .iter()
+            .filter(|l| l.to_comp == reader && l.to_slot == 1)
+            .collect();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].from_comp, writer);
+        assert_eq!(tree.last_load().links_unparked, 0);
+        assert_eq!(tree.last_load().links_dropped, 1);
+        assert_eq!(tree.last_load().parked_total, 0);
+        tree.execute_links();
+        assert_eq!(out_of(&tree, reader), SlotValue::Float(1.0));
+    }
+
+    #[test]
+    fn hand_written_parked_links_that_no_save_writes_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, _) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["parked_links"] = serde_json::json!([
+            // no channel end; both ends on channels
+            {"from_comp": 0, "from_slot": 0, "to_comp": 1, "to_slot": 0},
+            {"from_comp": 0, "from_slot": 6, "to_comp": 0, "to_slot": 6,
+             "from_channel": 1113, "to_channel": 360},
+            // its component is not in the file
+            {"from_comp": 0, "from_slot": 6, "to_comp": 5000, "to_slot": 1,
+             "from_channel": 1113}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        assert_eq!(tree.last_load().links_dropped, 3);
+        assert_eq!(tree.last_load().links_unparked, 0);
+        assert_eq!(tree.last_load().parked_total, 0);
+        assert!(tree.get(0).unwrap().links.is_empty());
+        assert_eq!(tree.get(reader).unwrap().links.len(), 1);
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn parked_entries_no_save_writes_are_dropped_while_their_channel_is_missing_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, _) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["parked_links"] = serde_json::json!([
+            // both ends on channels, neither there
+            {"from_comp": 0, "from_slot": 6, "to_comp": 0, "to_slot": 6,
+             "from_channel": 9001, "to_channel": 9002},
+            // a missing channel and a component that is not of the file
+            {"from_comp": 0, "from_slot": 6, "to_comp": CONTROL_FOLDER_COMP_ID, "to_slot": 1,
+             "from_channel": 9001}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_dropped, 2);
+        assert_eq!(tree.last_load().parked_total, 0);
+        tree.save_user_components().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved
+            .get("parked_links")
+            .and_then(|p| p.as_array())
+            .is_none_or(|p| p.is_empty()));
+    }
+
+    #[test]
+    fn a_returning_link_the_file_cannot_vouch_for_meets_the_same_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["parked_links"] = serde_json::json!([
+            // the reader's input has its source already
+            {"from_comp": 0, "from_slot": 7, "to_comp": reader, "to_slot": 1,
+             "from_channel": 1113, "unverified": true},
+            // fine: waits on the writer only, marked
+            {"from_comp": writer, "from_slot": 1, "to_comp": 0, "to_slot": 7,
+             "to_channel": 1113, "unverified": true}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_dropped, 1);
+        assert_eq!(tree.last_load().links_unparked, 1);
+        assert_eq!(tree.last_load().links_unverified, 1);
+        let c1113 = CHANNEL_COMP_BASE + 1;
+        let kept = Link {
+            from_comp: writer,
+            from_slot: 1,
+            to_comp: c1113,
+            to_slot: 7,
+        };
+        assert!(tree.get(writer).unwrap().links.contains(&kept));
+        assert!(!tree.get(c1113).unwrap().links.contains(&kept));
+        assert_eq!(tree.get(reader).unwrap().links.len(), 1);
+    }
+
+    #[test]
+    fn a_returning_link_yields_to_a_marked_link_on_the_same_channel_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // First the marked one, on the writer only; then one that the file
+        // vouches for, onto the same slot of the same channel component.
+        json["parked_links"] = serde_json::json!([
+            {"from_comp": writer, "from_slot": 1, "to_comp": 0, "to_slot": 7,
+             "to_channel": 1113, "unverified": true},
+            {"from_comp": reader, "from_slot": 1, "to_comp": 0, "to_slot": 7,
+             "to_channel": 1113}
+        ]);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().links_unparked, 1);
+        assert_eq!(tree.last_load().links_dropped, 1);
+        let c1113 = CHANNEL_COMP_BASE + 1;
+        let onto_slot = tree
+            .comp_ids()
+            .into_iter()
+            .flat_map(|id| tree.get(id).unwrap().links.clone())
+            .filter(|l| l.to_comp == c1113 && l.to_slot == 7)
+            .collect::<HashSet<Link>>();
+        assert_eq!(onto_slot.len(), 1);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_made_leaves_the_file_and_the_older_copies_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, _) = save_reader_and_writer(&path);
+        let original = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(format!("{path}.bak"), "older").unwrap();
+        std::fs::write(format!("{path}.bak.1"), "oldest").unwrap();
+        // The copy has nowhere to go.
+        std::fs::create_dir(format!("{path}.bak.tmp")).unwrap();
+
+        // A start without channels would rewrite the file.
+        let mut tree = tree_at(&list[..1], &path);
+        tree.load_user_components().unwrap();
+        assert!(tree.last_load().differs_from_file());
+        assert!(!tree.take_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            "older"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak.1")).unwrap(),
+            "oldest"
+        );
+    }
+
+    #[test]
+    fn the_copy_before_the_last_one_is_kept_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, _) = save_reader_and_writer(&path);
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        // A start without channels, then one with them: two rewrites.
+        let mut tree = tree_at(&[], &path);
+        tree.load_user_components().unwrap();
+        tree.save_user_components().unwrap();
+        let parked = std::fs::read_to_string(&path).unwrap();
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak")).unwrap(),
+            parked
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{path}.bak.1")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn a_parked_link_goes_with_its_component_when_that_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, _, writer) = save_reader_and_writer(&path);
+        let mut tree = tree_at(&list[1..], &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().parked_total, 1);
+        tree.remove(writer);
+        tree.save_user_components().unwrap();
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.last_load().parked_total, 0);
+        assert_eq!(tree.last_load().links_unparked, 0);
+        assert!(tree.get(CHANNEL_COMP_BASE).unwrap().links.is_empty());
+    }
+
+    #[test]
+    fn a_moved_component_gets_a_free_id_even_when_the_file_s_counter_is_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (mut list, reader, _) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["next_comp_id"] = serde_json::json!(65535);
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        list.push(chan(2000, "In", 5.0));
+
+        let mut tree = tree_at(&list, &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        assert_eq!(tree.last_load().components_dropped, 0);
+        let new_reader = id_named(&tree, "reader");
+        assert_eq!(tree.last_load().moved, vec![(reader, new_reader)]);
+        assert!(!tree.is_channel_comp(new_reader));
+        assert_eq!(chan_comp(&tree, reader).0, SlotValue::Int(2000));
+    }
+
+    #[test]
+    fn a_parent_that_is_gone_puts_the_component_under_the_control_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, _) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // Hung under the component of channel 360, which then goes.
+        for comp in json["components"].as_array_mut().unwrap() {
+            if comp["comp_id"] == serde_json::json!(reader) {
+                comp["parent_id"] = serde_json::json!(CHANNEL_COMP_BASE);
+            }
+        }
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut tree = tree_at(&list[1..], &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(tree.get(reader).unwrap().parent_id, CONTROL_FOLDER_COMP_ID);
+        assert_eq!(tree.last_load().reparented, 1);
+        // The channel component that has that id now got no child.
+        assert!(tree.get(CHANNEL_COMP_BASE).unwrap().children.is_empty());
+    }
+
+    /// Rewrite the saved file the way a version before the channel record wrote it.
+    fn strip_channel_record(path: &str) {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let map = json.as_object_mut().unwrap();
+        assert!(map.remove("channel_comps").is_some());
+        map.remove("unverified_links");
+        std::fs::write(path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_the_channel_record_loads_and_its_channel_links_are_not_revived() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        strip_channel_record(&path);
+
+        let mut tree = tree_at(&list, &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        // As before this version: the link into the channel does nothing,
+        // the link out of it works from its copy on the reader.
+        let changed = tree.execute_links();
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+        assert_eq!(out_of(&tree, reader), SlotValue::Float(21.0));
+        assert_eq!(tree.last_load().links_unverified, 2);
+        assert_eq!(tree.last_load().links_restored, 0);
+        assert!(!tree.last_load().differs_from_file());
+        assert!(!tree.take_dirty());
+
+        // Saving records the channels but not a promise about those links.
+        tree.save_user_components().unwrap();
+        let mut second = tree_at(&list, &path);
+        second.load_user_components().unwrap();
+        assert_eq!(second.last_load().links_unverified, 2);
+        assert_eq!(second.last_load().links_restored, 0);
+        let changed = second.execute_links();
+        assert!(second.collect_channel_writes(&changed).is_empty());
+
+        // Drawing the link again makes it a known one.
+        assert!(second.remove_link(writer, 1, CHANNEL_COMP_BASE, 6));
+        assert!(second.add_link(writer, 1, CHANNEL_COMP_BASE, 6));
+        second.save_user_components().unwrap();
+        let mut third = tree_at(&list, &path);
+        third.load_user_components().unwrap();
+        assert_eq!(third.last_load().links_unverified, 1);
+        let changed = third.execute_links();
+        assert_eq!(third.collect_channel_writes(&changed), vec![(360, 1.0)]);
+    }
+
+    #[test]
+    fn a_file_without_the_channel_record_still_has_its_colliding_components_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (mut list, reader, _) = save_reader_and_writer(&path);
+        strip_channel_record(&path);
+        list.push(chan(2000, "In", 5.0));
+
+        let mut tree = tree_at(&list, &path);
+        tree.load_user_components().unwrap();
+        assert_eq!(chan_comp(&tree, reader).0, SlotValue::Int(2000));
+        let new_reader = id_named(&tree, "reader");
+        assert!(!tree.is_channel_comp(new_reader));
+        assert_eq!(tree.last_load().moved, vec![(reader, new_reader)]);
+        assert_eq!(tree.last_load().links_unverified, 2);
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn a_damaged_file_is_loaded_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = persist_file(&dir);
+        let (list, reader, writer) = save_reader_and_writer(&path);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        {
+            let comps = json["components"].as_array_mut().unwrap();
+            // The first component twice, a parent that is nothing, a link
+            // to itself, and a link from an id that was nothing at save time
+            // but is inside the channel range of a larger start.
+            let twin = comps[0].clone();
+            comps.push(twin);
+            comps[1]["parent_id"] = serde_json::json!(40000);
+            let me = comps[1]["comp_id"].clone();
+            let links = comps[1]["links"].as_array_mut().unwrap();
+            links.push(
+                serde_json::json!({"from_comp": me, "from_slot": 1, "to_comp": me, "to_slot": 1}),
+            );
+            links.push(
+                serde_json::json!({"from_comp": 104, "from_slot": 6, "to_comp": me, "to_slot": 1}),
+            );
+            json["user_added_ids"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(65535));
+            json["channel_comps"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"comp_id": 100, "channel": 999}));
+        }
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+
+        let mut bigger = list.clone();
+        for id in [3000, 3001, 3002] {
+            bigger.push(chan(id, "In", 1.0));
+        }
+        let mut tree = tree_at(&bigger, &path);
+        assert_eq!(tree.load_user_components().unwrap(), 2);
+        assert_eq!(tree.last_load().components_dropped, 1);
+        assert_eq!(tree.last_load().links_dropped, 1);
+        // The second entry for component 100 is not believed.
+        assert_eq!(tree.last_load().record_entries_ignored, 1);
+        // An id in the user list without a component is no user component.
+        assert!(!tree.is_user_added(65535));
+        let (new_reader, new_writer) = (id_named(&tree, "reader"), id_named(&tree, "writer"));
+        assert_ne!((new_reader, new_writer), (reader, writer));
+        // No link names channel component 104 (channel 3002).
+        for id in [new_reader, new_writer] {
+            assert!(tree
+                .get(id)
+                .unwrap()
+                .links
+                .iter()
+                .all(|l| l.from_comp != 104 && l.to_comp != 104));
+        }
+        tree.execute_links();
+        tree.execute_components();
+    }
+
+    #[test]
+    fn a_file_from_this_version_is_read_as_before_by_its_fields() {
+        // The two new fields are optional: a file with only the old ones parses.
+        let old = r#"{"components":[],"user_added_ids":[],"next_comp_id":7}"#;
+        let data: PersistData = serde_json::from_str(old).unwrap();
+        assert!(data.channel_comps.is_none());
+        assert!(data.unverified_links.is_empty());
     }
 
     // ---- Save/Hibernate invoke tests ----

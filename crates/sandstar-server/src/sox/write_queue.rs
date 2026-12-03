@@ -7,8 +7,8 @@
 //! command queue, which five clients share and which is not read during a
 //! poll, so SOX could fill it and hold up REST and the editor. Now:
 //!
-//! - the SOX loop hands writes over with [`SoxWriteQueue::submit`], which
-//!   never waits; a full queue or a non-finite value drops the write;
+//! - the SOX loop, and the `/live` path through the component tree (S-79),
+//!   hand writes over with [`SoxWriteQueue::submit`], which never waits; a full queue or a non-finite value drops the write;
 //! - a single writer sends them one at a time, so SOX waits on at most one
 //!   write at a time. A write that timed out stays in the engine queue and
 //!   may still run, so after a long hang up to one write per timeout period
@@ -22,7 +22,8 @@
 //! failure is counted and logged (one `warn` per minute for all of them, each
 //! dropped write at `debug` with its channel, level and value).
 //!
-//! The writer ends when the queue is dropped (the SOX task ends).
+//! The writer ends when every copy of the queue is dropped: the SOX task's
+//! and the one the component tree holds for the `/live` path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,7 +129,9 @@ impl Report {
     }
 }
 
-/// Sending side, owned by the SOX loop.
+/// Sending side. The SOX loop owns one; the component tree holds a copy so
+/// that dataflow run outside the loop (`/live`) reaches the same writer.
+#[derive(Clone)]
 pub struct SoxWriteQueue {
     tx: mpsc::Sender<WriteJob>,
     report: Arc<Report>,
@@ -149,7 +152,7 @@ impl SoxWriteQueue {
 
     /// Hand a write to the writer without waiting. Returns `false` when it
     /// was dropped (non-finite value, queue full, or the writer is gone).
-    pub fn submit(&mut self, job: WriteJob) -> bool {
+    pub fn submit(&self, job: WriteJob) -> bool {
         // The engine rejects these too; dropping here counts them (R-9).
         if !job.value.is_finite() {
             self.report.drop_jobs(&[job], "non-finite value");
@@ -166,6 +169,19 @@ impl SoxWriteQueue {
                 false
             }
         }
+    }
+
+    /// A queue with no writer: the test reads what was submitted.
+    #[cfg(test)]
+    pub(crate) fn for_test(capacity: usize) -> (Self, mpsc::Receiver<WriteJob>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                report: Arc::new(Report::new()),
+            },
+            rx,
+        )
     }
 
     /// Writes dropped so far (non-finite, queue full, writer stopped, or
@@ -301,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn writes_reach_the_engine_with_their_level_and_who() {
         let (eh, seen) = engine(Mode::Answer);
-        let mut q = SoxWriteQueue::spawn(eh);
+        let q = SoxWriteQueue::spawn(eh);
         assert!(q.submit(job(1, 1.5, 8)));
         settle().await;
         assert!(q.submit(WriteJob {
@@ -322,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_keeps_the_last_value_per_channel_and_level() {
         let (eh, seen) = engine(Mode::Answer);
-        let mut q = SoxWriteQueue::spawn(eh);
+        let q = SoxWriteQueue::spawn(eh);
         // Submitted before the writer runs: taken as one batch.
         for j in [
             job(1, 1.0, 8),
@@ -343,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_queue_drops_without_waiting() {
         let (eh, _seen) = engine(Mode::Hang);
-        let mut q = SoxWriteQueue::spawn_with_capacity(eh, 2);
+        let q = SoxWriteQueue::spawn_with_capacity(eh, 2);
         assert!(q.submit(job(1, 1.0, 8)));
         assert!(q.submit(job(2, 1.0, 8)));
         // The writer has not run yet; the queue holds two.
@@ -355,7 +371,7 @@ mod tests {
     #[tokio::test]
     async fn a_non_finite_value_is_dropped_before_the_queue() {
         let (eh, seen) = engine(Mode::Answer);
-        let mut q = SoxWriteQueue::spawn(eh);
+        let q = SoxWriteQueue::spawn(eh);
         for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(!q.submit(job(1, v, 8)));
         }
@@ -367,7 +383,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn at_most_one_write_waits_in_the_engine() {
         let (eh, seen) = engine(Mode::Hang);
-        let mut q = SoxWriteQueue::spawn(eh);
+        let q = SoxWriteQueue::spawn(eh);
         for ch in 0..10 {
             assert!(q.submit(job(ch, 1.0, 8)));
         }
@@ -378,7 +394,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_engine_timeout_drops_the_rest_of_the_batch() {
         let (eh, seen) = engine(Mode::Hang);
-        let mut q = SoxWriteQueue::spawn(eh);
+        let q = SoxWriteQueue::spawn(eh);
         for ch in 0..5 {
             assert!(q.submit(job(ch, 1.0, 8)));
         }
@@ -398,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn an_engine_error_is_counted_and_the_batch_goes_on() {
         let (eh, seen) = engine(Mode::FailChannel1);
-        let mut q = SoxWriteQueue::spawn(eh);
+        let q = SoxWriteQueue::spawn(eh);
         for ch in [1, 2, 3] {
             assert!(q.submit(job(ch, 1.0, 8)));
         }

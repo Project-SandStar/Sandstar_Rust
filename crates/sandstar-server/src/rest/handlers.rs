@@ -15,7 +15,7 @@ use axum::{Extension, Json};
 use super::error::AppError;
 use super::types::*;
 use super::EngineHandle;
-use crate::sox::sox_handlers::CHANNEL_COMP_BASE;
+use crate::sox::sox_handlers::channel_comp_ids;
 use crate::sox::DynSlotStoreHandle;
 
 /// Check if the client wants Zinc wire format.
@@ -112,25 +112,27 @@ pub async fn read(
         let limit = params.limit.unwrap_or(100);
         let expr = super::filter::parse(filter);
 
-        // Build a channel-index → dyn_tags lookup if the DynSlotStore is available.
-        // Channel components have comp_id = CHANNEL_COMP_BASE + index.
+        // Dynamic tags hang on the channel's SOX component. Its id comes from
+        // the channel id order, as in the tree, not from the place in this
+        // list, which is in no fixed order (R-66).
+        let comp_ids = channel_comp_ids(&all);
         let dyn_store_lock = dyn_store_ext
             .as_ref()
             .map(|Extension(ds)| crate::lock::read_or_recover(ds, "dyn slot store"));
 
         let matched: Vec<_> = all
             .iter()
-            .enumerate()
-            .filter(|(i, ch)| match &expr {
+            .filter(|ch| match &expr {
                 Ok(f) => {
-                    let comp_id = CHANNEL_COMP_BASE + *i as u16;
-                    let tags = dyn_store_lock.as_ref().and_then(|ds| ds.get_all(comp_id));
+                    let tags = comp_ids
+                        .get(&ch.id)
+                        .and_then(|comp_id| dyn_store_lock.as_ref()?.get_all(*comp_id));
                     super::filter::matches_with_tags(f, ch, tags)
                 }
                 Err(_) => matches_simple(ch, filter),
             })
-            .map(|(_, ch)| ch.clone())
             .take(limit)
+            .cloned()
             .collect();
         // Drop the lock before building the response.
         drop(dyn_store_lock);

@@ -173,6 +173,14 @@ async fn run_sox_server(
         *crate::lock::write_or_recover(&shared_tree, "SOX component tree") = initial_tree;
     }
 
+    // Channel writes go through one bounded queue and one writer (R-40).
+    // The tree holds a copy, set after the tree above is in place: dataflow
+    // that `/live` runs outside this loop writes through the same queue
+    // (S-79). Until here the tree has no queue and `/live` writes nothing.
+    let write_queue = write_queue::SoxWriteQueue::spawn(engine_handle.clone());
+    crate::lock::write_or_recover(&shared_tree, "SOX component tree")
+        .set_channel_write_queue(write_queue.clone());
+
     // Load persisted user-added components from disk (survives restarts).
     {
         let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
@@ -193,6 +201,13 @@ async fn run_sox_server(
         format!("{config_dir}/dyn_slots.json")
     };
 
+    // Read before the dyn store is locked: the tree lock comes first
+    // wherever both are held.
+    let moved_at_load = crate::lock::read_or_recover(&shared_tree, "SOX component tree")
+        .last_load()
+        .moved
+        .clone();
+
     // Load persisted dynamic tags from disk (survives restarts).
     {
         let mut ds = crate::lock::write_or_recover(&dyn_store_handle, "dyn slot store");
@@ -200,6 +215,10 @@ async fn run_sox_server(
             Ok(0) => debug!("dyn_slots: no persisted tags to load"),
             Ok(n) => info!(count = n, "dyn_slots: restored persisted tags"),
             Err(e) => warn!("dyn_slots: failed to load persisted tags: {e}"),
+        }
+        // User components that were given another id at load keep their tags.
+        if !moved_at_load.is_empty() {
+            ds.move_components(&moved_at_load);
         }
     }
 
@@ -210,8 +229,6 @@ async fn run_sox_server(
     cleanup_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut tree_refresh_interval = tokio::time::interval(Duration::from_secs(1));
-    // Channel writes go through one bounded queue and one writer (R-40).
-    let mut write_queue = write_queue::SoxWriteQueue::spawn(engine_handle.clone());
     tree_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Last refresh-failure warning; the refresh runs every second, so further
     // failures within REFRESH_WARN_INTERVAL are logged at debug.
