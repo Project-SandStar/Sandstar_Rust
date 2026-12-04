@@ -270,6 +270,10 @@ pub struct ComponentTree {
     /// value that is not a number. Kept only to log each once (R-69).
     refused_links: HashSet<LinkKey>,
     refused_bridges: HashSet<(u16, u16)>,
+    /// Components that keep state and were not evaluated at the last pass
+    /// because an input they rest on has had no reading yet. Kept only to
+    /// log each once (R-65).
+    frozen_comps: HashSet<u16>,
     /// Where channel writes go when dataflow runs outside the SOX loop
     /// (`/live`). `None` when no SOX server runs: nothing is written then.
     channel_write_queue: Option<super::write_queue::SoxWriteQueue>,
@@ -467,6 +471,7 @@ impl ComponentTree {
             tainted_slots: HashMap::new(),
             refused_links: HashSet::new(),
             refused_bridges: HashSet::new(),
+            frozen_comps: HashSet::new(),
             channel_write_queue: None,
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
@@ -500,6 +505,7 @@ impl ComponentTree {
             tainted_slots: HashMap::new(),
             refused_links: HashSet::new(),
             refused_bridges: HashSet::new(),
+            frozen_comps: HashSet::new(),
             channel_write_queue: None,
             manifest_db,
             user_added_ids: HashSet::new(),
@@ -587,6 +593,8 @@ impl ComponentTree {
         self.fed_links.retain(|(_, to, _)| *to != comp_id);
         self.slot_settle.retain(|(id, _), _| *id != comp_id);
         self.tainted_slots.retain(|(id, _), _| *id != comp_id);
+        self.frozen_comps.remove(&comp_id);
+        self.component_state.remove(&comp_id);
         Some(comp)
     }
 
@@ -661,6 +669,7 @@ impl ComponentTree {
             self.fed_links.retain(|(_, to, _)| to != id);
             self.slot_settle.retain(|(held, _), _| held != id);
             self.tainted_slots.retain(|(held, _), _| held != id);
+            self.frozen_comps.remove(id);
         }
         for peer in peers {
             if let Some(comp) = self.components.get_mut(&peer) {
@@ -2220,6 +2229,45 @@ impl ComponentTree {
             }
         }
 
+        // What each component computes in this pass rests on what its
+        // linked slots hold (R-65).
+        let mut comp_settle: HashMap<u16, u16> = HashMap::new();
+        for (&(comp_id, _), &left) in &self.slot_settle {
+            let entry = comp_settle.entry(comp_id).or_insert(0);
+            if left > *entry {
+                *entry = left;
+            }
+        }
+        self.comp_settle = comp_settle;
+
+        // A component that keeps state is not evaluated while an input it
+        // rests on has had no reading: what it would latch, count or time
+        // from a saved or default value would still be in its output after
+        // the input is fed. Its outputs and its state stay as they are.
+        // Components without state compute as always; they right
+        // themselves in one pass.
+        //
+        // A stall does not lift this: a component that was fed before it
+        // keeps running on the last readings, one that never was stays as
+        // it is.
+        let mut frozen: HashSet<u16> = HashSet::new();
+        evaluations.retain(|(comp_id, kit_id, type_id)| {
+            let waits = keeps_state(*kit_id, *type_id)
+                && (self.unfed_now.contains(comp_id)
+                    || self.comp_settle.get(comp_id).is_some_and(|left| *left > 0));
+            if waits {
+                frozen.insert(*comp_id);
+            }
+            !waits
+        });
+        for comp_id in frozen.difference(&self.frozen_comps) {
+            tracing::info!(
+                comp_id,
+                "SOX: component keeps its state until its inputs have a reading"
+            );
+        }
+        self.frozen_comps = frozen;
+
         // Phase 2: compute outputs
         // state_update: optional new ComponentState to write back after computation
         let mut updates: ComponentUpdates = Vec::new();
@@ -2741,17 +2789,6 @@ impl ComponentTree {
                 None => {}
             }
         }
-
-        // What each component computed just now rests on what its linked
-        // slots held (R-65).
-        let mut comp_settle: HashMap<u16, u16> = HashMap::new();
-        for (&(comp_id, _), &left) in &self.slot_settle {
-            let entry = comp_settle.entry(comp_id).or_insert(0);
-            if left > *entry {
-                *entry = left;
-            }
-        }
-        self.comp_settle = comp_settle;
 
         // INPUT channels: copy sensor value → ConstFloat.
         //
@@ -3326,6 +3363,14 @@ fn channel_slots(ch: &ChannelInfo) -> Vec<VirtualSlot> {
 /// than a chain of links takes to settle after a start, so a healthy
 /// start logs nothing.
 const WITHHELD_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether a component's output depends on what it held before, in its
+/// own output slot or in `ComponentState`: Count (16), DlyOff (19), DlyOn
+/// (20), Hysteresis (25), Ramp (44), SRLatch (48), Tstat (54), UpDn (55).
+/// A new type that keeps state belongs here.
+fn keeps_state(kit_id: u8, type_id: u8) -> bool {
+    kit_id == 2 && matches!(type_id, 16 | 19 | 20 | 25 | 44 | 48 | 54 | 55)
+}
 
 /// A link by its ends: (from_comp, from_slot, to_comp, to_slot).
 type LinkKey = (u16, u8, u16, u8);
@@ -14021,6 +14066,271 @@ mod tests {
         assert!(tree.remove_link(200, 1, 201, 3));
         passes(&mut tree, 5);
         assert!(tree.tainted_slots.contains_key(&(201, 3)));
+    }
+
+    // ---- components that keep state wait for their inputs (R-65) ----
+
+    /// A Hysteresis (rising 10.0, falling 0.0) whose `in` holds a saved
+    /// 55.0 and is linked from sensor 1113; its out is false.
+    fn hysteresis_on_sensor(sensor_status: &str, sensor: f64) -> ComponentTree {
+        let mut tree = ComponentTree::from_channels(&io_channels(sensor_status, sensor));
+        let src = tree.channel_comps()[&1113];
+        let mut hyst = make_math_comp(210, NO_PARENT, "hyst", 2, 25);
+        hyst.slots[1].value = SlotValue::Bool(false);
+        hyst.slots[2].value = SlotValue::Float(55.0);
+        hyst.slots[3].value = SlotValue::Float(10.0);
+        tree.add(hyst);
+        tree.user_added_ids.insert(210);
+        assert!(tree.add_link(src, 6, 210, 2));
+        tree
+    }
+
+    fn slot_of(tree: &ComponentTree, comp: u16, slot: usize) -> SlotValue {
+        tree.components[&comp].slots[slot].value.clone()
+    }
+
+    #[test]
+    fn a_hysteresis_does_not_latch_from_a_saved_input() {
+        let mut tree = hysteresis_on_sensor("Down", 0.0);
+        passes(&mut tree, 20);
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(false));
+        assert!(tree.frozen_comps.contains(&210));
+
+        // The first reading is below the rising point: it stays off. Had
+        // it latched on the saved 55.0, 5.0 would have kept it on.
+        tree.update_from_channels(&io_channels("Ok", 5.0));
+        passes(&mut tree, 4);
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(false));
+        assert!(tree.frozen_comps.is_empty());
+
+        // And it works from then on.
+        tree.update_from_channels(&io_channels("Ok", 12.0));
+        passes(&mut tree, 2);
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(true));
+    }
+
+    #[test]
+    fn a_tstat_waits_for_its_reading_and_then_computes() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Down", 0.0));
+        let src = tree.channel_comps()[&1113];
+        tree.add(make_tstat(211, 70.0, 0.0, 4.0));
+        tree.user_added_ids.insert(211);
+        assert!(tree.add_link(src, 6, 211, 4));
+        let before: Vec<SlotValue> = (5..8).map(|i| slot_of(&tree, 211, i)).collect();
+        passes(&mut tree, 20);
+        let waiting: Vec<SlotValue> = (5..8).map(|i| slot_of(&tree, 211, i)).collect();
+        assert_eq!(before, waiting);
+
+        tree.update_from_channels(&io_channels("Ok", 5.0));
+        passes(&mut tree, 4);
+        // 5.0 is far below the setpoint: raise or lower is on now.
+        assert!(
+            slot_of(&tree, 211, 6) == SlotValue::Bool(true)
+                || slot_of(&tree, 211, 7) == SlotValue::Bool(true)
+        );
+    }
+
+    /// An unfed bridge (200, a channel that does not exist) holding `true`.
+    fn unfed_true(tree: &mut ComponentTree) {
+        let mut flag = make_source_comp(200, NO_PARENT, "ch9999", 0.0);
+        flag.slots[1].value = SlotValue::Bool(true);
+        tree.add(flag);
+        tree.user_added_ids.insert(200);
+    }
+
+    #[test]
+    fn timers_counters_and_latches_keep_their_state_while_unfed() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        unfed_true(&mut tree);
+        tree.add(make_dlyon(220, false, 3.0));
+        tree.add(make_dlyoff(221, true, 3.0));
+        tree.add(make_count(222, false, 0));
+        tree.add(make_bool_comp(223, "sr", 2, 48, 2));
+        for id in 220..=223u16 {
+            tree.user_added_ids.insert(id);
+            assert!(tree.add_link(200, 1, id, 2));
+        }
+        let before: Vec<SlotValue> = (220..=223).map(|id| slot_of(&tree, id, 1)).collect();
+        passes(&mut tree, 20);
+        let after: Vec<SlotValue> = (220..=223).map(|id| slot_of(&tree, id, 1)).collect();
+        assert_eq!(before, after);
+        for id in 220..=223u16 {
+            assert!(tree.frozen_comps.contains(&id), "{id}");
+            assert!(!tree.component_state.contains_key(&id), "{id}");
+            // The link still shows the value in the input slot.
+            assert_eq!(slot_of(&tree, id, 2), SlotValue::Bool(true), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_component_with_state_that_rests_on_no_channel_runs_at_once() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Down", 0.0));
+        let mut flag = make_source_comp(205, NO_PARENT, "flag", 0.0);
+        flag.slots[1].value = SlotValue::Bool(true);
+        tree.add(flag);
+        tree.user_added_ids.insert(205);
+        tree.add(make_bool_comp(223, "sr", 2, 48, 2));
+        tree.user_added_ids.insert(223);
+        assert!(tree.add_link(205, 1, 223, 2));
+        passes(&mut tree, 2);
+        assert_eq!(slot_of(&tree, 223, 1), SlotValue::Bool(true));
+        assert!(tree.frozen_comps.is_empty());
+    }
+
+    #[test]
+    fn a_component_without_state_still_computes_while_unfed() {
+        let (mut tree, _, src) = io_tree("Down", 0.0);
+        assert!(tree.add_link(src, 6, 201, 2));
+        tree.components.get_mut(&201).unwrap().slots[2].value = SlotValue::Float(3.0);
+        tree.components.get_mut(&201).unwrap().slots[3].value = SlotValue::Float(4.0);
+        passes(&mut tree, 2);
+        assert_eq!(bridged_out(&tree, 201, 1), 7.0);
+        assert!(tree.frozen_comps.is_empty());
+    }
+
+    #[test]
+    fn a_latch_behind_a_chain_waits_until_the_chain_has_settled() {
+        // sensor -> 201 (add) -> 210 (hysteresis). 201 holds a saved 55.0.
+        let (mut tree, dst, src) = io_tree("Down", 0.0);
+        assert!(tree.remove_link(201, 1, dst, 6));
+        assert!(tree.add_link(src, 6, 201, 2));
+        let mut hyst = make_math_comp(210, NO_PARENT, "hyst", 2, 25);
+        hyst.slots[1].value = SlotValue::Bool(false);
+        hyst.slots[3].value = SlotValue::Float(10.0);
+        tree.add(hyst);
+        tree.user_added_ids.insert(210);
+        assert!(tree.add_link(201, 1, 210, 2));
+        passes(&mut tree, 20);
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(false));
+
+        // The sensor reads 5.0: at no pass does the old 55.0 latch it.
+        tree.update_from_channels(&io_channels("Ok", 5.0));
+        for _ in 0..6 {
+            pass(&mut tree);
+            assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(false));
+        }
+        assert_eq!(bridged_out(&tree, 210, 2), 5.0);
+        assert!(tree.frozen_comps.is_empty());
+    }
+
+    #[test]
+    fn one_unfed_input_is_enough_to_make_a_latch_wait() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        unfed_true(&mut tree);
+        let mut set = make_source_comp(205, NO_PARENT, "flag", 0.0);
+        set.slots[1].value = SlotValue::Bool(true);
+        tree.add(set);
+        tree.user_added_ids.insert(205);
+        tree.add(make_bool_comp(223, "sr", 2, 48, 2));
+        tree.user_added_ids.insert(223);
+        assert!(tree.add_link(205, 1, 223, 2));
+        assert!(tree.add_link(200, 1, 223, 3));
+        passes(&mut tree, 10);
+        assert_eq!(slot_of(&tree, 223, 1), SlotValue::Bool(false));
+        assert!(tree.frozen_comps.contains(&223));
+    }
+
+    #[test]
+    fn a_latch_with_a_kept_slot_waits_until_the_slot_is_written() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        unfed_true(&mut tree);
+        tree.add(make_bool_comp(223, "sr", 2, 48, 2));
+        tree.user_added_ids.insert(223);
+        assert!(tree.add_link(200, 1, 223, 2));
+        passes(&mut tree, 3);
+        assert!(tree.remove_link(200, 1, 223, 2));
+        passes(&mut tree, 10);
+        assert_eq!(slot_of(&tree, 223, 1), SlotValue::Bool(false));
+        assert!(tree.frozen_comps.contains(&223));
+
+        // The user writes the slot (false, then true): the latch runs.
+        tree.components.get_mut(&223).unwrap().slots[2].value = SlotValue::Bool(false);
+        passes(&mut tree, 2);
+        assert!(tree.frozen_comps.is_empty());
+        tree.components.get_mut(&223).unwrap().slots[2].value = SlotValue::Bool(true);
+        passes(&mut tree, 2);
+        assert_eq!(slot_of(&tree, 223, 1), SlotValue::Bool(true));
+    }
+
+    #[test]
+    fn a_component_with_state_keeps_running_through_a_stall() {
+        let mut tree = hysteresis_on_sensor("Ok", 12.0);
+        passes(&mut tree, 4);
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(true));
+        tree.mark_channels_stale();
+        passes(&mut tree, 3);
+        assert!(tree.frozen_comps.is_empty());
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(true));
+    }
+
+    #[test]
+    fn a_stall_does_not_start_a_component_that_never_had_a_reading() {
+        let mut tree = hysteresis_on_sensor("Down", 0.0);
+        tree.mark_channels_stale();
+        passes(&mut tree, 5);
+        assert!(tree.frozen_comps.contains(&210));
+        assert_eq!(slot_of(&tree, 210, 1), SlotValue::Bool(false));
+    }
+
+    #[test]
+    fn what_a_timer_had_counted_is_still_there_after_the_wait() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        unfed_true(&mut tree);
+        tree.add(make_dlyon(220, false, 3.0));
+        tree.user_added_ids.insert(220);
+        assert!(tree.add_link(200, 1, 220, 2));
+        tree.component_state.insert(
+            220,
+            ComponentState {
+                counter: 2,
+                ..Default::default()
+            },
+        );
+        passes(&mut tree, 10);
+        assert_eq!(tree.component_state[&220].counter, 2);
+        assert_eq!(slot_of(&tree, 220, 1), SlotValue::Bool(false));
+    }
+
+    #[test]
+    fn a_ramp_and_an_up_down_counter_do_not_move_while_unfed() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        unfed_true(&mut tree);
+        tree.add(make_ramp(230, 0.0, 10.0, 1.0));
+        tree.add(make_updn(231, 4.0, false, false, 1.0, 0.0, 10.0));
+        for id in [230u16, 231] {
+            tree.user_added_ids.insert(id);
+            assert!(tree.add_link(200, 1, id, 2));
+        }
+        let before = (slot_of(&tree, 230, 1), slot_of(&tree, 231, 1));
+        passes(&mut tree, 10);
+        assert_eq!(before, (slot_of(&tree, 230, 1), slot_of(&tree, 231, 1)));
+        assert!(!tree.component_state.contains_key(&230));
+    }
+
+    #[test]
+    fn removing_a_component_drops_what_it_had_counted() {
+        let mut tree = ComponentTree::new();
+        tree.add(make_dlyon(220, true, 3.0));
+        passes(&mut tree, 2);
+        assert!(tree.component_state.contains_key(&220));
+        tree.remove(220);
+        assert!(!tree.component_state.contains_key(&220));
+    }
+
+    #[test]
+    fn a_removed_component_is_no_longer_recorded_as_waiting() {
+        let mut tree = hysteresis_on_sensor("Down", 0.0);
+        passes(&mut tree, 2);
+        assert!(tree.frozen_comps.contains(&210));
+        tree.remove(210);
+        assert!(tree.frozen_comps.is_empty());
+    }
+
+    #[test]
+    fn the_types_that_keep_state_are_the_eight_known_ones() {
+        let known: Vec<u8> = (0..=255u8).filter(|ty| keeps_state(2, *ty)).collect();
+        assert_eq!(known, vec![16, 19, 20, 25, 44, 48, 54, 55]);
+        assert!(!keeps_state(1, 100));
     }
 
     #[test]
