@@ -229,6 +229,11 @@ pub struct ComponentTree {
     /// now, for the same reason: (from_comp, to_comp, to_slot). The target
     /// slot keeps its last value. Kept only to log the change once.
     held_links: HashSet<(u16, u16, u8)>,
+    /// Set while the engine has not answered the refresh for too long
+    /// (`mark_channels_stale`), cleared by the next refresh. Bridges and
+    /// links hold on every channel while it is set, whatever a status
+    /// slot says: a client can write to that slot (R-65).
+    channels_stale: bool,
     /// Where channel writes go when dataflow runs outside the SOX loop
     /// (`/live`). `None` when no SOX server runs: nothing is written then.
     channel_write_queue: Option<super::write_queue::SoxWriteQueue>,
@@ -414,6 +419,7 @@ impl ComponentTree {
             last_load: LoadReconcile::default(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
+            channels_stale: false,
             channel_write_queue: None,
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
@@ -435,6 +441,7 @@ impl ComponentTree {
             last_load: LoadReconcile::default(),
             held_bridges: HashSet::new(),
             held_links: HashSet::new(),
+            channels_stale: false,
             channel_write_queue: None,
             manifest_db,
             user_added_ids: HashSet::new(),
@@ -1743,6 +1750,8 @@ impl ComponentTree {
     /// Returns the list of comp_ids that had value changes (for COV events).
     pub fn update_from_channels(&mut self, channels: &[ChannelInfo]) -> Vec<u16> {
         let mut changed = Vec::new();
+        // The engine answered: the statuses below are its own again.
+        self.channels_stale = false;
         // Track output channel value changes so we can sync them to ConstFloat bridges.
         let mut output_ch_values: Vec<(i32, SlotValue)> = Vec::new();
 
@@ -1892,7 +1901,7 @@ impl ComponentTree {
                     // and the target keeps the value it has (R-64).
                     if self.is_channel_comp(link.from_comp) && link.from_slot == 6 {
                         let key = (link.from_comp, link.to_comp, link.to_slot);
-                        match usable_channel_value(src_comp) {
+                        match self.vouched_channel_value(src_comp) {
                             Ok(value) => {
                                 carrying.insert(key);
                                 transfers.push((value, link.to_comp, link.to_slot));
@@ -2540,7 +2549,7 @@ impl ComponentTree {
             // not exist is not `ok` either.
             let usable: Result<SlotValue, String> = match ch_comp {
                 None => Err("no such channel".to_string()),
-                Some(c) => usable_channel_value(c),
+                Some(c) => self.vouched_channel_value(c),
             };
             let value = match usable {
                 Ok(value) => value,
@@ -2609,6 +2618,53 @@ impl ComponentTree {
         }
 
         changed
+    }
+
+    /// Mark every channel component `Stale`: the engine has not answered
+    /// for a while, so what the tree holds is no longer what the channels
+    /// read (R-65).
+    ///
+    /// Only the status changes. The value stays for display, and nothing
+    /// that feeds logic or an output takes it while the status is not `ok`
+    /// (R-64): bridges and links hold. The next refresh that succeeds
+    /// writes the engine's own status back. A channel the engine no longer
+    /// has stays `Unknown`.
+    ///
+    /// Returns the components whose status changed.
+    pub fn mark_channels_stale(&mut self) -> Vec<u16> {
+        self.channels_stale = true;
+        let stale = SlotValue::Str("Stale".into());
+        let mut ids: Vec<u16> = self
+            .channel_comp_by_id
+            .iter()
+            .filter(|(channel_id, _)| !self.missing_channels.contains(channel_id))
+            .map(|(_, comp_id)| *comp_id)
+            .collect();
+        ids.sort_unstable();
+        let mut changed = Vec::new();
+        for comp_id in ids {
+            let Some(status) = self
+                .components
+                .get_mut(&comp_id)
+                .and_then(|comp| comp.slots.get_mut(7))
+            else {
+                continue;
+            };
+            if status.value != stale {
+                status.value = stale.clone();
+                changed.push(comp_id);
+            }
+        }
+        changed
+    }
+
+    /// `usable_channel_value`, and nothing at all while the engine has not
+    /// answered the refresh: then no channel component vouches for a value.
+    fn vouched_channel_value(&self, ch: &VirtualComponent) -> Result<SlotValue, String> {
+        if self.channels_stale {
+            return Err("no refresh from the engine".to_string());
+        }
+        usable_channel_value(ch)
     }
 
     /// Give the tree the queue that takes channel writes to the engine.
@@ -12977,6 +13033,145 @@ mod tests {
         tree.remove(201);
         tree.execute_links();
         assert!(tree.held_links.is_empty());
+    }
+
+    // ---- Channel refresh stalled: components read Stale (R-65) ----
+
+    /// The tree of `sample_channels`, with channel 1713 feeding three
+    /// things: a logic input (201.in1, holding 70.0), a bridge component
+    /// "ch1713" (200, holding 70.0) and the `out` of channel 2100.
+    fn fed_tree() -> (ComponentTree, u16, u16) {
+        let mut tree = ComponentTree::from_channels(&sample_channels());
+        let src = tree.channel_comps()[&1713];
+        let dst = tree.channel_comps()[&2100];
+        tree.add(make_source_comp(200, NO_PARENT, "ch1713", 70.0));
+        tree.user_added_ids.insert(200);
+        tree.add(make_math_comp(201, NO_PARENT, "add", 2, 3));
+        tree.components.get_mut(&201).unwrap().slots[2].value = SlotValue::Float(70.0);
+        assert!(tree.add_link(src, 6, 201, 2));
+        assert!(tree.add_link(src, 6, dst, 6));
+        (tree, src, dst)
+    }
+
+    fn status_of(tree: &ComponentTree, comp_id: u16) -> SlotValue {
+        tree.get(comp_id).unwrap().slots[7].value.clone()
+    }
+
+    #[test]
+    fn a_fed_tree_carries_and_writes_while_the_channel_is_ok() {
+        // What the stale mark below takes away.
+        let (mut tree, _, _) = fed_tree();
+        let mut changed = tree.execute_links();
+        changed.extend(tree.execute_components());
+        assert_eq!(bridged_out(&tree, 201, 2), 78.0);
+        assert_eq!(bridged_out(&tree, 200, 1), 78.0);
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(2100, 78.0)]);
+    }
+
+    #[test]
+    fn stale_channels_feed_no_logic_and_no_write() {
+        let (mut tree, src, dst) = fed_tree();
+        let marked = tree.mark_channels_stale();
+        assert_eq!(marked.len(), 3);
+        assert_eq!(status_of(&tree, src), SlotValue::Str("Stale".into()));
+        // The value stays for display.
+        assert_eq!(bridged_out(&tree, src, 6), 78.0);
+
+        let mut changed = tree.execute_links();
+        changed.extend(tree.execute_components());
+        assert_eq!(bridged_out(&tree, 201, 2), 70.0, "the link holds");
+        assert_eq!(bridged_out(&tree, 200, 1), 70.0, "the bridge holds");
+        assert_eq!(
+            bridged_out(&tree, dst, 6),
+            1.0,
+            "the output keeps its value"
+        );
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+        assert!(tree.held_links.contains(&(src, 201, 2)));
+        assert!(tree.held_bridges.contains(&(200, 1713)));
+    }
+
+    #[test]
+    fn a_status_slot_written_to_ok_during_a_stall_does_not_end_the_hold() {
+        // A client can write to the status slot; only the engine's answer
+        // makes a channel usable again.
+        let (mut tree, src, _) = fed_tree();
+        tree.mark_channels_stale();
+        tree.components.get_mut(&src).unwrap().slots[7].value = SlotValue::Str("ok".into());
+
+        let mut changed = tree.execute_links();
+        changed.extend(tree.execute_components());
+        assert_eq!(bridged_out(&tree, 201, 2), 70.0);
+        assert_eq!(bridged_out(&tree, 200, 1), 70.0);
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+
+        // Marking again puts the status back, and reports it for COV.
+        assert_eq!(tree.mark_channels_stale(), vec![src]);
+    }
+
+    #[test]
+    fn a_channel_that_comes_back_broken_after_a_stall_stays_held() {
+        let (mut tree, src, _) = fed_tree();
+        tree.mark_channels_stale();
+        let mut channels = sample_channels();
+        channels[1].status = "Fault".into();
+        channels[1].cur = 0.0;
+        tree.update_from_channels(&channels);
+
+        let mut changed = tree.execute_links();
+        changed.extend(tree.execute_components());
+        assert_eq!(bridged_out(&tree, 201, 2), 70.0);
+        assert_eq!(bridged_out(&tree, 200, 1), 70.0);
+        assert!(tree.collect_channel_writes(&changed).is_empty());
+        assert!(tree.held_links.contains(&(src, 201, 2)));
+    }
+
+    #[test]
+    fn marking_stale_again_changes_nothing() {
+        let (mut tree, _, _) = fed_tree();
+        assert_eq!(tree.mark_channels_stale().len(), 3);
+        assert!(tree.mark_channels_stale().is_empty());
+    }
+
+    #[test]
+    fn a_refresh_after_a_stall_gives_the_engine_s_status_back() {
+        let (mut tree, src, _) = fed_tree();
+        tree.mark_channels_stale();
+        tree.execute_links();
+        tree.execute_components();
+
+        let mut channels = sample_channels();
+        channels[1].cur = 81.5;
+        channels[2].status = "Fault".into();
+        let changed = tree.update_from_channels(&channels);
+        assert!(changed.contains(&src));
+        assert_eq!(status_of(&tree, src), SlotValue::Str("ok".into()));
+        assert_eq!(
+            status_of(&tree, tree.channel_comps()[&2100]),
+            SlotValue::Str("Fault".into())
+        );
+
+        let mut changed = tree.execute_links();
+        changed.extend(tree.execute_components());
+        assert_eq!(bridged_out(&tree, 201, 2), 81.5);
+        assert_eq!(bridged_out(&tree, 200, 1), 81.5);
+        assert!(tree.held_links.is_empty());
+        assert!(tree.held_bridges.is_empty());
+        assert_eq!(tree.collect_channel_writes(&changed), vec![(2100, 81.5)]);
+    }
+
+    #[test]
+    fn a_channel_the_engine_no_longer_has_stays_unknown_when_marked_stale() {
+        let (mut tree, src, dst) = fed_tree();
+        let mut channels = sample_channels();
+        channels.retain(|ch| ch.id != 2100);
+        tree.update_from_channels(&channels);
+        assert_eq!(status_of(&tree, dst), SlotValue::Str("Unknown".into()));
+
+        let marked = tree.mark_channels_stale();
+        assert!(marked.contains(&src));
+        assert!(!marked.contains(&dst));
+        assert_eq!(status_of(&tree, dst), SlotValue::Str("Unknown".into()));
     }
 
     #[test]
