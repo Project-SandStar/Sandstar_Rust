@@ -7,6 +7,24 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+On `develop`, not on the field device.
+
+### Fixed
+
+- **Gaps in the SOX holds of 2.16.0** (R-69, S-87). Found by a second review; none needs anything the field device has.
+  - *While the engine does not answer the refresh, nothing is written to a channel from the SOX tree.* In 2.16.0 only links from a channel component and input bridges held; a value already on its way through a chain of logic components kept moving, and each `/live` operation ran a pass that could carry it to a channel. Now links into a channel and output bridges carry nothing while channel components read `Stale`, and no write is collected. This includes a value set by hand on an output bridge: it is written at the first pass after `SOX: channel refresh resumed`, unless the engine's value of that output changed during the stall: then the engine's newer value wins, the bridge component takes it, and one `SOX: output bridge takes the channel's new value; the value it held was not written` warning says so. A stall does not end or repeat the `withheld` and `carries nothing` log lines.
+  - *Removing a link, or the component it came from, no longer releases a held value.* A slot that took its value from an input with no reading since the start keeps that value when the link goes, so what is computed from it now stays away from channels until the slot is written with another value or linked again. One `SOX: slot keeps a value from an input that had no reading` warning names the slot. Writing the same value again does not release it.
+  - *A status change of an output channel no longer takes a bridge component back to the engine's value.* The bridge component (`ch<NNNN>` on an output) is set from the channel only when the channel's value itself changed. Before, the end of a stall did it too and dropped what the bridge held. This also holds at a start: where the first refresh changes only the status of an output, the bridge component keeps its saved value and it is written at level 17, as it already was when nothing changed at the first refresh.
+  - *A link into a slot of a channel component other than `out` carries nothing.* Those slots are the engine's; such a link could start a write of the channel's own value. One `SOX: link into a channel component carries nothing` warning per link.
+  - *A value that is not a finite number is not put into a channel component.* A Bool or Str linked or bridged to a channel was dropped without a line, and NaN or infinity was shown in the channel component before the write queue refused it; the same warning, or `SOX: channel bridge carries nothing`, now says so once. None of these was ever written, and still is not.
+  - *A bridge name is exactly `ch`, one optional `_`, and digits.* `chch12`, `ch+12` and `ch__12` were bridges to channel 12; they are plain names now.
+
+  **Read before upgrading.** A user component bridged by a name outside that exact form stops being a bridge. A Bool wired to a digital output through SOX was never written; the warning now shows where.
+
+---
+
 ## [2.16.0] — 2026-12-04
 
 ### Fixed
