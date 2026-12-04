@@ -40,6 +40,53 @@ const REFRESH_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// Pause before the next tree refresh after an engine timeout (R-28, S-22).
 const REFRESH_BACKOFF_AFTER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How old the last good channel refresh may get before the channel
+/// components read `Stale` (R-65). The refresh runs every second; an engine
+/// that does not answer is only reported after ENGINE_REPLY_TIMEOUT, so the
+/// age is watched on every tick, not on the failure.
+const REFRESH_STALE_AFTER: Duration = Duration::from_secs(5);
+
+/// Watches the age of the last good channel refresh.
+struct RefreshWatch {
+    last_good: tokio::time::Instant,
+    stale: bool,
+}
+
+impl RefreshWatch {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            last_good: now,
+            stale: false,
+        }
+    }
+
+    /// `Some(age)` once per stall, when the last good refresh has become
+    /// too old: the caller marks the channel components stale.
+    fn overdue(&mut self, now: tokio::time::Instant) -> Option<Duration> {
+        if self.stale {
+            return None;
+        }
+        let age = now.saturating_duration_since(self.last_good);
+        if age < REFRESH_STALE_AFTER {
+            return None;
+        }
+        self.stale = true;
+        Some(age)
+    }
+
+    /// A refresh succeeded. `Some(stall)` if the components were stale:
+    /// how long the tree went without one.
+    fn good(&mut self, now: tokio::time::Instant) -> Option<Duration> {
+        let stall = now.saturating_duration_since(self.last_good);
+        self.last_good = now;
+        std::mem::take(&mut self.stale).then_some(stall)
+    }
+
+    fn is_stale(&self) -> bool {
+        self.stale
+    }
+}
+
 /// Start the SOX/DASP server as a background tokio task.
 ///
 /// The server binds a UDP socket on `port`, runs the DASP handshake for
@@ -235,6 +282,8 @@ async fn run_sox_server(
     // Last refresh-failure warning; the refresh runs every second, so further
     // failures within REFRESH_WARN_INTERVAL are logged at debug.
     let mut last_refresh_warn: Option<tokio::time::Instant> = None;
+    // The tree was built from a channel list just now.
+    let mut refresh_watch = RefreshWatch::new(tokio::time::Instant::now());
     // The channel list for the refresh is fetched beside the loop, so DASP
     // packets keep flowing while the engine is slow (R-28, S-22).
     let mut refresh: crate::rest::engine_round::EngineRound<
@@ -536,10 +585,48 @@ async fn run_sox_server(
                     let handle = engine_handle.clone();
                     refresh.start(async move { handle.list_channels().await });
                 }
+                // No good refresh for too long: what the tree holds is not
+                // what the channels read. The components say so, and the
+                // logic holds on them instead of computing from it (R-65).
+                let now = tokio::time::Instant::now();
+                if let Some(age) = refresh_watch.overdue(now) {
+                    let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
+                    let marked = tree.mark_channels_stale();
+                    warn!(
+                        channels = marked.len(),
+                        age_secs = age.as_secs(),
+                        "SOX: no channel refresh from the engine; channel components read Stale and logic holds its inputs"
+                    );
+                    for id in marked {
+                        if !pending_cov.contains(&id) {
+                            pending_cov.push_back(id);
+                        }
+                    }
+                }
+                // The refresh arm sends the queued events; while it does
+                // not run, they go from here.
+                if refresh_watch.is_stale() && !pending_cov.is_empty() {
+                    let tree = crate::lock::read_or_recover(&shared_tree, "SOX component tree");
+                    let mut sent = 0;
+                    while sent < 50 {
+                        let Some(comp_id) = pending_cov.pop_front() else { break };
+                        let events = subscriptions.build_events(&[comp_id], &tree);
+                        for (session_id, event_bytes) in events {
+                            let _ = transport.send_to_session(session_id, &event_bytes);
+                            sent += 1;
+                        }
+                    }
+                }
             }
             result = refresh.next() => {
                 match result {
                     Ok(channels) => {
+                        if let Some(stall) = refresh_watch.good(tokio::time::Instant::now()) {
+                            info!(
+                                stall_secs = stall.as_secs(),
+                                "SOX: channel refresh resumed; channel components read the engine's status again"
+                            );
+                        }
                         // All tree operations below are synchronous — safe to hold std::sync::RwLock.
                         let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
 
@@ -702,5 +789,70 @@ async fn run_sox_server(
                 // Small yield to avoid busy-spinning when no timers fire.
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(start: tokio::time::Instant, millis: u64) -> tokio::time::Instant {
+        start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_refresh_that_is_not_old_yet_is_not_overdue() {
+        let start = tokio::time::Instant::now();
+        let mut watch = RefreshWatch::new(start);
+        assert_eq!(watch.overdue(start), None);
+        assert_eq!(watch.overdue(at(start, 4_999)), None);
+        assert!(!watch.is_stale());
+    }
+
+    #[test]
+    fn a_stall_is_reported_once() {
+        let start = tokio::time::Instant::now();
+        let mut watch = RefreshWatch::new(start);
+        assert_eq!(
+            watch.overdue(at(start, 5_000)),
+            Some(Duration::from_secs(5))
+        );
+        assert!(watch.is_stale());
+        assert_eq!(watch.overdue(at(start, 6_000)), None);
+        assert_eq!(watch.overdue(at(start, 60_000)), None);
+        assert!(watch.is_stale());
+    }
+
+    #[test]
+    fn a_good_refresh_ends_the_stall_and_says_how_long_it_was() {
+        let start = tokio::time::Instant::now();
+        let mut watch = RefreshWatch::new(start);
+        watch.overdue(at(start, 7_000));
+        assert_eq!(watch.good(at(start, 21_000)), Some(Duration::from_secs(21)));
+        assert!(!watch.is_stale());
+        // The age counts from that refresh.
+        assert_eq!(watch.overdue(at(start, 25_999)), None);
+        assert_eq!(
+            watch.overdue(at(start, 26_000)),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn a_good_refresh_without_a_stall_reports_nothing() {
+        let start = tokio::time::Instant::now();
+        let mut watch = RefreshWatch::new(start);
+        assert_eq!(watch.good(at(start, 1_000)), None);
+        assert_eq!(watch.good(at(start, 2_000)), None);
+        // Slow answers that each arrive in time never add up to a stall.
+        assert_eq!(watch.overdue(at(start, 6_900)), None);
+    }
+
+    #[test]
+    fn a_clock_that_reads_earlier_than_the_last_refresh_is_no_stall() {
+        let start = tokio::time::Instant::now();
+        let mut watch = RefreshWatch::new(at(start, 10_000));
+        assert_eq!(watch.overdue(start), None);
+        assert_eq!(watch.good(start), None);
     }
 }
