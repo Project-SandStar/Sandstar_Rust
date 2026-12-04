@@ -259,6 +259,17 @@ pub struct ComponentTree {
     /// (source component, channel component). Kept to log the change once.
     withheld_links: HashMap<(u16, u16), Withheld>,
     withheld_bridges: HashMap<(u16, u16), Withheld>,
+    /// Slots that took a value from an unfed or still settling source
+    /// whose link or source component then went away, with that value.
+    /// The value stays what it was, so what is computed from it stays
+    /// away from channels until the slot holds another value or is
+    /// linked again (R-69).
+    tainted_slots: HashMap<(u16, u8), SlotValue>,
+    /// Links into a channel component and output bridges that carry
+    /// nothing because of what they are: a slot the engine owns, or a
+    /// value that is not a number. Kept only to log each once (R-69).
+    refused_links: HashSet<LinkKey>,
+    refused_bridges: HashSet<(u16, u16)>,
     /// Where channel writes go when dataflow runs outside the SOX loop
     /// (`/live`). `None` when no SOX server runs: nothing is written then.
     channel_write_queue: Option<super::write_queue::SoxWriteQueue>,
@@ -453,6 +464,9 @@ impl ComponentTree {
             settle_budget: 1,
             withheld_links: HashMap::new(),
             withheld_bridges: HashMap::new(),
+            tainted_slots: HashMap::new(),
+            refused_links: HashSet::new(),
+            refused_bridges: HashSet::new(),
             channel_write_queue: None,
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
@@ -483,6 +497,9 @@ impl ComponentTree {
             settle_budget: 1,
             withheld_links: HashMap::new(),
             withheld_bridges: HashMap::new(),
+            tainted_slots: HashMap::new(),
+            refused_links: HashSet::new(),
+            refused_bridges: HashSet::new(),
             channel_write_queue: None,
             manifest_db,
             user_added_ids: HashSet::new(),
@@ -568,6 +585,8 @@ impl ComponentTree {
         // The id can be given to a new component before the next pass.
         self.fed_bridges.retain(|(fed, _)| *fed != comp_id);
         self.fed_links.retain(|(_, to, _)| *to != comp_id);
+        self.slot_settle.retain(|(id, _), _| *id != comp_id);
+        self.tainted_slots.retain(|(id, _), _| *id != comp_id);
         Some(comp)
     }
 
@@ -640,6 +659,8 @@ impl ComponentTree {
             // The id can be given to a new component before the next pass.
             self.fed_bridges.retain(|(fed, _)| fed != id);
             self.fed_links.retain(|(_, to, _)| to != id);
+            self.slot_settle.retain(|(held, _), _| held != id);
+            self.tainted_slots.retain(|(held, _), _| held != id);
         }
         for peer in peers {
             if let Some(comp) = self.components.get_mut(&peer) {
@@ -1800,7 +1821,8 @@ impl ComponentTree {
         // The engine answered: the statuses below are its own again.
         self.channels_stale = false;
         // Track output channel value changes so we can sync them to ConstFloat bridges.
-        let mut output_ch_values: Vec<(i32, SlotValue)> = Vec::new();
+        // (channel, the engine's new `out`, the `out` the tree had).
+        let mut output_ch_values: Vec<(i32, SlotValue, Option<SlotValue>)> = Vec::new();
 
         // Directions can change with a reload; a channel that left the list
         // is no output either.
@@ -1836,9 +1858,19 @@ impl ComponentTree {
                 if slots_differ(&comp.slots, &new_slots) {
                     // If this is an output channel, capture its new "out" value (slot 6)
                     // so we can propagate it to the linked ConstFloat bridge.
-                    if self.output_channel_ids.contains(&(ch.id as i32)) {
+                    // Only when the value itself moved: a status change
+                    // alone (a stall ending, say) must not take back a
+                    // value the bridge is still holding for the channel
+                    // (R-69).
+                    let out_moved =
+                        comp.slots.get(6).map(|s| &s.value) != new_slots.get(6).map(|s| &s.value);
+                    if out_moved && self.output_channel_ids.contains(&(ch.id as i32)) {
                         if let Some(out_slot) = new_slots.get(6) {
-                            output_ch_values.push((ch.id as i32, out_slot.value.clone()));
+                            output_ch_values.push((
+                                ch.id as i32,
+                                out_slot.value.clone(),
+                                comp.slots.get(6).map(|s| s.value.clone()),
+                            ));
                         }
                     }
                     comp.slots = new_slots;
@@ -1901,7 +1933,7 @@ impl ComponentTree {
         // Sync output channel values → ConstFloat bridges ("chXXXX" components).
         // When the browser writes to an output channel via the engine, the ConstFloat
         // must pick up the new value so Sedona sees it and the bridge stays consistent.
-        for (ch_id, value) in output_ch_values {
+        for (ch_id, value, tree_out) in output_ch_values {
             let ch_name = format!("ch{ch_id}");
             // O(1) lookup via name_to_comp reverse index (replaces O(n) scan).
             let cf_id = self
@@ -1914,6 +1946,17 @@ impl ComponentTree {
                     if let Some(out_slot) = comp.slots.get_mut(1) {
                         // slot 1 = "out" for ConstFloat
                         if out_slot.value != value {
+                            // The bridge held a value that never went to
+                            // the channel component (a stall, an unfed
+                            // input): the engine's newer value wins, and
+                            // the log says what was dropped (R-69).
+                            if tree_out.as_ref() != Some(&out_slot.value) {
+                                tracing::warn!(
+                                    comp_id = cf_id,
+                                    channel_id = ch_id,
+                                    "SOX: output bridge takes the channel's new value; the value it held was not written"
+                                );
+                            }
                             out_slot.value = value;
                             changed.push(cf_id);
                         }
@@ -1940,6 +1983,7 @@ impl ComponentTree {
         let mut channel_links: HashSet<(u16, u16, u8)> = HashSet::new();
         let mut settle_marks: Vec<((u16, u8), u16)> = Vec::new();
         let mut withheld_now: HashSet<(u16, u16)> = HashSet::new();
+        let mut refused: Vec<(LinkKey, &'static str)> = Vec::new();
         // Links from a channel's `out` slot: carrying a value / held, this call.
         let mut carrying: HashSet<(u16, u16, u8)> = HashSet::new();
         let mut held: Vec<((u16, u16, u8), String)> = Vec::new();
@@ -1955,6 +1999,15 @@ impl ComponentTree {
                 if let Some(src_comp) = self.components.get(&link.from_comp) {
                     if !to_channel {
                         linked.insert((link.to_comp, link.to_slot));
+                    } else if link.to_slot != 6 {
+                        // Every other slot of a channel component is the
+                        // engine's: a link there carries nothing, and so
+                        // cannot start a write either (R-69).
+                        refused.push((
+                            (link.from_comp, link.from_slot, link.to_comp, link.to_slot),
+                            "the slot belongs to the engine",
+                        ));
+                        continue;
                     }
                     // A channel's `out` (slot 6) is a measurement only while
                     // the channel is `ok`. Otherwise the link carries nothing
@@ -1985,8 +2038,24 @@ impl ComponentTree {
                         self.comp_settle.get(&link.from_comp).copied().unwrap_or(0)
                     };
                     if to_channel {
-                        if link.to_slot == 6 && settle > 0 {
+                        // While the engine does not answer, nothing goes
+                        // to a channel; it goes when the refresh is back.
+                        if self.channels_stale {
+                            continue;
+                        }
+                        if settle > 0 {
                             withheld_now.insert((link.from_comp, link.to_comp));
+                            continue;
+                        }
+                        let numeric = src_comp
+                            .slots
+                            .get(link.from_slot as usize)
+                            .is_some_and(|slot| is_channel_number(&slot.value));
+                        if !numeric {
+                            refused.push((
+                                (link.from_comp, link.from_slot, link.to_comp, link.to_slot),
+                                "the value is not a finite number",
+                            ));
                             continue;
                         }
                     } else {
@@ -2033,6 +2102,37 @@ impl ComponentTree {
         // was computed before that is still on its way through the links.
         self.fed_links.extend(carrying.iter().copied());
         self.fed_links.retain(|key| channel_links.contains(key));
+        // A slot that was still waiting when its link or its source went
+        // keeps the value it took, so it keeps waiting: until it holds
+        // another value or is linked again (R-69).
+        for (key, left) in &self.slot_settle {
+            if *left == 0 || linked.contains(key) {
+                continue;
+            }
+            let value = self
+                .components
+                .get(&key.0)
+                .and_then(|comp| comp.slots.get(key.1 as usize))
+                .map(|slot| slot.value.clone());
+            if let Some(value) = value {
+                if !self.tainted_slots.contains_key(key) {
+                    tracing::warn!(
+                        comp_id = key.0,
+                        slot = key.1,
+                        "SOX: slot keeps a value from an input that had no reading; what rests on it stays away from channels until the slot is written or linked again"
+                    );
+                }
+                self.tainted_slots.entry(*key).or_insert(value);
+            }
+        }
+        let components = &self.components;
+        self.tainted_slots.retain(|key, kept| {
+            !linked.contains(key)
+                && components
+                    .get(&key.0)
+                    .and_then(|comp| comp.slots.get(key.1 as usize))
+                    .is_some_and(|slot| same_value(&slot.value, kept))
+        });
         self.slot_settle.retain(|key, _| linked.contains(key));
         for (key, left) in settle_marks {
             if left == 0 {
@@ -2041,7 +2141,30 @@ impl ComponentTree {
                 self.slot_settle.insert(key, left);
             }
         }
-        note_withheld(&mut self.withheld_links, &withheld_now, "link");
+        for key in self.tainted_slots.keys() {
+            self.slot_settle.insert(*key, self.settle_budget);
+        }
+        // During a stall links into channels are skipped before they are
+        // looked at, so the records stay as they were: the stall must not
+        // end a hold in the log, nor repeat a warning after it.
+        if !self.channels_stale {
+            note_withheld(&mut self.withheld_links, &withheld_now, "link");
+            let mut refused_now: HashSet<LinkKey> = HashSet::new();
+            for (key, reason) in refused {
+                if !self.refused_links.contains(&key) {
+                    tracing::warn!(
+                        from_comp = key.0,
+                        from_slot = key.1,
+                        channel_comp = key.2,
+                        to_slot = key.3,
+                        reason,
+                        "SOX: link into a channel component carries nothing"
+                    );
+                }
+                refused_now.insert(key);
+            }
+            self.refused_links = refused_now;
+        }
 
         // Phase 2: apply transfers, track which comp_ids changed
         let mut changed_set: HashSet<u16> = HashSet::new();
@@ -2689,6 +2812,7 @@ impl ComponentTree {
         // OUTPUT channels: copy ConstFloat value → channel component's out slot
         // (The actual hardware write happens in collect_channel_writes via the engine)
         let mut withheld_now: HashSet<(u16, u16)> = HashSet::new();
+        let mut refused_now: HashSet<(u16, u16)> = HashSet::new();
         for (comp_id, channel_id, slot_idx) in channel_writes {
             let user_value = self
                 .components
@@ -2711,6 +2835,22 @@ impl ComponentTree {
                     .map(|c| c.comp_id);
 
                 if let Some(cid) = ch_comp_id {
+                    // While the engine does not answer, nothing goes to a
+                    // channel; it goes when the refresh is back (R-69).
+                    if self.channels_stale {
+                        continue;
+                    }
+                    if !is_channel_number(&value) {
+                        if !self.refused_bridges.contains(&(comp_id, cid)) {
+                            tracing::warn!(
+                                comp_id,
+                                channel_id,
+                                "SOX: channel bridge carries nothing: the value is not a finite number"
+                            );
+                        }
+                        refused_now.insert((comp_id, cid));
+                        continue;
+                    }
                     // A value that rests on an unfed input stays in the
                     // bridge component (R-65).
                     if self.unfed_now.contains(&comp_id)
@@ -2730,7 +2870,11 @@ impl ComponentTree {
                 }
             }
         }
-        note_withheld(&mut self.withheld_bridges, &withheld_now, "bridge");
+        // As for links: a stall leaves the records as they were.
+        if !self.channels_stale {
+            note_withheld(&mut self.withheld_bridges, &withheld_now, "bridge");
+            self.refused_bridges = refused_now;
+        }
 
         changed
     }
@@ -2749,7 +2893,13 @@ impl ComponentTree {
         if !self.user_added_ids.contains(&comp.comp_id) || !comp.name.starts_with("ch") {
             return None;
         }
-        let digits = comp.name.trim_start_matches("ch").trim_start_matches('_');
+        // Exactly `ch`, one optional `_`, then digits only: `chch12` and
+        // `ch+12` are names, not bridges (R-69).
+        let rest = comp.name.strip_prefix("ch")?;
+        let digits = rest.strip_prefix('_').unwrap_or(rest);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let channel = digits.parse::<i32>().ok().filter(|id| *id > 0)?;
         // The direction set comes from ChannelInfo.direction.
         Some(if self.output_channel_ids.contains(&channel) {
@@ -2910,6 +3060,11 @@ impl ComponentTree {
     /// Returns a list of (channel_id, value) pairs to send to the engine.
     pub fn collect_channel_writes(&self, changed_ids: &[u16]) -> Vec<(u32, f64)> {
         let mut writes: Vec<(u32, f64)> = Vec::new();
+        // While the engine does not answer the refresh, nothing is written
+        // to a channel from the tree, whoever runs the pass (R-69).
+        if self.channels_stale {
+            return writes;
+        }
         for &comp_id in changed_ids {
             if !self.is_channel_comp(comp_id) {
                 continue;
@@ -3171,6 +3326,29 @@ fn channel_slots(ch: &ChannelInfo) -> Vec<VirtualSlot> {
 /// than a chain of links takes to settle after a start, so a healthy
 /// start logs nothing.
 const WITHHELD_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A link by its ends: (from_comp, from_slot, to_comp, to_slot).
+type LinkKey = (u16, u8, u16, u8);
+
+/// Whether a slot value can be written to a channel.
+/// Only a finite number: NaN and infinity never go towards an output.
+fn is_channel_number(value: &SlotValue) -> bool {
+    match value {
+        SlotValue::Float(v) => v.is_finite(),
+        SlotValue::Double(v) => v.is_finite(),
+        SlotValue::Int(_) => true,
+        _ => false,
+    }
+}
+
+/// Equal, with NaN equal to NaN: a kept NaN is still the kept value.
+fn same_value(a: &SlotValue, b: &SlotValue) -> bool {
+    match (a, b) {
+        (SlotValue::Float(x), SlotValue::Float(y)) if x.is_nan() && y.is_nan() => true,
+        (SlotValue::Double(x), SlotValue::Double(y)) if x.is_nan() && y.is_nan() => true,
+        _ => a == b,
+    }
+}
 
 /// A component bridged to a channel, and which way the value goes.
 #[derive(Debug, Clone, Copy)]
@@ -13653,9 +13831,280 @@ mod tests {
         assert!(tree.add_link(200, 1, 201, 3));
         assert!(passes(&mut tree, 30).is_empty());
 
-        // Without that component the rest is fed.
+        // Removing that component does not make its value a reading: the
+        // slot still holds it (R-69).
         tree.remove(200);
-        assert!(!passes(&mut tree, 4).is_empty());
+        assert!(passes(&mut tree, 30).is_empty());
+        assert!(tree.tainted_slots.contains_key(&(201, 3)));
+
+        // The user writes the slot: now the value is theirs.
+        tree.components.get_mut(&201).unwrap().slots[3].value = SlotValue::Float(1.0);
+        assert_eq!(passes(&mut tree, 4), vec![(360, 6.0)]);
+        assert!(tree.tainted_slots.is_empty());
+    }
+
+    // ---- gaps in the holds (R-69) ----
+
+    /// io_tree with 201.in1 fed by the sensor and 201.in2 linked from an
+    /// unfed bridge (200, a channel that does not exist) holding 2.0.
+    fn tree_with_unfed_second_input() -> (ComponentTree, u16) {
+        let (mut tree, dst, src) = io_tree("Ok", 5.0);
+        assert!(tree.add_link(src, 6, 201, 2));
+        tree.add(make_source_comp(200, NO_PARENT, "ch9999", 2.0));
+        tree.user_added_ids.insert(200);
+        assert!(tree.add_link(200, 1, 201, 3));
+        assert!(passes(&mut tree, 5).is_empty());
+        (tree, dst)
+    }
+
+    #[test]
+    fn removing_the_link_from_an_unfed_input_does_not_release_its_value() {
+        let (mut tree, _) = tree_with_unfed_second_input();
+        assert!(tree.remove_link(200, 1, 201, 3));
+        assert!(passes(&mut tree, 30).is_empty());
+        assert_eq!(bridged_out(&tree, 201, 3), 2.0, "the slot keeps the value");
+    }
+
+    #[test]
+    fn removing_the_subtree_of_an_unfed_input_does_not_release_its_value() {
+        let (mut tree, _) = tree_with_unfed_second_input();
+        assert!(tree.remove_subtree(200).is_some());
+        assert!(passes(&mut tree, 30).is_empty());
+    }
+
+    #[test]
+    fn a_kept_slot_goes_again_when_it_is_linked_to_a_fed_source() {
+        let (mut tree, _) = tree_with_unfed_second_input();
+        assert!(tree.remove_link(200, 1, 201, 3));
+        assert!(passes(&mut tree, 5).is_empty());
+        tree.add(make_source_comp(205, NO_PARENT, "setpoint", 3.0));
+        tree.user_added_ids.insert(205);
+        assert!(tree.add_link(205, 1, 201, 3));
+        assert_eq!(passes(&mut tree, 5), vec![(360, 8.0)]);
+        assert!(tree.tainted_slots.is_empty());
+    }
+
+    #[test]
+    fn a_kept_slot_does_not_outlive_its_component() {
+        let (mut tree, _) = tree_with_unfed_second_input();
+        assert!(tree.remove_link(200, 1, 201, 3));
+        passes(&mut tree, 2);
+        assert!(!tree.tainted_slots.is_empty());
+        tree.remove(201);
+        assert!(tree.tainted_slots.is_empty());
+        assert!(tree.slot_settle.keys().all(|(id, _)| *id != 201));
+    }
+
+    /// Sensor -> 201 -> 202 -> 203 -> output 360, fed and settled at 5.0.
+    fn fed_chain() -> ComponentTree {
+        let (mut tree, dst, src) = io_tree("Ok", 5.0);
+        assert!(tree.remove_link(201, 1, dst, 6));
+        assert!(tree.add_link(src, 6, 201, 2));
+        for id in 202..=203u16 {
+            tree.add(make_math_comp(id, NO_PARENT, "add", 2, 3));
+            assert!(tree.add_link(id - 1, 1, id, 2));
+        }
+        assert!(tree.add_link(203, 1, dst, 6));
+        assert_eq!(passes(&mut tree, 10).last(), Some(&(360, 5.0)));
+        tree
+    }
+
+    #[test]
+    fn nothing_in_a_chain_reaches_a_channel_while_the_refresh_is_stalled() {
+        let mut tree = fed_chain();
+        // A new reading enters the chain, then the engine stops answering
+        // while it is still on its way.
+        tree.update_from_channels(&io_channels("Ok", 9.0));
+        pass(&mut tree);
+        tree.mark_channels_stale();
+        // /live runs a full pass per operation.
+        assert!(passes(&mut tree, 10).is_empty());
+        assert_eq!(
+            bridged_out(&tree, tree.channel_comps()[&360], 6),
+            5.0,
+            "the channel component keeps what it had before the stall"
+        );
+
+        // The refresh is back: the reading goes.
+        tree.update_from_channels(&io_channels("Ok", 9.0));
+        assert_eq!(passes(&mut tree, 6).last(), Some(&(360, 9.0)));
+    }
+
+    #[test]
+    fn a_hand_set_value_waits_for_the_refresh_too() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", 1.0));
+        tree.user_added_ids.insert(200);
+        assert!(passes(&mut tree, 3).is_empty());
+
+        tree.mark_channels_stale();
+        tree.components.get_mut(&200).unwrap().slots[1].value = SlotValue::Float(0.0);
+        assert!(passes(&mut tree, 5).is_empty());
+
+        tree.update_from_channels(&io_channels("Ok", 5.0));
+        assert_eq!(passes(&mut tree, 2), vec![(360, 0.0)]);
+    }
+
+    #[test]
+    fn the_engine_s_newer_value_wins_over_a_value_held_through_a_stall() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", 1.0));
+        tree.user_added_ids.insert(200);
+        passes(&mut tree, 2);
+        tree.mark_channels_stale();
+        tree.components.get_mut(&200).unwrap().slots[1].value = SlotValue::Float(0.0);
+        assert!(passes(&mut tree, 3).is_empty());
+
+        // Someone else moved the output meanwhile.
+        let mut channels = io_channels("Ok", 5.0);
+        channels[0].cur = 4.0;
+        let changed = tree.update_from_channels(&channels);
+        assert!(changed.contains(&200));
+        assert_eq!(bridged_out(&tree, 200, 1), 4.0);
+        assert!(
+            passes(&mut tree, 3).is_empty(),
+            "the held 0.0 is not written"
+        );
+    }
+
+    #[test]
+    fn a_stall_keeps_the_log_records_of_holds_and_refusals() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        let dst = tree.channel_comps()[&360];
+        let mut flag = make_source_comp(205, NO_PARENT, "flag", 0.0);
+        flag.slots[1].value = SlotValue::Bool(true);
+        tree.add(flag);
+        tree.user_added_ids.insert(205);
+        assert!(tree.add_link(205, 1, dst, 6));
+        let mut bridge = make_source_comp(206, NO_PARENT, "ch360", 0.0);
+        bridge.slots[1].value = SlotValue::Bool(false);
+        tree.add(bridge);
+        tree.user_added_ids.insert(206);
+        passes(&mut tree, 2);
+        assert_eq!(
+            (tree.refused_links.len(), tree.refused_bridges.len()),
+            (1, 1)
+        );
+
+        tree.mark_channels_stale();
+        passes(&mut tree, 3);
+        assert_eq!(
+            (tree.refused_links.len(), tree.refused_bridges.len()),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn nan_and_infinity_are_not_put_into_a_channel() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+            let dst = tree.channel_comps()[&360];
+            tree.add(make_source_comp(205, NO_PARENT, "setpoint", bad));
+            tree.user_added_ids.insert(205);
+            assert!(tree.add_link(205, 1, dst, 6));
+            tree.add(make_source_comp(206, NO_PARENT, "ch360", bad));
+            tree.user_added_ids.insert(206);
+            assert!(passes(&mut tree, 4).is_empty());
+            assert_eq!(bridged_out(&tree, dst, 6), 1.0);
+            assert_eq!(
+                (tree.refused_links.len(), tree.refused_bridges.len()),
+                (1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_nan_stays_kept() {
+        let (mut tree, _) = tree_with_unfed_second_input();
+        tree.components.get_mut(&200).unwrap().slots[1].value = SlotValue::Float(f32::NAN);
+        passes(&mut tree, 2);
+        assert!(tree.remove_link(200, 1, 201, 3));
+        passes(&mut tree, 5);
+        assert!(tree.tainted_slots.contains_key(&(201, 3)));
+    }
+
+    #[test]
+    fn collect_writes_nothing_while_stalled_whatever_changed() {
+        let (mut tree, dst, _) = io_tree("Ok", 5.0);
+        tree.mark_channels_stale();
+        tree.components.get_mut(&dst).unwrap().slots[6].value = SlotValue::Float(0.0);
+        assert!(tree.collect_channel_writes(&[dst]).is_empty());
+    }
+
+    #[test]
+    fn a_link_into_another_slot_of_a_channel_component_carries_nothing() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        let dst = tree.channel_comps()[&360];
+        tree.add(make_source_comp(205, NO_PARENT, "setpoint", 1113.0));
+        tree.user_added_ids.insert(205);
+        let before: Vec<SlotValue> = [2usize, 7]
+            .iter()
+            .map(|i| tree.components[&dst].slots[*i].value.clone())
+            .collect();
+        for slot in [2u8, 7] {
+            // The link may be refused when it is made; if it is taken, it
+            // must carry nothing.
+            let _ = tree.add_link(205, 1, dst, slot);
+        }
+        assert!(passes(&mut tree, 5).is_empty());
+        let after: Vec<SlotValue> = [2usize, 7]
+            .iter()
+            .map(|i| tree.components[&dst].slots[*i].value.clone())
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_not_put_into_a_channel() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        let dst = tree.channel_comps()[&360];
+        let mut flag = make_source_comp(205, NO_PARENT, "flag", 0.0);
+        flag.slots[1].value = SlotValue::Bool(true);
+        tree.add(flag);
+        tree.user_added_ids.insert(205);
+        assert!(tree.add_link(205, 1, dst, 6));
+        assert!(passes(&mut tree, 5).is_empty());
+        assert_eq!(
+            bridged_out(&tree, dst, 6),
+            1.0,
+            "the channel keeps its number"
+        );
+        assert_eq!(tree.refused_links.len(), 1);
+
+        // The same through a name bridge.
+        let mut bridge = make_source_comp(206, NO_PARENT, "ch360", 0.0);
+        bridge.slots[1].value = SlotValue::Bool(false);
+        tree.add(bridge);
+        tree.user_added_ids.insert(206);
+        assert!(passes(&mut tree, 5).is_empty());
+        assert_eq!(tree.refused_bridges.len(), 1);
+        assert_eq!(bridged_out(&tree, dst, 6), 1.0);
+    }
+
+    #[test]
+    fn only_ch_and_digits_is_a_bridge_name() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        let names = [
+            ("ch1113", true),
+            ("ch_1113", true),
+            ("chch1113", false),
+            ("ch+1113", false),
+            ("ch-3", false),
+            ("ch1113a", false),
+            ("ch__1113", false),
+            ("ch", false),
+            ("ch_", false),
+            ("ch0", false),
+            ("ch99999999999", false),
+            ("ch\u{661}", false),
+        ];
+        for (i, (name, bridge)) in names.iter().enumerate() {
+            let id = 300 + i as u16;
+            tree.add(make_source_comp(id, NO_PARENT, name, 0.0));
+            tree.user_added_ids.insert(id);
+            let comp = &tree.components[&id];
+            assert_eq!(tree.channel_bridge_of(comp).is_some(), *bridge, "{name}");
+        }
     }
 
     #[test]
