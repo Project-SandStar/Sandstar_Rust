@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.16.0` (`Cargo.toml`, 2026-12-04); `CHANGELOG.md` covers 2.9.0 to 2.16.0. Latest tag `v2.16.0` (2026-12-04) is on `master`. Earlier tags: `v2.15.0` (2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Current version:** workspace `2.17.0` (`Cargo.toml`, 2026-12-04); `CHANGELOG.md` covers 2.9.0 to 2.17.0. Latest tag `v2.16.0` (2026-12-04) is on `master`. Earlier tags: `v2.15.0` (2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
 **Deployed:** one field BeagleBone runs `2.16.0+30f69dd` (2026-12-04; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3312 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Workspace:** 7 crates. Tests: 3326 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -377,6 +377,7 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-12-03 | 2.14.0 | A channel without a value is not taken for 0.0: a virtual channel nobody has written reads `Unknown`, and a SOX bridge or link from a channel that is not `ok` carries nothing (R-50, R-64; S-75 to S-77); see `CHANGELOG.md`. Deployed 2026-12-03 as `2.14.0+4887f62` |
 | 2026-12-04 | 2.15.0 | SOX logic and channels: a value written to a bridged output over `/live` reaches the channel; channel components are found by channel id, not list place; saved components and links are fitted to the channels of each start (R-65, R-66, R-67; S-79 to S-82); see `CHANGELOG.md` |
 | 2026-12-04 | 2.16.0 | SOX logic holds instead of working from values that are not readings: channel components read `Stale` when the engine does not answer the refresh, and nothing is written to a channel from an input that has had no reading since the start; dynamic tags of channel components are kept by channel id (R-65, R-68; S-83 to S-86); see `CHANGELOG.md`. Deployed 2026-12-04 as `2.16.0+30f69dd` |
+| 2026-12-04 | 2.17.0 | Gaps in the SOX holds of 2.16.0: nothing is written to a channel from the SOX tree while the refresh is stalled, a removed link or source no longer releases an unfed value, links into engine-owned slots and values that are not finite numbers carry nothing, and a bridge name is exactly `ch`, an optional `_` and digits (R-69; S-87, S-88); see `CHANGELOG.md` |
 
 ---
 
