@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.18.0` (`Cargo.toml`, 2026-12-07); `CHANGELOG.md` covers 2.9.0 to 2.18.0. Latest tag `v2.17.0` (2026-12-04) is on `master`. Earlier tags: `v2.16.0` and `v2.15.0` (both 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.17.0+4e0d733` (2026-12-04; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3350 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Current version:** workspace `2.19.0` (`Cargo.toml`, 2026-12-07); `CHANGELOG.md` covers 2.9.0 to 2.19.0. Latest tag `v2.18.0` (2026-12-07) is on `master`. Earlier tags: `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.18.0+b62c3ab` (2026-12-07; version + git hash, readable from `/api/about` `buildInfo`).
+**Workspace:** 7 crates. Tests: 3374 passed on Windows, 0 failed (29 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -127,7 +127,7 @@ The plan originally said "read-only" but B7 (WriteProperty) was added mid-sprint
 | B8 | SubscribeCOV wire-level — `Apdu::{SubscribeCovRequest, UnconfirmedCovNotification, ConfirmedCovNotification}`, on_watch/on_unwatch tracking | 2.4.0 | ✅ |
 | B8.1 | COV notification reception — `CovCache` with max_age expiry; 6 inline recv loops process notifications as side-effect | 2.5.0 | ✅ |
 | B8.2 | COV subscription renewal — `CovSubscription.subscribed_at`, `renewal_interval` (default 240s = 80% of lifetime), piggyback on `sync_cur` | 2.5.1 | ✅ |
-| B10 | BBMD / Router — Register-Foreign-Device, Distribute-Broadcast-To-Network, Forwarded-NPDU, BVLL-Result encoders/decoders; auto-registration in `open()` | 2.5.0 | ✅ |
+| B10 | BBMD / Router — Register-Foreign-Device and Distribute-Broadcast-To-Network encoders, BVLL-Result decoder; auto-registration in `open()`. Forwarded-NPDU is **not** decoded (found 2026-12-07, R-71): devices behind a BBMD that answer by broadcast are not discovered, see BACNET_SETUP §4 | 2.5.0 | ✅ |
 
 **Two critical operational notes** (documented in [BACNET_SETUP.md](BACNET_SETUP.md)):
 1. Linux hosts typically need an explicit firewalld rule: `firewall-cmd --permanent --zone=public --add-port=47808/udp && firewall-cmd --reload`. Without it, conntrack drops the I-Am reply because its source doesn't match the outbound broadcast tuple. This was how the v2.1.2 debug logging was used to diagnose the issue on 1-11.
@@ -291,7 +291,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
   3. `cargo test --workspace --no-fail-fast`
   4. `cargo check -p sandstar-server --no-default-features --features linux-hal,svm`
   5. `docs` reminder (not a gate): lists documents from `tools/docs-map.tsv` whose code paths changed on the branch while the document did not (rule: `.claude/rules/workflow.md` "Doküman disiplini").
-- **Tests:** 3236 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+- **Tests:** 3374 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
 - **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
@@ -325,7 +325,7 @@ Rewritten 2026-11-18. Ranked by risk first, then value.
 5. **MQTT reconnect.** The event loop exits on the first error and the driver status stays `Ok`.
 6. **BACnet COV in production.** `add_watch` has no production caller, so COV subscriptions never start; values arrive by the 5 s poll.
 7. **REST-created drivers** get no poll tick and are lost on restart.
-8. **Zinc request bodies.** `/api/formats` advertises `text/zinc` receive, but every POST handler takes JSON.
+8. **Zinc request bodies.** Every POST handler takes JSON; `/api/formats` says so since S-95 (`text/zinc`: `receive` false, `send` true).
 9. **Sedona VM.** Decide its future: fix native memory access, mark experimental, or remove. It is not used in production.
 
 ### 🟢 Feature work
@@ -379,6 +379,7 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-12-04 | 2.16.0 | SOX logic holds instead of working from values that are not readings: channel components read `Stale` when the engine does not answer the refresh, and nothing is written to a channel from an input that has had no reading since the start; dynamic tags of channel components are kept by channel id (R-65, R-68; S-83 to S-86); see `CHANGELOG.md`. Deployed 2026-12-04 as `2.16.0+30f69dd` |
 | 2026-12-04 | 2.17.0 | Gaps in the SOX holds of 2.16.0: nothing is written to a channel from the SOX tree while the refresh is stalled, a removed link or source no longer releases an unfed value, links into engine-owned slots and values that are not finite numbers carry nothing, and a bridge name is exactly `ch`, an optional `_` and digits (R-69; S-87, S-88); see `CHANGELOG.md`. Deployed 2026-12-04 as `2.17.0+4e0d733` |
 | 2026-12-07 | 2.18.0 | SOX components that keep state (`Count`, `DlyOff`, `DlyOn`, `Hysteresis`, `Ramp`, `SRLatch`, `Tstat`, `UpDn`) are not evaluated while an input they rest on has had no reading since the start; a write by the user releases a slot that kept a value from an unfed input, whatever the value (S-89, S-90) |
+| 2026-12-07 | 2.19.0 | SOX `DlyOn`, `DlyOff`, `Ramp` and `UpDn` count seconds, not evaluations; the BACnet client takes a reply only from the address its request went to and a COV notification only if it matches a subscription; `/api/formats` no longer says Zinc request bodies are accepted (S-92, S-93, S-95) |
 
 ---
 

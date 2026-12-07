@@ -6,7 +6,7 @@
 > - The renewal log line is `COV subscription renewed` (no "BACnet" prefix). A write to a missing channel logs `BACnet engine write_channel failed — is point_id a configured virtual channel?` with `error=channel N not found`.
 > - Logs: on the field device the systemd journal needs `sudo` and keeps well under an hour. The durable log is `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD` (newest 14 kept); read it instead of `journalctl` for anything older.
 > - A systemd drop-in that sets `SANDSTAR_BACNET_CONFIGS` is not owned by the `.deb`; include it in the pre-deploy backup ([DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md)).
-> - Known gaps: COV subscriptions never start in production (no production caller of `add_watch`; values arrive by the 5 s poll); drivers created via REST get no poll tick; replies are not checked against the source address. Since S-24 (R-5) a BVLL frame whose length field is below the 4-byte header is dropped as malformed instead of panicking; frames shorter than 4 bytes or with a length beyond the buffer were already dropped.
+> - Known gaps: COV subscriptions never start in production (no production caller of `add_watch`; values arrive by the 5 s poll); drivers created via REST get no poll tick; discovery through a BBMD finds no device that announces itself by broadcast (§4); the I-Ams received while the driver opens decide the device addresses, unchecked (the last one for a device wins). Since S-93 (R-34) a reply is taken only from the address its request went to and a COV notification only if it matches a subscription (§6). Since S-24 (R-5) a BVLL frame whose length field is below the 4-byte header is dropped as malformed instead of panicking; frames shorter than 4 bytes or with a length beyond the buffer were already dropped.
 
 Sandstar v2.6.0+ supports BACnet/IP as a network driver: discovery (Who-Is / I-Am), ReadProperty, WriteProperty, ReadPropertyMultiple batching, SubscribeCOV notifications with 240s renewal, and BBMD foreign-device registration for multi-subnet deployments.
 
@@ -165,6 +165,8 @@ On startup Sandstar will:
 
 Registration failure is **non-fatal** — the driver falls back to local-broadcast only and logs a warning.
 
+> **Known gap (found 2026-12-07 by reading the code, not tried against a BBMD; R-71).** Registration and the Who-Is through the BBMD work as described, but the answers mostly do not arrive in a form Sandstar reads. A device on the other subnet normally sends its I-Am as a broadcast, and the BBMD passes a broadcast on to a foreign device as a `Forwarded-NPDU` (BVLL function `0x04`), which carries the sender's address in six bytes before the NPDU. `decode_packet` does not look at the BVLL function and reads those bytes as the NPDU, so the frame is dropped as malformed (`BACnet: dropped malformed frame` with `NPDU version <n> != 1` in its `error` field). Only a device that sends its I-Am straight to Sandstar's address is discovered. Until this is fixed, expect `Discovery finds zero devices` (§6) for devices behind a BBMD, with one malformed-frame warning a minute while they answer.
+
 ---
 
 ## 5. Verification
@@ -243,6 +245,8 @@ Key log lines to look for:
 - `BACnet poll: points still failing points=N for_secs=S` — `warn` every 10 min while points keep failing
 - `BACnet COV subscribed process_id=<id>` — COV active
 - `BACnet COV subscription renewed` — lifetime renewal working
+- `BACnet: reply from an unexpected address ignored from=<addr> expected=<addr>` — `warn`, at most once a minute: an answer with the invoke ID of a waiting request came from an address other than the device's. See §6.
+- `BACnet: COV notification that matches no subscription ignored` — `warn`, at most once a minute: a notification whose process ID, object, device or source address is not that of a subscription. See §6.
 
 ---
 
@@ -306,6 +310,17 @@ The `point_id` in your BACnet config doesn't correspond to a defined channel. Ad
 - Check the driver issued SubscribeCOV: log line `BACnet COV subscribed`.
 - On a firewalld host you also need the firewalld rule (§3) — COV notifications arrive as unsolicited UDP with a source IP that doesn't match any outbound conntrack entry.
 - COV cache entries expire after 600s. If the device isn't pushing notifications, the cache stays stale. `sync_cur` falls back to polling.
+- A notification is stored only if it matches a subscription: the process ID Sandstar issued, the object, the device instance, and the address the device was discovered at. `BACnet: COV notification that matches no subscription ignored` means one did not; the fields of the line say which device and object it named.
+
+### Points time out and the log says `reply from an unexpected address ignored`
+
+Sandstar takes an answer only from the address and port the request went to, which is where the device's I-Am came from. A device that answers from another interface or port, or sits behind NAT, is not read.
+
+- Compare `from` and `expected` in the log line with the device's network settings.
+- A device behind a BACnet router is fine: its I-Am and its answers both come from the router's address.
+- If neither address belongs to the device, something else on the network is answering BACnet requests.
+
+This check is not authentication. BACnet/IP has none: a node on the same network that forges the source address is not stopped, and neither is one that answers the Who-Is as the device while the driver opens (the last I-Am received then decides the device's address). Keep BACnet devices on a network of their own.
 
 ---
 

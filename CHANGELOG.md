@@ -7,6 +7,30 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [2.19.0] — 2026-12-07
+
+### Fixed
+
+- **`/api/formats` said the server accepts Zinc request bodies; it does not** (R-46, S-95). Every POST op takes JSON. The `text/zinc` entry now has `receive` false (`send` stays true: `Accept: text/zinc` still gets a Zinc answer). A Haystack client that chooses its request format from this list now sends JSON, where before it would send Zinc and get a 4xx. No op behaves differently.
+
+- **The BACnet client took any packet for what it said, wherever it came from** (R-34, S-93). An answer was matched to a request by its invoke ID alone, and invoke IDs count up from 0; a COV notification from any address went into the value cache, which a read then used in place of the device for up to 600 s, subscription or not. Any node that could reach the BACnet port could set the value of a point. The cache was also keyed by object type and number without the device, so two devices with the same object (both with an AI 1) overwrote each other's value.
+  - An answer is taken only from the address the request went to, and only if it is an answer (an ack, an error, a reject or an abort): a request the device itself starts is no longer handed to a waiting read as its answer. Others are dropped: `BACnet: reply from an unexpected address ignored`.
+  - A COV notification is taken only if it matches a subscription of ours: the process ID we issued, the object, the device, and that device's address. Others are dropped: `BACnet: COV notification that matches no subscription ignored`. The cache is keyed by device, object type and number.
+  - Foreign-device registration counts only a result that comes from the BBMD's address. A packet from elsewhere, or one that is not a result, no longer ends an attempt: before, three stray packets used up the three attempts at once.
+  - A COV subscription is known from the moment its request goes out, so a notification the device sends before its acknowledgement is taken.
+  - Both warnings are written at most once a minute; the rest go to `debug`.
+
+  **Read before upgrading.** A device that answers from another address or port than the one it was discovered at (several interfaces, NAT) is no longer read: its points time out and the warning above names both addresses. This is a check of the source address, not authentication: BACnet/IP has none, and a node on the same network that forges the source address still gets through. Keep BACnet on a network of its own. Discovery is unchanged, and every check above rests on the address it finds: while the driver opens, the last I-Am received for a device decides its address (later ones do not replace it), so a single forged I-Am in that window is enough to be taken for the device.
+
+- **SOX timers and ramps ran fast while someone worked in the editor** (R-70, S-92). `DlyOn`, `DlyOff`, `Ramp` and `UpDn` took one step at every evaluation and took an evaluation for a second. The SOX loop evaluates once a second, but every `/live` operation that changes the tree (a write, a link, an add, a delete, a rename, a reorder) runs one more pass, so each such operation moved these components one more step: a 30 s delay ran out early during an editing session. They now count seconds on the monotonic clock. A pass that comes less than a second after a component's last step moves it nothing; the part of a second left over counts toward the next step. An input that resets a delay (`in` false for `DlyOn`, true for `DlyOff`) still acts at once, at any pass.
+  - After a gap in which the loop did not run (the engine did not answer), a component takes the steps of the whole gap at the next pass, at most 3600 (an hour); beyond that a `SOX: timed component was not evaluated for a long time` warning for each such component says the rest was dropped.
+  - The time a component waits for an input that has had no reading (2.18.0) is not counted: it goes on from the moment it runs again.
+  - The SOX loop evaluates when the engine has answered, so a pass can come a little under a second after the last. That pass is then no step and the next one is two: a ramp can stand for one pass and move two steps at the next. Over time no step is lost or gained.
+
+  **Read before upgrading.** Delays and ramps that seemed to run short while the editor was in use now take their configured time. After a stall of the SOX loop a delay can complete, and a ramp can move by many steps, in one pass; before, the time of the stall was not counted at all. `Count` is not affected (it counts edges).
+
+---
+
 ## [2.18.0] — 2026-12-07
 
 ### Fixed

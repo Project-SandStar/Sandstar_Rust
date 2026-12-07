@@ -96,6 +96,11 @@ impl TransactionTable {
         }
     }
 
+    /// Whether a request with this invoke ID waits for its answer.
+    pub fn is_pending(&self, invoke_id: u8) -> bool {
+        self.pending.contains_key(&invoke_id)
+    }
+
     /// Number of in-flight requests.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
