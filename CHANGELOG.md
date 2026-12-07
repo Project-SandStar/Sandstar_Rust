@@ -7,7 +7,7 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
-## [Unreleased]
+## [2.19.0] — 2026-12-07
 
 ### Fixed
 
