@@ -3,7 +3,7 @@
 //! Ties together channels, tables, conversions, polls, watches, and notifies
 //! into a single `Engine<H>` struct generic over HAL traits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sandstar_hal::{HalDiagnostics, HalError, HalRead, HalWrite};
 use tracing::{debug, info, warn};
@@ -128,6 +128,12 @@ pub struct Engine<H> {
     /// Per-sensor exponential backoff state for I2C reinit attempts.
     /// Keyed by (device, address).
     pub i2c_backoff: HashMap<I2cBackoffKey, I2cBackoffState>,
+    /// Channels whose last priority write was refused. Only used to log a
+    /// refusal once, not on every cycle of a control loop (R-77). Holds
+    /// existing channels only, so it cannot grow past the channel count.
+    pub refused_writes: HashSet<ChannelId>,
+    /// Output channels whose last hardware write failed; same purpose.
+    pub failed_hal_writes: HashSet<ChannelId>,
 }
 
 impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
@@ -140,6 +146,8 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             watches: WatchStore::new(),
             notifies: NotifyStore::new(),
             i2c_backoff: HashMap::new(),
+            refused_writes: HashSet::new(),
+            failed_hal_writes: HashSet::new(),
         }
     }
 
@@ -658,9 +666,27 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             }
         };
 
-        // 7. HAL error
-        if hal_result.is_err() {
-            value.status = EngineStatus::Down;
+        // 7. HAL error. The caller still gets Ok, as in the C engine; the
+        // failure is logged so that it is not invisible (R-77): once when it
+        // starts, at debug while it lasts, once when it ends.
+        match &hal_result {
+            Err(e) => {
+                value.status = EngineStatus::Down;
+                if self.failed_hal_writes.insert(id) {
+                    warn!(
+                        channel = id,
+                        error = %e,
+                        "output write failed in the hardware layer: value NOT applied, channel marked Down (further failures on this channel are logged at debug)"
+                    );
+                } else {
+                    debug!(channel = id, error = %e, "output write still failing in the hardware layer");
+                }
+            }
+            Ok(()) => {
+                if self.failed_hal_writes.remove(&id) {
+                    info!(channel = id, "output write reaches the hardware again");
+                }
+            }
         }
 
         // 8. Update channel value
@@ -714,6 +740,57 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
     /// For virtual channels, the write is stored locally but not propagated
     /// to the source channel. See [`channel_write`] for details.
     pub fn channel_write_level(
+        &mut self,
+        id: ChannelId,
+        level: u8,
+        value: Option<f64>,
+        who: &str,
+        duration: f64,
+    ) -> Result<priority::WriteResult> {
+        let result = self.channel_write_level_inner(id, level, value, who, duration);
+        self.note_write_outcome(id, level, who, result.as_ref().err());
+        result
+    }
+
+    /// Log a refused priority write once per channel, and its recovery.
+    ///
+    /// Control loops, the Sedona bridge and the SOX bridge write every cycle
+    /// and only log a failure at debug; without this a frozen output has no
+    /// line in an info-level journal (R-77). A refusal on a channel that is
+    /// already marked is logged at debug, whoever the writer is.
+    fn note_write_outcome(
+        &mut self,
+        id: ChannelId,
+        level: u8,
+        who: &str,
+        err: Option<&EngineError>,
+    ) {
+        match err {
+            // An unknown channel is the caller's mistake and is not tracked:
+            // the set must not grow with ids that do not exist.
+            Some(EngineError::ChannelNotFound(_)) => {}
+            Some(e) => {
+                if self.refused_writes.insert(id) {
+                    warn!(
+                        channel = id,
+                        level,
+                        who,
+                        error = %e,
+                        "write refused: output unchanged (further refusals on this channel are logged at debug until a write is accepted)"
+                    );
+                } else {
+                    debug!(channel = id, level, who, error = %e, "write refused again");
+                }
+            }
+            None => {
+                if self.refused_writes.remove(&id) {
+                    info!(channel = id, level, who, "write accepted again");
+                }
+            }
+        }
+    }
+
+    fn channel_write_level_inner(
         &mut self,
         id: ChannelId,
         level: u8,
@@ -3258,6 +3335,76 @@ mod tests {
         assert!(
             engine.get_write_levels(7).unwrap().is_none(),
             "rejected write left in the priority array"
+        );
+    }
+
+    // ── refused and failed writes are tracked for logging (R-77) ──
+
+    #[test]
+    fn a_refused_write_is_tracked_until_a_write_is_accepted() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        assert!(engine.refused_writes.is_empty());
+        for _ in 0..3 {
+            engine
+                .channel_write_level(7, 8, Some(1e308), "ctl", 0.0)
+                .unwrap_err();
+        }
+        assert_eq!(engine.refused_writes.len(), 1);
+        assert!(engine.refused_writes.contains(&7));
+        engine
+            .channel_write_level(7, 8, Some(10.0), "ctl", 0.0)
+            .unwrap();
+        assert!(engine.refused_writes.is_empty());
+    }
+
+    #[test]
+    fn a_write_to_an_unknown_channel_is_not_tracked() {
+        let mut engine = make_engine();
+        for id in 0..500 {
+            engine
+                .channel_write_level(id, 8, Some(1.0), "x", 0.0)
+                .unwrap_err();
+        }
+        assert!(engine.refused_writes.is_empty());
+    }
+
+    #[test]
+    fn a_failed_hardware_write_marks_the_channel_down_and_is_tracked() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        // The caller still gets Ok (C behaviour, unchanged).
+        engine
+            .channel_write_level(7, 8, Some(10.0), "t", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(5, 8, Some(1.0), "t", 0.0)
+            .unwrap();
+        assert_eq!(
+            engine.channels.get(7).unwrap().value.status,
+            EngineStatus::Down
+        );
+        assert_eq!(
+            engine.channels.get(5).unwrap().value.status,
+            EngineStatus::Down
+        );
+        assert!(engine.failed_hal_writes.contains(&7));
+        assert!(engine.failed_hal_writes.contains(&5));
+        assert!(engine.hal.pwm_writes().is_empty());
+        // Not a refusal: the engine accepted the write.
+        assert!(engine.refused_writes.is_empty());
+
+        engine.hal.set_write_failure(false);
+        engine
+            .channel_write_level(7, 8, Some(20.0), "t", 0.0)
+            .unwrap();
+        assert!(!engine.failed_hal_writes.contains(&7));
+        assert!(engine.failed_hal_writes.contains(&5));
+        assert_eq!(
+            engine.channels.get(7).unwrap().value.status,
+            EngineStatus::Ok
         );
     }
 
