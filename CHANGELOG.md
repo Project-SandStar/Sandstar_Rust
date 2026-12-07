@@ -7,6 +7,19 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **SOX timers and ramps ran fast while someone worked in the editor** (R-70, S-92). `DlyOn`, `DlyOff`, `Ramp` and `UpDn` took one step at every evaluation and took an evaluation for a second. The SOX loop evaluates once a second, but every `/live` operation that changes the tree (a write, a link, an add, a delete, a rename, a reorder) runs one more pass, so each such operation moved these components one more step: a 30 s delay ran out early during an editing session. They now count seconds on the monotonic clock. A pass that comes less than a second after a component's last step moves it nothing; the part of a second left over counts toward the next step. An input that resets a delay (`in` false for `DlyOn`, true for `DlyOff`) still acts at once, at any pass.
+  - After a gap in which the loop did not run (the engine did not answer), a component takes the steps of the whole gap at the next pass, at most 3600 (an hour); beyond that a `SOX: timed component was not evaluated for a long time` warning for each such component says the rest was dropped.
+  - The time a component waits for an input that has had no reading (2.18.0) is not counted: it goes on from the moment it runs again.
+  - The SOX loop evaluates when the engine has answered, so a pass can come a little under a second after the last. That pass is then no step and the next one is two: a ramp can stand for one pass and move two steps at the next. Over time no step is lost or gained.
+
+  **Read before upgrading.** Delays and ramps that seemed to run short while the editor was in use now take their configured time. After a stall of the SOX loop a delay can complete, and a ramp can move by many steps, in one pass; before, the time of the stall was not counted at all. `Count` is not affected (it counts edges).
+
+---
+
 ## [2.18.0] — 2026-12-07
 
 ### Fixed
