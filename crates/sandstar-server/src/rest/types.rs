@@ -114,9 +114,11 @@ pub fn formats_list() -> Vec<FormatEntry> {
             receive: true,
             send: true,
         },
+        // Sent when the request asks for it (`Accept: text/zinc`). Not
+        // received: every POST op takes a JSON body (R-46).
         FormatEntry {
             mime: "text/zinc",
-            receive: true,
+            receive: false,
             send: true,
         },
         FormatEntry {

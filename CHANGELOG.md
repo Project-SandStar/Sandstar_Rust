@@ -11,6 +11,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ### Fixed
 
+- **`/api/formats` said the server accepts Zinc request bodies; it does not** (R-46, S-95). Every POST op takes JSON. The `text/zinc` entry now has `receive` false (`send` stays true: `Accept: text/zinc` still gets a Zinc answer). A Haystack client that chooses its request format from this list now sends JSON, where before it would send Zinc and get a 4xx. No op behaves differently.
+
 - **The BACnet client took any packet for what it said, wherever it came from** (R-34, S-93). An answer was matched to a request by its invoke ID alone, and invoke IDs count up from 0; a COV notification from any address went into the value cache, which a read then used in place of the device for up to 600 s, subscription or not. Any node that could reach the BACnet port could set the value of a point. The cache was also keyed by object type and number without the device, so two devices with the same object (both with an AI 1) overwrote each other's value.
   - An answer is taken only from the address the request went to, and only if it is an answer (an ack, an error, a reject or an abort): a request the device itself starts is no longer handed to a waiting read as its answer. Others are dropped: `BACnet: reply from an unexpected address ignored`.
   - A COV notification is taken only if it matches a subscription of ours: the process ID we issued, the object, the device, and that device's address. Others are dropped: `BACnet: COV notification that matches no subscription ignored`. The cache is keyed by device, object type and number.
