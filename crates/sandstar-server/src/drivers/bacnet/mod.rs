@@ -303,14 +303,15 @@ struct CovCacheEntry {
     process_id: u32,
 }
 
-/// Cache of latest COV values, keyed by (object_type, instance).
+/// Cache of latest COV values, keyed by (device, object_type, instance).
+/// Two devices can have an object of the same type and number.
 ///
 /// Updated as a side-effect when inline recv loops encounter COV
 /// notification packets. Used by `sync_cur()` to return cached values
 /// for COV-subscribed points instead of making network reads.
 #[derive(Debug, Default)]
 struct CovCache {
-    entries: HashMap<(u16, u32), CovCacheEntry>,
+    entries: HashMap<(u32, u16, u32), CovCacheEntry>,
 }
 
 impl CovCache {
@@ -326,6 +327,7 @@ impl CovCache {
                 // PresentValue
                 self.entries.insert(
                     (
+                        notification.initiating_device_instance,
                         notification.monitored_object_type,
                         notification.monitored_object_instance,
                     ),
@@ -342,18 +344,19 @@ impl CovCache {
     /// Look up a cached value. Returns None if not present or older than `max_age`.
     fn get(
         &self,
+        device_id: u32,
         object_type: u16,
         instance: u32,
         max_age: std::time::Duration,
     ) -> Option<&CovCacheEntry> {
         self.entries
-            .get(&(object_type, instance))
+            .get(&(device_id, object_type, instance))
             .filter(|e| e.updated_at.elapsed() < max_age)
     }
 
     /// Remove cache entries for a specific object.
-    fn remove(&mut self, object_type: u16, instance: u32) {
-        self.entries.remove(&(object_type, instance));
+    fn remove(&mut self, device_id: u32, object_type: u16, instance: u32) {
+        self.entries.remove(&(device_id, object_type, instance));
     }
 }
 
@@ -544,23 +547,142 @@ impl BacnetDriver {
 
 // ── Free helpers ───────────────────────────────────────────
 
-/// Extract the invoke ID from an APDU if it carries one.
+/// The invoke ID of an APDU that answers a request of ours: an ack, an
+/// error, a reject or an abort.
 ///
-/// WhoIs and IAm are unconfirmed broadcast PDUs and carry no invoke ID.
-fn apdu_invoke_id(apdu: &frame::Apdu) -> Option<u8> {
+/// A request the other side starts (ReadProperty, WriteProperty, a
+/// confirmed COV notification) carries an invoke ID of its own numbering.
+/// It is not an answer, whatever its number (R-34).
+fn reply_invoke_id(apdu: &frame::Apdu) -> Option<u8> {
     match apdu {
-        frame::Apdu::ReadPropertyRequest { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::ReadPropertyAck { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::WritePropertyRequest { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::SimpleAck { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::Error { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::Other { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::ReadPropertyMultipleRequest { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::ReadPropertyMultipleAck { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::ConfirmedCovNotification { invoke_id, .. } => Some(*invoke_id),
-        frame::Apdu::WhoIs { .. }
-        | frame::Apdu::IAm { .. }
-        | frame::Apdu::UnconfirmedCovNotification { .. } => None,
+        frame::Apdu::ReadPropertyAck { invoke_id, .. }
+        | frame::Apdu::ReadPropertyMultipleAck { invoke_id, .. }
+        | frame::Apdu::SimpleAck { invoke_id, .. }
+        | frame::Apdu::Error { invoke_id, .. } => Some(*invoke_id),
+        // Simple-ACK 2, Complex-ACK 3, Error 5, Reject 6, Abort 7.
+        frame::Apdu::Other {
+            pdu_type,
+            invoke_id,
+            ..
+        } if matches!(pdu_type >> 4, 2 | 3 | 5 | 6 | 7) => Some(*invoke_id),
+        _ => None,
+    }
+}
+
+/// True at most once per [`MALFORMED_WARN_INTERVAL_SECS`] for one `last`.
+fn warn_due(last: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    // Seconds since ORIGIN at the last warning, plus one (0 = never).
+    let now = ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        .saturating_add(1);
+    let seen = last.load(Ordering::Relaxed);
+    (seen == 0 || now.saturating_sub(seen) >= MALFORMED_WARN_INTERVAL_SECS)
+        && last
+            .compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// What decides whether a received packet is taken: the requests in
+/// flight, the COV subscriptions and the addresses of the devices.
+///
+/// BACnet/IP has no authentication. A packet is taken for what it says
+/// only when it comes from the address it should come from: an answer
+/// from the device the request went to, a COV notification from the
+/// device the subscription is with (R-34). This stops stray packets and
+/// simple forgeries; it does not stop a node on the same network that
+/// forges the source address.
+struct Inbound<'a> {
+    transactions: &'a mut transaction::TransactionTable,
+    cov_cache: &'a mut CovCache,
+    cov_subscriptions: &'a HashMap<u32, CovSubscription>,
+    registry: &'a discovery::DeviceRegistry,
+}
+
+impl Inbound<'_> {
+    /// Handle one packet received while a request to `expected` waits
+    /// for its answer.
+    fn route(&mut self, data: &[u8], src: SocketAddr, expected: SocketAddr, context: &'static str) {
+        let Some((_npdu, apdu)) = decode_or_log(data, src, context) else {
+            return;
+        };
+        match &apdu {
+            frame::Apdu::UnconfirmedCovNotification { notification }
+            | frame::Apdu::ConfirmedCovNotification { notification, .. } => {
+                self.accept_cov(notification, src);
+                return;
+            }
+            _ => {}
+        }
+        let Some(invoke_id) = reply_invoke_id(&apdu) else {
+            return;
+        };
+        if src != expected {
+            static LAST_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if self.transactions.is_pending(invoke_id) && warn_due(&LAST_WARN) {
+                tracing::warn!(
+                    from = %src,
+                    expected = %expected,
+                    invoke_id,
+                    "BACnet: reply from an unexpected address ignored (further ones for {MALFORMED_WARN_INTERVAL_SECS} s at debug)"
+                );
+            } else {
+                tracing::debug!(
+                    from = %src,
+                    expected = %expected,
+                    invoke_id,
+                    "BACnet: reply from an unexpected address ignored"
+                );
+            }
+            return;
+        }
+        self.transactions.dispatch(invoke_id, apdu);
+    }
+
+    /// Store a COV notification's value if it matches a subscription of
+    /// ours: the process ID we issued, the object and device we
+    /// subscribed with, and that device's address. Anything else is
+    /// dropped. Returns whether it was taken.
+    fn accept_cov(&mut self, notification: &frame::CovNotification, src: SocketAddr) -> bool {
+        let matches = self
+            .cov_subscriptions
+            .get(&notification.subscriber_process_id)
+            .is_some_and(|sub| {
+                sub.object_type == notification.monitored_object_type
+                    && sub.object_instance == notification.monitored_object_instance
+                    && sub.device_id == notification.initiating_device_instance
+                    && self
+                        .registry
+                        .get(sub.device_id)
+                        .is_some_and(|dev| dev.addr == src)
+            });
+        if matches {
+            self.cov_cache.update(notification);
+            return true;
+        }
+        static LAST_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if warn_due(&LAST_WARN) {
+            tracing::warn!(
+                from = %src,
+                process_id = notification.subscriber_process_id,
+                device = notification.initiating_device_instance,
+                object_type = notification.monitored_object_type,
+                instance = notification.monitored_object_instance,
+                "BACnet: COV notification that matches no subscription ignored (further ones for {MALFORMED_WARN_INTERVAL_SECS} s at debug)"
+            );
+        } else {
+            tracing::debug!(
+                from = %src,
+                process_id = notification.subscriber_process_id,
+                device = notification.initiating_device_instance,
+                "BACnet: COV notification that matches no subscription ignored"
+            );
+        }
+        false
     }
 }
 
@@ -601,9 +723,15 @@ async fn bacnet_transact(
                 Ok(Err(_io)) => break,  // IO error — retry
                 Ok(Ok((n, src))) => {
                     // Decode and dispatch to the correct waiter.
-                    if let Some((_npdu, apdu)) = decode_or_log(&buf[..n], src, "transaction") {
-                        if let Some(id) = apdu_invoke_id(&apdu) {
-                            transactions.dispatch(id, apdu);
+                    // Only an answer, and only from where the request went.
+                    if src == device_addr {
+                        if let Some((_npdu, apdu)) = buf
+                            .get(..n)
+                            .and_then(|d| decode_or_log(d, src, "transaction"))
+                        {
+                            if let Some(id) = reply_invoke_id(&apdu) {
+                                transactions.dispatch(id, apdu);
+                            }
                         }
                     }
 
@@ -632,16 +760,16 @@ async fn bacnet_transact(
 /// Allocates an invoke ID from `transactions`, asks the caller to build
 /// the request bytes with that ID, then runs the retry loop:
 /// - `max_retries + 1` send attempts, each with `per_attempt_timeout`
-/// - every incoming packet is decoded; COV notifications update `cov_cache`
-///   as a side-effect; other APDUs are dispatched to the transaction table
+/// - every incoming packet goes through [`Inbound::route`]: an answer is
+///   taken only from `device_addr`, a COV notification only if it matches
+///   a subscription
 /// - returns as soon as OUR response arrives (matched by invoke ID)
 ///
 /// Returns the decoded Apdu on success. Caller does method-specific
 /// matching (Ack vs Error vs other) and produces the final typed result.
 async fn bacnet_transact_inner<F>(
     socket: &UdpSocket,
-    transactions: &mut transaction::TransactionTable,
-    cov_cache: &mut CovCache,
+    inbound: &mut Inbound<'_>,
     device_addr: SocketAddr,
     build_request: F,
     per_attempt_timeout: Duration,
@@ -650,7 +778,8 @@ async fn bacnet_transact_inner<F>(
 where
     F: FnOnce(u8) -> Vec<u8>,
 {
-    let (invoke_id, rx) = transactions
+    let (invoke_id, rx) = inbound
+        .transactions
         .allocate()
         .ok_or_else(|| DriverError::CommFault("bacnet: no invoke IDs available".into()))?;
     let request = build_request(invoke_id);
@@ -681,19 +810,8 @@ where
                 }
                 Ok(Err(e)) => return Err(DriverError::CommFault(format!("bacnet recv: {e}"))),
                 Ok(Ok((n, src))) => {
-                    if let Some((_npdu, apdu)) = decode_or_log(&buf[..n], src, "read") {
-                        // Side-effect: COV notifications update the cache (Phase B8.1)
-                        match &apdu {
-                            frame::Apdu::UnconfirmedCovNotification { notification }
-                            | frame::Apdu::ConfirmedCovNotification { notification, .. } => {
-                                cov_cache.update(notification);
-                            }
-                            _ => {}
-                        }
-                        // Dispatch responses to waiters
-                        if let Some(id) = apdu_invoke_id(&apdu) {
-                            transactions.dispatch(id, apdu);
-                        }
+                    if let Some(data) = buf.get(..n) {
+                        inbound.route(data, src, device_addr, "read");
                     }
                     if let Ok(result) = rx.try_recv() {
                         return match result {
@@ -707,7 +825,7 @@ where
     }
 
     // All retries exhausted
-    transactions.timeout(invoke_id);
+    inbound.transactions.timeout(invoke_id);
     Err(DriverError::Timeout(format!(
         "bacnet: timeout after {max_retries} retries"
     )))
@@ -736,8 +854,12 @@ impl BacnetDriver {
         let instance = obj.instance;
         let apdu = bacnet_transact_inner(
             socket,
-            &mut self.transactions,
-            &mut self.cov_cache,
+            &mut Inbound {
+                transactions: &mut self.transactions,
+                cov_cache: &mut self.cov_cache,
+                cov_subscriptions: &self.cov_subscriptions,
+                registry: &self.device_registry,
+            },
             device_addr,
             |invoke_id| frame::encode_read_property(invoke_id, object_type, instance, 85, None),
             Duration::from_secs(3),
@@ -819,19 +941,14 @@ impl BacnetDriver {
                     }
                     Ok(Err(e)) => return Err(BacnetError::Io(e)),
                     Ok(Ok((n, src))) => {
-                        if let Some((_npdu, apdu)) = decode_or_log(&buf[..n], src, "read") {
-                            // Side-effect: process COV notifications (Phase B8.1)
-                            match &apdu {
-                                frame::Apdu::UnconfirmedCovNotification { notification }
-                                | frame::Apdu::ConfirmedCovNotification { notification, .. } => {
-                                    self.cov_cache.update(notification);
-                                }
-                                _ => {}
+                        if let Some(data) = buf.get(..n) {
+                            Inbound {
+                                transactions: &mut self.transactions,
+                                cov_cache: &mut self.cov_cache,
+                                cov_subscriptions: &self.cov_subscriptions,
+                                registry: &self.device_registry,
                             }
-                            // Dispatch to transaction waiters
-                            if let Some(id) = apdu_invoke_id(&apdu) {
-                                self.transactions.dispatch(id, apdu);
-                            }
+                            .route(data, src, device_addr, "read");
                         }
                         if let Ok(result) = rx.try_recv() {
                             return match result {
@@ -918,19 +1035,14 @@ impl BacnetDriver {
                     }
                     Ok(Err(e)) => return Err(BacnetError::Io(e)),
                     Ok(Ok((n, src))) => {
-                        if let Some((_npdu, apdu)) = decode_or_log(&buf[..n], src, "read") {
-                            // Side-effect: process COV notifications (Phase B8.1)
-                            match &apdu {
-                                frame::Apdu::UnconfirmedCovNotification { notification }
-                                | frame::Apdu::ConfirmedCovNotification { notification, .. } => {
-                                    self.cov_cache.update(notification);
-                                }
-                                _ => {}
+                        if let Some(data) = buf.get(..n) {
+                            Inbound {
+                                transactions: &mut self.transactions,
+                                cov_cache: &mut self.cov_cache,
+                                cov_subscriptions: &self.cov_subscriptions,
+                                registry: &self.device_registry,
                             }
-                            // Dispatch to transaction waiters
-                            if let Some(id) = apdu_invoke_id(&apdu) {
-                                self.transactions.dispatch(id, apdu);
-                            }
+                            .route(data, src, device_addr, "read");
                         }
                         if let Ok(result) = rx.try_recv() {
                             return match result {
@@ -1067,8 +1179,12 @@ impl BacnetDriver {
 
         let apdu = bacnet_transact_inner(
             socket,
-            &mut self.transactions,
-            &mut self.cov_cache,
+            &mut Inbound {
+                transactions: &mut self.transactions,
+                cov_cache: &mut self.cov_cache,
+                cov_subscriptions: &self.cov_subscriptions,
+                registry: &self.device_registry,
+            },
             device_addr,
             |invoke_id| {
                 frame::encode_write_property(
@@ -1223,7 +1339,13 @@ impl BacnetDriver {
                 }
                 Some((_, frame::Apdu::UnconfirmedCovNotification { notification }))
                 | Some((_, frame::Apdu::ConfirmedCovNotification { notification, .. })) => {
-                    self.cov_cache.update(&notification);
+                    Inbound {
+                        transactions: &mut self.transactions,
+                        cov_cache: &mut self.cov_cache,
+                        cov_subscriptions: &self.cov_subscriptions,
+                        registry: &self.device_registry,
+                    }
+                    .accept_cov(&notification, src);
                 }
                 Some((_, other)) => {
                     tracing::debug!(driver = %self.id, apdu = ?other, "BACnet drain: ignored APDU");
@@ -1363,10 +1485,10 @@ impl BacnetDriver {
     // ── Phase B8.1: COV notification handling ───────────────
 
     /// Process a COV notification: update the cache.
-    /// Called from test code; recv loops call `self.cov_cache.update()` directly
+    /// Called from test code; recv loops call `Inbound::accept_cov` directly
     /// to satisfy the borrow checker (socket held immutably while cache updates).
     #[allow(dead_code)]
-    fn handle_cov_notification(&mut self, notification: &frame::CovNotification) {
+    fn handle_cov_notification(&mut self, notification: &frame::CovNotification, src: SocketAddr) {
         tracing::debug!(
             process_id = notification.subscriber_process_id,
             device = notification.initiating_device_instance,
@@ -1375,7 +1497,13 @@ impl BacnetDriver {
             values = notification.values.len(),
             "BACnet COV notification received"
         );
-        self.cov_cache.update(notification);
+        Inbound {
+            transactions: &mut self.transactions,
+            cov_cache: &mut self.cov_cache,
+            cov_subscriptions: &self.cov_subscriptions,
+            registry: &self.device_registry,
+        }
+        .accept_cov(notification, src);
     }
 
     // ── Phase B10: BBMD / Foreign Device Registration ──────
@@ -1397,31 +1525,41 @@ impl BacnetDriver {
         let mut buf = [0u8; 1500];
         let timeout = std::time::Duration::from_secs(5);
 
-        for attempt in 0..3u32 {
+        for _attempt in 0..3u32 {
             socket.send_to(&request, bbmd_addr).await?;
 
-            match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
-                Ok(Ok((n, _addr))) => match frame::decode_bvll_result(&buf[..n]) {
-                    Ok(0) => {
-                        tracing::info!(bbmd = %bbmd_addr, ttl = ttl_seconds, "registered as foreign device");
-                        return Ok(());
+            // Until the attempt's time is up: a packet that is not the
+            // BBMD's result (another address, another kind of frame) is
+            // passed over and does not end the attempt. Otherwise three
+            // stray packets would use up the three attempts at once.
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+                    // Only the BBMD's own result counts (R-34).
+                    Ok(Ok((_, addr))) if addr != bbmd_addr => {
+                        tracing::debug!(from = %addr, bbmd = %bbmd_addr, "BBMD registration: packet from another address ignored");
                     }
-                    Ok(code) => {
-                        return Err(BacnetError::MalformedFrame(format!(
-                            "BBMD registration NAK: result code 0x{code:04X}"
-                        )));
-                    }
-                    Err(_) => {
-                        // Not a BVLL-Result — might be another packet, ignore and retry
-                        if attempt < 2 {
-                            continue;
+                    Ok(Ok((n, _addr))) => {
+                        match frame::decode_bvll_result(buf.get(..n).unwrap_or(&[])) {
+                            Ok(0) => {
+                                tracing::info!(bbmd = %bbmd_addr, ttl = ttl_seconds, "registered as foreign device");
+                                return Ok(());
+                            }
+                            Ok(code) => {
+                                return Err(BacnetError::MalformedFrame(format!(
+                                    "BBMD registration NAK: result code 0x{code:04X}"
+                                )));
+                            }
+                            // Not a BVLL-Result: another packet of the BBMD's.
+                            Err(_) => {}
                         }
                     }
-                },
-                _ => {
-                    if attempt < 2 {
-                        continue;
-                    }
+                    // Socket error or the attempt's time is up: next attempt.
+                    _ => break,
                 }
             }
         }
@@ -1468,8 +1606,12 @@ impl BacnetDriver {
 
         let apdu = bacnet_transact_inner(
             socket,
-            &mut self.transactions,
-            &mut self.cov_cache,
+            &mut Inbound {
+                transactions: &mut self.transactions,
+                cov_cache: &mut self.cov_cache,
+                cov_subscriptions: &self.cov_subscriptions,
+                registry: &self.device_registry,
+            },
             device_addr,
             |invoke_id| {
                 frame::encode_subscribe_cov(
@@ -1519,8 +1661,12 @@ impl BacnetDriver {
 
         let apdu = bacnet_transact_inner(
             socket,
-            &mut self.transactions,
-            &mut self.cov_cache,
+            &mut Inbound {
+                transactions: &mut self.transactions,
+                cov_cache: &mut self.cov_cache,
+                cov_subscriptions: &self.cov_subscriptions,
+                registry: &self.device_registry,
+            },
             device_addr,
             |invoke_id| {
                 // Cancel form: None for issue_confirmed and None for lifetime.
@@ -1841,6 +1987,7 @@ impl AsyncDriver for BacnetDriver {
             let mut uncached_group: Vec<(u32, object::BacnetObject)> = Vec::new();
             for (pid, obj) in group {
                 if let Some(entry) = self.cov_cache.get(
+                    obj.device_id,
                     obj.object_type,
                     obj.instance,
                     std::time::Duration::from_secs(600),
@@ -2081,6 +2228,22 @@ impl AsyncDriver for BacnetDriver {
             let process_id = self.allocate_process_id();
             let lifetime = Some(300u32); // 5 minutes — renewal is future Phase B8.1.
 
+            // Known before the request goes out: a device may send its first
+            // notification before, or together with, its Simple-ACK, and a
+            // notification is taken only if it matches a subscription
+            // (R-34). Taken out again below if the request fails.
+            self.cov_subscriptions.insert(
+                process_id,
+                CovSubscription {
+                    point_id: pt.point_id,
+                    process_id,
+                    object_type: obj.object_type,
+                    object_instance: obj.instance,
+                    device_id: obj.device_id,
+                    lifetime,
+                    subscribed_at: std::time::Instant::now(),
+                },
+            );
             let res = self
                 .subscribe_cov(
                     device_addr,
@@ -2093,21 +2256,12 @@ impl AsyncDriver for BacnetDriver {
                 .await;
             match self.note_outcome(obj.device_id, res) {
                 Ok(()) => {
-                    self.cov_subscriptions.insert(
-                        process_id,
-                        CovSubscription {
-                            point_id: pt.point_id,
-                            process_id,
-                            object_type: obj.object_type,
-                            object_instance: obj.instance,
-                            device_id: obj.device_id,
-                            lifetime,
-                            subscribed_at: std::time::Instant::now(),
-                        },
-                    );
                     tracing::info!(point_id = pt.point_id, process_id, "BACnet COV subscribed");
                 }
                 Err(e) => {
+                    self.cov_subscriptions.remove(&process_id);
+                    self.cov_cache
+                        .remove(obj.device_id, obj.object_type, obj.instance);
                     tracing::warn!(
                         point_id = pt.point_id,
                         process_id,
@@ -2138,7 +2292,8 @@ impl AsyncDriver for BacnetDriver {
                 Some(d) => d.addr,
                 None => {
                     self.cov_subscriptions.remove(&sub.process_id);
-                    self.cov_cache.remove(sub.object_type, sub.object_instance);
+                    self.cov_cache
+                        .remove(sub.device_id, sub.object_type, sub.object_instance);
                     continue;
                 }
             };
@@ -2154,7 +2309,8 @@ impl AsyncDriver for BacnetDriver {
             {
                 Ok(()) => {
                     self.cov_subscriptions.remove(&sub.process_id);
-                    self.cov_cache.remove(sub.object_type, sub.object_instance);
+                    self.cov_cache
+                        .remove(sub.device_id, sub.object_type, sub.object_instance);
                     tracing::info!(
                         point_id = pt.point_id,
                         process_id = sub.process_id,
@@ -2163,7 +2319,8 @@ impl AsyncDriver for BacnetDriver {
                 }
                 Err(e) => {
                     self.cov_subscriptions.remove(&sub.process_id);
-                    self.cov_cache.remove(sub.object_type, sub.object_instance);
+                    self.cov_cache
+                        .remove(sub.device_id, sub.object_type, sub.object_instance);
                     tracing::warn!(
                         point_id = pt.point_id,
                         process_id = sub.process_id,
@@ -2486,13 +2643,13 @@ mod sync_cur_unit_tests {
             segmentation: 3,
             vendor_id: 8,
         };
-        assert_eq!(apdu_invoke_id(&iam), None);
+        assert_eq!(reply_invoke_id(&iam), None);
 
         let whois = frame::Apdu::WhoIs {
             low_limit: None,
             high_limit: None,
         };
-        assert_eq!(apdu_invoke_id(&whois), None);
+        assert_eq!(reply_invoke_id(&whois), None);
 
         // Confirmed PDUs carry an invoke ID.
         let ack = frame::Apdu::ReadPropertyAck {
@@ -2502,7 +2659,7 @@ mod sync_cur_unit_tests {
             property_id: 85,
             value: value::BacnetValue::Real(23.5),
         };
-        assert_eq!(apdu_invoke_id(&ack), Some(42));
+        assert_eq!(reply_invoke_id(&ack), Some(42));
 
         let err = frame::Apdu::Error {
             invoke_id: 7,
@@ -2510,14 +2667,14 @@ mod sync_cur_unit_tests {
             error_class: 2,
             error_code: 31,
         };
-        assert_eq!(apdu_invoke_id(&err), Some(7));
+        assert_eq!(reply_invoke_id(&err), Some(7));
 
         let other = frame::Apdu::Other {
             pdu_type: 0x30,
             invoke_id: 5,
             data: vec![],
         };
-        assert_eq!(apdu_invoke_id(&other), Some(5));
+        assert_eq!(reply_invoke_id(&other), Some(5));
     }
 
     // ── Test 5 ─────────────────────────────────────────────
@@ -4242,7 +4399,7 @@ mod cov_cache_tests {
         cache.update(&notification);
 
         let entry = cache
-            .get(0, 1, std::time::Duration::from_secs(600))
+            .get(100, 0, 1, std::time::Duration::from_secs(600))
             .expect("cache hit");
         assert_eq!(entry.value, value::BacnetValue::Real(42.0));
         assert_eq!(entry.process_id, 1);
@@ -4253,7 +4410,7 @@ mod cov_cache_tests {
         let mut cache = CovCache::new();
         // Insert an entry with a manually backdated timestamp
         cache.entries.insert(
-            (0, 1),
+            (100, 0, 1),
             CovCacheEntry {
                 value: value::BacnetValue::Real(42.0),
                 updated_at: std::time::Instant::now() - std::time::Duration::from_secs(601),
@@ -4261,7 +4418,7 @@ mod cov_cache_tests {
             },
         );
 
-        let entry = cache.get(0, 1, std::time::Duration::from_secs(600));
+        let entry = cache.get(100, 0, 1, std::time::Duration::from_secs(600));
         assert!(entry.is_none(), "expired entry should return None");
     }
 
@@ -4282,12 +4439,12 @@ mod cov_cache_tests {
         };
         cache.update(&notification);
         assert!(cache
-            .get(0, 1, std::time::Duration::from_secs(600))
+            .get(100, 0, 1, std::time::Duration::from_secs(600))
             .is_some());
 
-        cache.remove(0, 1);
+        cache.remove(100, 0, 1);
         assert!(cache
-            .get(0, 1, std::time::Duration::from_secs(600))
+            .get(100, 0, 1, std::time::Duration::from_secs(600))
             .is_none());
     }
 
@@ -4316,7 +4473,7 @@ mod cov_cache_tests {
         cache.update(&notification);
 
         let entry = cache
-            .get(2, 10, std::time::Duration::from_secs(600))
+            .get(200, 2, 10, std::time::Duration::from_secs(600))
             .expect("cache hit for AV:10");
         assert_eq!(entry.value, value::BacnetValue::Real(42.0));
         assert_eq!(entry.process_id, 7);
@@ -4341,7 +4498,7 @@ mod cov_cache_tests {
 
         assert!(
             cache
-                .get(0, 5, std::time::Duration::from_secs(600))
+                .get(100, 0, 5, std::time::Duration::from_secs(600))
                 .is_none(),
             "non-PresentValue property should not populate cache"
         );
@@ -4362,14 +4519,438 @@ mod cov_cache_tests {
                 value: value::BacnetValue::Real(72.5),
             }],
         };
-        driver.handle_cov_notification(&notification);
+        // The notification is taken because it matches a subscription.
+        let src: SocketAddr = "127.0.0.1:47999".parse().unwrap();
+        driver.device_registry.insert(DeviceInfo {
+            instance: 100,
+            addr: src,
+            max_apdu: 1476,
+            vendor_id: 999,
+            segmentation: 3,
+        });
+        driver.cov_subscriptions.insert(
+            3,
+            CovSubscription {
+                point_id: 1,
+                process_id: 3,
+                object_type: 0,
+                object_instance: 1,
+                device_id: 100,
+                lifetime: Some(300),
+                subscribed_at: std::time::Instant::now(),
+            },
+        );
+        driver.handle_cov_notification(&notification, src);
 
         let entry = driver
             .cov_cache
-            .get(0, 1, std::time::Duration::from_secs(600))
+            .get(100, 0, 1, std::time::Duration::from_secs(600))
             .expect("cache hit after handle_cov_notification");
         assert_eq!(entry.value, value::BacnetValue::Real(72.5));
         assert_eq!(entry.process_id, 3);
+    }
+}
+
+// ── R-34: a packet is taken only from where it should come ──
+
+#[cfg(test)]
+mod source_check_tests {
+    use super::*;
+
+    const AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn device(instance: u32, addr: SocketAddr) -> DeviceInfo {
+        DeviceInfo {
+            instance,
+            addr,
+            max_apdu: 1476,
+            vendor_id: 999,
+            segmentation: 3,
+        }
+    }
+
+    fn subscription(process_id: u32, device_id: u32, instance: u32) -> CovSubscription {
+        CovSubscription {
+            point_id: process_id,
+            process_id,
+            object_type: 0,
+            object_instance: instance,
+            device_id,
+            lifetime: Some(300),
+            subscribed_at: std::time::Instant::now(),
+        }
+    }
+
+    fn notification(process_id: u32, device: u32, instance: u32, v: f32) -> frame::CovNotification {
+        frame::CovNotification {
+            subscriber_process_id: process_id,
+            initiating_device_instance: device,
+            monitored_object_type: 0,
+            monitored_object_instance: instance,
+            time_remaining: Some(300),
+            values: vec![frame::CovPropertyValue {
+                property_id: 85,
+                array_index: None,
+                value: value::BacnetValue::Real(v),
+            }],
+        }
+    }
+
+    /// Device 100 at port 1100 and device 200 at port 1200, each with a
+    /// subscription to its own AI 1 (process IDs 1 and 2).
+    fn driver() -> BacnetDriver {
+        let mut d = BacnetDriver::new("r34-test", "127.0.0.1", 0);
+        d.device_registry.insert(device(100, addr(1100)));
+        d.device_registry.insert(device(200, addr(1200)));
+        d.cov_subscriptions.insert(1, subscription(1, 100, 1));
+        d.cov_subscriptions.insert(2, subscription(2, 200, 1));
+        d
+    }
+
+    fn accept(d: &mut BacnetDriver, n: &frame::CovNotification, src: SocketAddr) -> bool {
+        Inbound {
+            transactions: &mut d.transactions,
+            cov_cache: &mut d.cov_cache,
+            cov_subscriptions: &d.cov_subscriptions,
+            registry: &d.device_registry,
+        }
+        .accept_cov(n, src)
+    }
+
+    fn route(d: &mut BacnetDriver, data: &[u8], src: SocketAddr, expected: SocketAddr) {
+        Inbound {
+            transactions: &mut d.transactions,
+            cov_cache: &mut d.cov_cache,
+            cov_subscriptions: &d.cov_subscriptions,
+            registry: &d.device_registry,
+        }
+        .route(data, src, expected, "test");
+    }
+
+    #[test]
+    fn a_cov_notification_that_matches_its_subscription_is_taken() {
+        let mut d = driver();
+        assert!(accept(&mut d, &notification(1, 100, 1, 21.5), addr(1100)));
+        let entry = d.cov_cache.get(100, 0, 1, AGE).expect("cached");
+        assert_eq!(entry.value, value::BacnetValue::Real(21.5));
+    }
+
+    #[test]
+    fn a_cov_notification_is_dropped_unless_everything_matches() {
+        let cases: [(&str, frame::CovNotification, SocketAddr); 6] = [
+            (
+                "unknown process id",
+                notification(9, 100, 1, 1.0),
+                addr(1100),
+            ),
+            (
+                "another device's number",
+                notification(1, 200, 1, 1.0),
+                addr(1100),
+            ),
+            ("another object", notification(1, 100, 7, 1.0), addr(1100)),
+            ("another address", notification(1, 100, 1, 1.0), addr(1999)),
+            (
+                "the other device's address",
+                notification(1, 100, 1, 1.0),
+                addr(1200),
+            ),
+            (
+                "same address, another port",
+                notification(1, 100, 1, 1.0),
+                addr(1101),
+            ),
+        ];
+        for (what, n, src) in cases {
+            let mut d = driver();
+            assert!(!accept(&mut d, &n, src), "{what}");
+            assert!(d.cov_cache.entries.is_empty(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_cov_notification_for_an_object_type_not_subscribed_is_dropped() {
+        let mut d = driver();
+        let mut n = notification(1, 100, 1, 1.0);
+        n.monitored_object_type = 2;
+        assert!(!accept(&mut d, &n, addr(1100)));
+        assert!(d.cov_cache.entries.is_empty());
+    }
+
+    #[test]
+    fn a_cov_notification_from_a_device_not_in_the_registry_is_dropped() {
+        let mut d = driver();
+        d.cov_subscriptions.insert(3, subscription(3, 300, 1));
+        assert!(!accept(&mut d, &notification(3, 300, 1, 1.0), addr(1300)));
+        assert!(d.cov_cache.entries.is_empty());
+    }
+
+    #[test]
+    fn a_point_without_a_subscription_gets_nothing_from_a_notification() {
+        let mut d = driver();
+        d.cov_subscriptions.clear();
+        assert!(!accept(&mut d, &notification(1, 100, 1, 99.0), addr(1100)));
+        assert!(d.cov_cache.get(100, 0, 1, AGE).is_none());
+    }
+
+    #[test]
+    fn two_devices_with_the_same_object_do_not_overwrite_each_other() {
+        let mut d = driver();
+        assert!(accept(&mut d, &notification(1, 100, 1, 10.0), addr(1100)));
+        assert!(accept(&mut d, &notification(2, 200, 1, 20.0), addr(1200)));
+        assert_eq!(
+            d.cov_cache.get(100, 0, 1, AGE).unwrap().value,
+            value::BacnetValue::Real(10.0)
+        );
+        assert_eq!(
+            d.cov_cache.get(200, 0, 1, AGE).unwrap().value,
+            value::BacnetValue::Real(20.0)
+        );
+        d.cov_cache.remove(100, 0, 1);
+        assert!(d.cov_cache.get(100, 0, 1, AGE).is_none());
+        assert!(d.cov_cache.get(200, 0, 1, AGE).is_some());
+    }
+
+    #[test]
+    fn an_answer_is_taken_only_from_the_address_the_request_went_to() {
+        let mut d = driver();
+        let (id, mut rx) = d.transactions.allocate().unwrap();
+        let ack = frame::encode_read_property_ack(id, 0, 1, 85, &value::BacnetValue::Real(99.0));
+
+        for src in [addr(1999), addr(1200), addr(1101)] {
+            route(&mut d, &ack, src, addr(1100));
+            assert!(d.transactions.is_pending(id), "{src}");
+            assert!(rx.try_recv().is_err(), "{src}");
+        }
+
+        route(&mut d, &ack, addr(1100), addr(1100));
+        assert!(!d.transactions.is_pending(id));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Ok(frame::Apdu::ReadPropertyAck { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_request_from_the_device_is_not_taken_for_an_answer() {
+        let mut d = driver();
+        let (id, mut rx) = d.transactions.allocate().unwrap();
+        // The device's own ReadProperty request, with our invoke ID.
+        let request = frame::encode_read_property(id, 0, 1, 85, None);
+        route(&mut d, &request, addr(1100), addr(1100));
+        assert!(d.transactions.is_pending(id));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn empty_short_and_garbage_packets_are_dropped() {
+        let mut d = driver();
+        let (id, _rx) = d.transactions.allocate().unwrap();
+        for data in [
+            &[][..],
+            &[0x81][..],
+            &[0x81, 0x0A, 0x00][..],
+            &[0xFF; 40][..],
+        ] {
+            route(&mut d, data, addr(1100), addr(1100));
+        }
+        assert!(d.transactions.is_pending(id));
+        assert!(d.cov_cache.entries.is_empty());
+    }
+
+    #[test]
+    fn reply_invoke_id_is_none_for_requests_and_some_for_answers() {
+        let n = notification(1, 100, 1, 1.0);
+        assert_eq!(
+            reply_invoke_id(&frame::Apdu::ConfirmedCovNotification {
+                invoke_id: 4,
+                notification: n
+            }),
+            None
+        );
+        let other = |pdu_type: u8| frame::Apdu::Other {
+            pdu_type,
+            invoke_id: 4,
+            data: vec![],
+        };
+        for pdu_type in [0x00, 0x02, 0x10, 0x40] {
+            assert_eq!(reply_invoke_id(&other(pdu_type)), None, "{pdu_type:#x}");
+        }
+        for pdu_type in [0x20, 0x30, 0x50, 0x60, 0x70] {
+            assert_eq!(reply_invoke_id(&other(pdu_type)), Some(4), "{pdu_type:#x}");
+        }
+        assert_eq!(
+            reply_invoke_id(&frame::Apdu::SimpleAck {
+                invoke_id: 4,
+                service_choice: 15
+            }),
+            Some(4)
+        );
+    }
+
+    /// A read gets the device's value, not the one a third address sent
+    /// first with the right invoke ID.
+    #[tokio::test]
+    async fn a_read_ignores_an_answer_from_another_address() {
+        let device_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+
+        let mut d = BacnetDriver::new("r34-read", "127.0.0.1", 0);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let driver_addr = socket.local_addr().unwrap();
+        d.socket = Some(socket);
+        d.status = DriverStatus::Ok;
+        d.device_registry.insert(device(100, device_addr));
+
+        // In the driver's buffer before it asks: the first invoke ID is 0.
+        let forged = frame::encode_read_property_ack(0, 0, 1, 85, &value::BacnetValue::Real(99.0));
+        other_socket.send_to(&forged, driver_addr).await.unwrap();
+
+        let device_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, from) = device_socket.recv_from(&mut buf).await.unwrap();
+            let (_, apdu) = frame::decode_packet(&buf[..n]).unwrap();
+            let frame::Apdu::ReadPropertyRequest { invoke_id, .. } = apdu else {
+                panic!("expected a ReadProperty request, got {apdu:?}");
+            };
+            let ack = frame::encode_read_property_ack(
+                invoke_id,
+                0,
+                1,
+                85,
+                &value::BacnetValue::Real(21.5),
+            );
+            device_socket.send_to(&ack, from).await.unwrap();
+        });
+
+        let obj = object::BacnetObject {
+            device_id: 100,
+            object_type: 0,
+            instance: 1,
+            scale: 1.0,
+            offset: 0.0,
+            unit: None,
+        };
+        let v = d.read_present_value(device_addr, &obj).await.unwrap();
+        assert_eq!(v, 21.5);
+        device_task.await.unwrap();
+    }
+
+    /// Packets from other addresses do not use up the attempts: the
+    /// BBMD's result, coming after three of them, still registers.
+    #[tokio::test]
+    async fn stray_packets_do_not_use_up_the_registration_attempts() {
+        let bbmd = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let driver_addr = socket.local_addr().unwrap();
+        let bbmd_addr = bbmd.local_addr().unwrap();
+        let d = BacnetDriver::new("r34-bbmd2", "127.0.0.1", 0);
+
+        // A failure result and two other frames, queued before we ask.
+        for junk in [
+            &[0x81, 0x00, 0x00, 0x06, 0x00, 0x30][..],
+            &[0xFF; 8][..],
+            &[][..],
+        ] {
+            other.send_to(junk, driver_addr).await.unwrap();
+        }
+        let bbmd_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let mut requests = 0;
+            let (_, from) = bbmd.recv_from(&mut buf).await.unwrap();
+            requests += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            while bbmd.try_recv_from(&mut buf).is_ok() {
+                requests += 1;
+            }
+            // A frame of the BBMD's that is not a result, then the result.
+            bbmd.send_to(&[0xFF; 8], from).await.unwrap();
+            bbmd.send_to(&[0x81, 0x00, 0x00, 0x06, 0x00, 0x00], from)
+                .await
+                .unwrap();
+            requests
+        });
+
+        let res = d.register_foreign_device(&socket, bbmd_addr, 300).await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            bbmd_task.await.unwrap(),
+            1,
+            "one request, not one per stray packet"
+        );
+    }
+
+    /// The subscription is put in before its request goes out (so that a
+    /// notification sent ahead of the Simple-ACK matches); a subscribe
+    /// that fails takes it out again.
+    #[tokio::test]
+    async fn a_failed_subscribe_leaves_no_subscription_behind() {
+        let device_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        let mut d = BacnetDriver::new("r34-sub", "127.0.0.1", 0);
+        d.socket = Some(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        d.status = DriverStatus::Ok;
+        d.device_registry.insert(device(100, device_addr));
+        d.add_object(
+            7,
+            object::BacnetObject {
+                device_id: 100,
+                object_type: 0,
+                instance: 1,
+                scale: 1.0,
+                offset: 0.0,
+                unit: None,
+            },
+        );
+
+        // The device answers the SubscribeCOV with an error.
+        let device_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, from) = device_socket.recv_from(&mut buf).await.unwrap();
+            let invoke_id = buf[..n][6 + 2]; // BVLL 4, NPDU 2, PDU type, max-APDU
+            let err = frame::encode_error_pdu(invoke_id, 5, 2, 31);
+            device_socket.send_to(&err, from).await.unwrap();
+        });
+        let _ = d
+            .on_watch(&[DriverPointRef {
+                point_id: 7,
+                address: String::new(),
+            }])
+            .await;
+        device_task.await.unwrap();
+        assert!(
+            d.cov_subscriptions.is_empty(),
+            "a failed subscribe is taken out"
+        );
+    }
+
+    /// A "registered" result from an address that is not the BBMD's does
+    /// not register.
+    #[tokio::test(start_paused = true)]
+    async fn a_bbmd_result_from_another_address_does_not_register() {
+        let bbmd = UdpSocket::bind("127.0.0.1:0").await.unwrap(); // never answers
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let d = BacnetDriver::new("r34-bbmd", "127.0.0.1", 0);
+
+        // BVLL-Result, code 0 (success).
+        let ok = [0x81, 0x00, 0x00, 0x06, 0x00, 0x00];
+        other
+            .send_to(&ok, socket.local_addr().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let res = d
+            .register_foreign_device(&socket, bbmd.local_addr().unwrap(), 300)
+            .await;
+        assert!(matches!(res, Err(BacnetError::Timeout(_))), "{res:?}");
     }
 }
 
