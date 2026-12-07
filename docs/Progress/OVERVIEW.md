@@ -127,7 +127,7 @@ The plan originally said "read-only" but B7 (WriteProperty) was added mid-sprint
 | B8 | SubscribeCOV wire-level — `Apdu::{SubscribeCovRequest, UnconfirmedCovNotification, ConfirmedCovNotification}`, on_watch/on_unwatch tracking | 2.4.0 | ✅ |
 | B8.1 | COV notification reception — `CovCache` with max_age expiry; 6 inline recv loops process notifications as side-effect | 2.5.0 | ✅ |
 | B8.2 | COV subscription renewal — `CovSubscription.subscribed_at`, `renewal_interval` (default 240s = 80% of lifetime), piggyback on `sync_cur` | 2.5.1 | ✅ |
-| B10 | BBMD / Router — Register-Foreign-Device, Distribute-Broadcast-To-Network, Forwarded-NPDU, BVLL-Result encoders/decoders; auto-registration in `open()` | 2.5.0 | ✅ |
+| B10 | BBMD / Router — Register-Foreign-Device and Distribute-Broadcast-To-Network encoders, BVLL-Result decoder; auto-registration in `open()`. Forwarded-NPDU is **not** decoded (found 2026-12-07, R-71): devices behind a BBMD that answer by broadcast are not discovered, see BACNET_SETUP §4 | 2.5.0 | ✅ |
 
 **Two critical operational notes** (documented in [BACNET_SETUP.md](BACNET_SETUP.md)):
 1. Linux hosts typically need an explicit firewalld rule: `firewall-cmd --permanent --zone=public --add-port=47808/udp && firewall-cmd --reload`. Without it, conntrack drops the I-Am reply because its source doesn't match the outbound broadcast tuple. This was how the v2.1.2 debug logging was used to diagnose the issue on 1-11.
