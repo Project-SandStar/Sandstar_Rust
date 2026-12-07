@@ -662,6 +662,9 @@ fn handle_write_slot_live(state: &LiveState, reply_num: u8, msg: &JsonValue) -> 
             slot.value = new_value;
         }
     }
+    if let Ok(slot) = u8::try_from(slot_idx) {
+        tree.note_user_write(comp_id, slot);
+    }
     tree.mark_dirty();
 
     // Drive dataflow synchronously after a write so the editor sees
@@ -1447,6 +1450,38 @@ mod flow_tests {
         let reply = conn.send_json(write_msg(id, S_FLOAT, &1.0f32.to_be_bytes()));
         assert_eq!(reply["msgType"], "W");
         assert_eq!(conn.slot(id, S_FLOAT), SlotValue::Float(1.0));
+    }
+
+    #[test]
+    fn a_write_of_the_same_value_releases_a_slot_kept_from_an_unfed_input() {
+        let (mut conn, bridge, _) = bridged_conn("ch9999", false);
+        let slot = S_FLOAT as u8;
+        let target = {
+            let mut tree = conn.state.tree.write().unwrap();
+            let target = tree.next_comp_id();
+            tree.add(comp(target, 0, "plain"));
+            tree.mark_user_added(target);
+            tree.execute_components();
+            assert!(tree.add_link(bridge, slot, target, slot));
+            tree.execute_links();
+            tree.execute_components();
+            assert!(tree.remove_link(bridge, slot, target, slot));
+            tree.execute_links();
+            assert!(tree.keeps_unfed_value(target, slot));
+            target
+        };
+        let held = match conn.slot(target, S_FLOAT) {
+            SlotValue::Float(v) => v,
+            other => panic!("expected Float, got {other:?}"),
+        };
+        let reply = conn.send_json(write_msg(target, S_FLOAT, &held.to_be_bytes()));
+        assert_eq!(reply["msgType"], "W");
+        assert!(!conn
+            .state
+            .tree
+            .read()
+            .unwrap()
+            .keeps_unfed_value(target, slot));
     }
 
     // ── write ──────────────────────────────────────

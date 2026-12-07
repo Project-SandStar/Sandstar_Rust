@@ -297,6 +297,9 @@ fn handle_write_slot(
             slot.value = new_value;
         }
     }
+    if let Ok(slot) = u8::try_from(slot_idx) {
+        tree.note_user_write(comp_id, slot);
+    }
     tree.mark_dirty();
     SoxResponse::ok(serde_json::json!({ "ok": true }))
 }
@@ -460,19 +463,22 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
         return SoxResponse::error("BAD_REQUEST", "slot is not an action slot");
     }
     let slot_name = slot.name.clone();
+    let mut written: Option<usize> = None;
     match slot_name.as_str() {
         "setTrue" => {
-            for slot in &mut comp.slots {
+            for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.type_id == SoxValueType::Bool as u8 && slot.flags & SLOT_FLAG_ACTION == 0 {
                     slot.value = SlotValue::Bool(true);
+                    written = Some(index);
                     break;
                 }
             }
         }
         "setFalse" => {
-            for slot in &mut comp.slots {
+            for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.type_id == SoxValueType::Bool as u8 && slot.flags & SLOT_FLAG_ACTION == 0 {
                     slot.value = SlotValue::Bool(false);
+                    written = Some(index);
                     break;
                 }
             }
@@ -480,6 +486,11 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
         _ => {
             // Generic invoke — no-op for now (side effects happen server-side)
         }
+    }
+    // A write by the user ends the wait of a slot that kept a value from
+    // an unfed input (R-69).
+    if let Some(slot) = written.and_then(|index| u8::try_from(index).ok()) {
+        tree.note_user_write(comp_id, slot);
     }
     tree.mark_dirty();
     SoxResponse::ok(serde_json::json!({ "ok": true }))
@@ -1515,6 +1526,43 @@ mod tests {
             )),
             "NOT_FOUND"
         );
+    }
+
+    #[test]
+    fn a_write_or_an_action_releases_a_slot_kept_from_an_unfed_input() {
+        let state = make_state();
+        let keeps = |idx: usize| state.tree.read().unwrap().keeps_unfed_value(A, idx as u8);
+        {
+            let mut tree = state.tree.write().unwrap();
+            tree.keep_slot_for_test(A, S_FLOAT as u8);
+            tree.keep_slot_for_test(A, S_BOOL as u8);
+            tree.keep_slot_for_test(A, S_INT as u8);
+        }
+        // The value written is the one the slot holds.
+        let held = match slot_value(&state, A, S_FLOAT) {
+            SlotValue::Float(v) => v,
+            other => panic!("expected Float, got {other:?}"),
+        };
+        ok(apply(&state, write(A, S_FLOAT, json!(held))));
+        assert!(!keeps(S_FLOAT));
+        assert!(keeps(S_BOOL) && keeps(S_INT));
+
+        // A refused write releases nothing.
+        assert_eq!(
+            err_code(apply(&state, write(A, S_INT, json!("x")))),
+            "BAD_REQUEST"
+        );
+        assert!(keeps(S_INT));
+
+        ok(apply(
+            &state,
+            SoxOp::Invoke {
+                comp_id: A,
+                slot_idx: S_ACTION,
+            },
+        ));
+        assert!(!keeps(S_BOOL));
+        assert!(keeps(S_INT));
     }
 
     #[test]

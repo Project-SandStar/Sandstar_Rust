@@ -624,6 +624,9 @@ pub async fn write_slot(
             slot.value = new_value;
         }
     }
+    if let Ok(slot) = u8::try_from(idx) {
+        tree.note_user_write(id, slot);
+    }
     tree.mark_dirty();
     StatusCode::NO_CONTENT.into_response()
 }
@@ -662,20 +665,23 @@ pub async fn invoke_action(
     };
 
     // Apply action.
+    let mut written: Option<usize> = None;
     match slot_name.as_str() {
         "setTrue" => {
             // Find the target bool slot (usually the first runtime bool).
-            for slot in &mut comp.slots {
+            for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.type_id == SoxValueType::Bool as u8 && slot.flags & SLOT_FLAG_ACTION == 0 {
                     slot.value = SlotValue::Bool(true);
+                    written = Some(index);
                     break;
                 }
             }
         }
         "setFalse" => {
-            for slot in &mut comp.slots {
+            for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.type_id == SoxValueType::Bool as u8 && slot.flags & SLOT_FLAG_ACTION == 0 {
                     slot.value = SlotValue::Bool(false);
+                    written = Some(index);
                     break;
                 }
             }
@@ -685,7 +691,10 @@ pub async fn invoke_action(
             if let Some(Json(req)) = body {
                 let type_id = comp.slots[slot_idx].type_id;
                 match json_to_slot_value(&req.value, type_id) {
-                    Some(val) => comp.slots[slot_idx].value = val,
+                    Some(val) => {
+                        comp.slots[slot_idx].value = val;
+                        written = Some(slot_idx);
+                    }
                     // A value that was not written is not reported as done.
                     None => {
                         return (
@@ -697,6 +706,11 @@ pub async fn invoke_action(
                 }
             }
         }
+    }
+    // A write by the user ends the wait of a slot that kept a value from
+    // an unfed input (R-69).
+    if let Some(slot) = written.and_then(|index| u8::try_from(index).ok()) {
+        tree.note_user_write(id, slot);
     }
 
     tree.mark_dirty();
