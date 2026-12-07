@@ -98,6 +98,7 @@ Audited: 2026-03-10
 |----------|-------|------|------|----------------|
 | `MAX_LEVELS` | 17 | `sandstar-engine/src/priority.rs` | 15 | **Keep** — matches BACnet priority array (levels 1-17). Protocol constant. |
 | `MAX_WRITE_DURATION_SECS` | 31,536,000 (1 year) | `sandstar-engine/src/priority.rs` | 25 | **Keep** — longest timed write; longer, NaN or infinite durations are rejected (S-25). |
+| `PWM_MAX_DUTY_NS` | 4,294,967,295 ns (about 4.29 s) | `sandstar-engine/src/engine.rs` | 43 | **Keep** — longest PWM duty the engine writes; same bound as the Linux HAL `write_duty`. A PWM write below 0 or above it is refused with `OutputOutOfRange` (REST 400) and not stored (R-73, S-99). With `low` and `high` set on the channel the range is narrowed to them. |
 | `MAX_WHO_LEN` | 16 | `sandstar-engine/src/priority.rs` | 18 | **Keep** — writer identity string cap. Sufficient for identifiers. |
 | `MAX_STAGES` | 16 | `sandstar-engine/src/sequencer.rs` | 8 | **Keep** — max stages in a lead sequencer. 16 matches typical HVAC systems. |
 | `RETRY_COOLDOWN` | 30 polls | `sandstar-engine/src/engine.rs` | 33 | **Document** — polls before retrying a failed channel. |

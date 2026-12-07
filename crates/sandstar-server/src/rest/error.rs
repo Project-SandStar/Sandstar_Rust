@@ -92,6 +92,7 @@ mod tests {
             EngineError::InvalidWriteLevel(0),
             EngineError::NonFiniteValue(7),
             EngineError::InvalidWriteDuration(7, 1e300),
+            EngineError::OutputOutOfRange(7, 1e308, 0.0, 4_294_967_295.0),
         ] {
             assert_eq!(status_of(&e.to_string()), StatusCode::BAD_REQUEST, "{e}");
         }
