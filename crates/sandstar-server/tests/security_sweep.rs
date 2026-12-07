@@ -605,7 +605,7 @@ async fn write_routes_survive_hostile_bodies() {
                 *seen.entry(s.as_u16()).or_default() += 1;
                 // 503: `PUT /file/*` with no file root, and an engine that
                 // refuses; 500 is a handler that did not expect its input.
-                if s == StatusCode::INTERNAL_SERVER_ERROR && !known_wrong_status(path, &text) {
+                if s == StatusCode::INTERNAL_SERVER_ERROR {
                     bad.push(format!("{method} {path} body#{i} ({ct:?}) -> {s} {text}"));
                 }
             }
@@ -718,7 +718,7 @@ async fn read_routes_survive_hostile_paths_and_queries() {
         }
         let (s, text) = send_full(&app, "GET", path, None, Vec::new()).await;
         let route = path.split('?').next().unwrap_or(path);
-        if s == StatusCode::INTERNAL_SERVER_ERROR && !known_wrong_status(route, &text) {
+        if s == StatusCode::INTERNAL_SERVER_ERROR {
             let shown: String = path.chars().take(80).collect();
             bad.push(format!("GET {shown} -> {s} {text}"));
         }
@@ -735,21 +735,10 @@ async fn read_routes_survive_hostile_paths_and_queries() {
     );
 }
 
-/// 500 answers that are a wrong status code, not a broken handler (R-75).
-/// `the_known_wrong_status_codes_are_fixed` below fails until they are fixed;
-/// remove an entry here together with its fix.
-fn known_wrong_status(path: &str, text: &str) -> bool {
-    // No config directory in this harness; on the device reload has one.
-    (path == "/api/reload" && text.contains("demo mode"))
-        // A write to an input channel is the caller's mistake: 4xx.
-        || (path == "/api/pointWrite" && text.contains("write not supported"))
-        // An unknown driver id is 404.
-        || (path.ends_with("/learn") && text.contains("not found"))
-}
-
+/// Caller mistakes that used to be answered 500, and a negative write
+/// duration that used to be taken as "no expiry" (R-75, S-100).
 #[tokio::test]
-#[ignore = "R-75: wrong status codes and the negative write duration, not fixed yet"]
-async fn the_known_wrong_status_codes_are_fixed() {
+async fn caller_mistakes_get_a_4xx_answer() {
     let (app, _task) = common::full_app(AuthStore::with_bearer_token(TOKEN.to_string()), false);
     let json = Some("application/json");
     assert_eq!(
@@ -759,7 +748,8 @@ async fn the_known_wrong_status_codes_are_fixed() {
     let to_input = br#"{"channel":1113,"value":1.0,"level":16}"#.to_vec();
     let s = send(&app, "POST", "/api/pointWrite", json, to_input).await;
     assert!(s.is_client_error(), "write to an input channel -> {s}");
-    // Today a negative duration is taken as "no expiry".
+    let s = send(&app, "POST", "/api/reload", json, b"{}".to_vec()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "reload with no config directory");
     let negative = br#"{"channel":2002,"value":0.5,"level":16,"duration":-5}"#.to_vec();
     assert_eq!(
         send(&app, "POST", "/api/pointWrite", json, negative).await,

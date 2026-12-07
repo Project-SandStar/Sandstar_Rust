@@ -733,7 +733,9 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         if value.is_some_and(|v| !v.is_finite()) {
             return Err(EngineError::NonFiniteValue(id));
         }
-        if !duration.is_finite() || duration > priority::MAX_WRITE_DURATION_SECS {
+        // 0 means no expiry. A negative duration used to mean the same, so a
+        // typo made a write permanent; it is refused now (R-75).
+        if !duration.is_finite() || !(0.0..=priority::MAX_WRITE_DURATION_SECS).contains(&duration) {
             return Err(EngineError::InvalidWriteDuration(id, duration));
         }
         // The value is checked for the level it is written to, not only when
@@ -3193,7 +3195,15 @@ mod tests {
     #[test]
     fn write_level_rejects_durations_that_cannot_be_timed() {
         let max = priority::MAX_WRITE_DURATION_SECS;
-        for d in [1e300, max + 1.0, f64::INFINITY, f64::NAN] {
+        for d in [
+            1e300,
+            max + 1.0,
+            f64::INFINITY,
+            f64::NAN,
+            -5.0,
+            -1e-9,
+            f64::NEG_INFINITY,
+        ] {
             let mut engine = make_engine();
             engine.channels.add(digital_out_channel(5)).unwrap();
             let err = engine
@@ -3206,19 +3216,27 @@ mod tests {
             assert!(engine.hal.digital_writes().is_empty(), "{d}");
         }
 
-        // The bound itself is a timed write; a negative duration stays
-        // permanent as before.
+        // The bound itself is a timed write; 0 is the only "no expiry".
         let mut engine = make_engine();
         engine.channels.add(digital_out_channel(5)).unwrap();
         engine
             .channel_write_level(5, 8, Some(1.0), "test", max)
             .unwrap();
         engine
-            .channel_write_level(5, 9, Some(1.0), "test", -5.0)
+            .channel_write_level(5, 9, Some(1.0), "test", 0.0)
             .unwrap();
+        // A negative duration is refused and leaves the array alone (R-75).
+        engine
+            .channel_write_level(5, 10, Some(1.0), "test", -5.0)
+            .unwrap_err();
+        engine
+            .channel_write_level(5, 8, None, "test", -5.0)
+            .unwrap_err();
         let pa = engine.get_write_levels(5).unwrap().unwrap();
         assert!(pa.levels()[7].expires_at.is_some());
         assert!(pa.levels()[8].expires_at.is_none());
+        assert!(pa.levels()[8].value.is_some());
+        assert!(pa.levels()[9].value.is_none());
     }
 
     #[test]
