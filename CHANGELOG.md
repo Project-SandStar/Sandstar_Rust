@@ -34,6 +34,11 @@ This project uses a single workspace version — bumps apply to every crate.
   - `POST /api/reload` with no configuration directory (demo mode) answers 409, not 500.
   - The "invalid write duration" message prints the number in short form instead of up to 300 digits.
 
+- **A write that did not reach the output left no line in the log** (R-77, S-101). Two cases are now logged, each once when it starts and once when it ends; repeats in between go to `debug`.
+  - The hardware layer fails a write (for example a missing sysfs file): `output write failed in the hardware layer: value NOT applied, channel marked Down`, then `output write reaches the hardware again`. The caller still gets a success answer, as before; the channel status is `Down`.
+  - The engine refuses a write (out of range, not finite, channel not writable): `write refused: output unchanged` with the channel, level, writer and reason, then `write accepted again`. Control loops and the Sedona bridge logged this only at `debug`, so a frozen output had no line in an `info` journal.
+  - No change to what is written or to any answer.
+
 ---
 
 ## [2.19.0] — 2026-12-07

@@ -531,6 +531,8 @@ pub mod mock {
         reinit_results: RefCell<Vec<Result<(), HalError>>>,
         /// Time each analog read takes (zero by default). See `set_read_delay`.
         read_delay: std::cell::Cell<std::time::Duration>,
+        /// When set, every write fails. See `set_write_failure`.
+        fail_writes: std::cell::Cell<bool>,
     }
 
     impl MockHal {
@@ -544,7 +546,25 @@ pub mod mock {
                 pwm_writes: RefCell::new(Vec::new()),
                 reinit_results: RefCell::new(Vec::new()),
                 read_delay: std::cell::Cell::new(std::time::Duration::ZERO),
+                fail_writes: std::cell::Cell::new(false),
             }
+        }
+
+        /// Make every digital and PWM write fail (and not be recorded), like
+        /// a missing sysfs file does, until it is switched off again.
+        pub fn set_write_failure(&self, fail: bool) {
+            self.fail_writes.set(fail);
+        }
+
+        fn write_failure(&self, device: u32, address: u32) -> Result<(), HalError> {
+            if self.fail_writes.get() {
+                return Err(HalError::DeviceError {
+                    device,
+                    address,
+                    message: "mock write failure".to_string(),
+                });
+            }
+            Ok(())
         }
 
         /// Make every analog read block for `delay`, like a slow bus does.
@@ -713,6 +733,7 @@ pub mod mock {
 
     impl HalWrite for MockHal {
         fn write_digital(&self, address: u32, value: bool) -> Result<(), HalError> {
+            self.write_failure(0, address)?;
             self.digital_writes
                 .borrow_mut()
                 .push(DigitalWrite { address, value });
@@ -720,6 +741,7 @@ pub mod mock {
         }
 
         fn write_pwm(&self, chip: u32, channel: u32, duty: f64) -> Result<(), HalError> {
+            self.write_failure(chip, channel)?;
             self.pwm_writes.borrow_mut().push(PwmWrite {
                 chip,
                 channel,
