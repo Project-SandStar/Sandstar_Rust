@@ -1,7 +1,7 @@
 # Sandstar Rust — Deploy and Rollback Runbook
 
 **Rewritten:** 2026-11-18. This replaces the 2026-03 checklist, which covered a Linux VM build, a jump-host flow and C side-by-side validation; that version remains in git history.
-**Applies to:** `sandstar` `.deb` 2.9.0 to 2.17.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
+**Applies to:** `sandstar` `.deb` 2.9.0 to 2.18.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
 
 > **No site data in this file.** Host addresses, SSH users and ports, jump hosts, connection names and passwords live only in the machine-local connection files used by `tools/installSandstar.sh`. Those files are git-ignored. Examples below use placeholders such as `<device>` and `<hash>`.
 
