@@ -13,6 +13,7 @@ mod error;
 pub mod file_ops;
 pub mod filter;
 pub mod handlers;
+pub mod http1;
 pub mod library;
 pub mod live;
 pub mod rows;

@@ -7,6 +7,19 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+### Security
+
+- **The REST port accepted HTTP/2 from anyone, and several dependencies had published advisories** (R-72, S-98). `cargo audit` listed 31 advisories. Two were reachable without a credential on the device build: `h2` (RUSTSEC-2026-0258) and `serde_json` (RUSTSEC-2026-0650, -0649).
+  - The plain REST listener (port 8085 by default) now serves HTTP/1.1 only (`rest/http1.rs`). A client that opens the port with the HTTP/2 preface, or asks for an `h2c` upgrade, is no longer switched to HTTP/2. WebSocket upgrades (`/api/ws`, `/live`, `/api/rows`) work as before. Browsers do not use HTTP/2 without TLS, and SkySpark and the editor speak HTTP/1.1 on this port. **Upgrade note:** a client that connected with HTTP/2 "prior knowledge" on the plain port can no longer connect.
+  - The TLS listener (`--tls-cert`) and the cluster listeners still accept HTTP/2; they run the patched `h2`.
+  - Updated in `Cargo.lock`, no manifest version changed: `h2` 0.4.21, `serde_json` 1.0.157, `rustls` 0.23.48, `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12, `tokio` 1.51.6, `rand` 0.9.5, `url` 2.5.9, `anyhow`, `rustix`, `openssl` (the last four are not part of the device build), and the yanked `pin-project-lite` and `spin`. They pulled newer `libc`, `mio`, `socket2` and `tokio-macros`. Every new version declares a Rust version of 1.80 or lower (MSRV stays 1.82).
+  - `hyper` and `hyper-util` are now direct dependencies of the server; both were already in the tree through `axum`.
+  - **Still open:** 9 advisories remain. `rustls` 0.22.4 and `rustls-webpki` 0.102.8 come with `rumqttc` 0.24 (MQTT over TLS only); `quick-xml` 0.37.5 parses kit manifests, which come from disk or from an authenticated upload. `cargo audit` is run by hand; it is not in CI.
+
+---
+
 ## [2.19.0] — 2026-12-07
 
 ### Fixed
