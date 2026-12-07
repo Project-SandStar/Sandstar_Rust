@@ -159,6 +159,12 @@ pub struct ComponentState {
     pub direction: i32,
     /// Previous boolean input value (used by Count for edge detection).
     pub prev_bool: bool,
+    /// When the component last took a step (DlyOn, DlyOff, Ramp, UpDn).
+    /// These count seconds, not evaluations: a pass that comes less than
+    /// a second after the last step moves them nothing (R-70). `None`
+    /// before the first evaluation; moved along while the component
+    /// waits for an input, so that time is not counted.
+    pub last_step: Option<std::time::Instant>,
 }
 
 // ---- Component tree ----
@@ -274,6 +280,9 @@ pub struct ComponentTree {
     /// because an input they rest on has had no reading yet. Kept only to
     /// log each once (R-65).
     frozen_comps: HashSet<u16>,
+    /// The time the timed components see; `None` is the system's
+    /// monotonic clock. Set only by tests.
+    clock_override: Option<std::time::Instant>,
     /// Where channel writes go when dataflow runs outside the SOX loop
     /// (`/live`). `None` when no SOX server runs: nothing is written then.
     channel_write_queue: Option<super::write_queue::SoxWriteQueue>,
@@ -472,6 +481,7 @@ impl ComponentTree {
             refused_links: HashSet::new(),
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
+            clock_override: None,
             channel_write_queue: None,
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
@@ -506,6 +516,7 @@ impl ComponentTree {
             refused_links: HashSet::new(),
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
+            clock_override: None,
             channel_write_queue: None,
             manifest_db,
             user_added_ids: HashSet::new(),
@@ -1181,6 +1192,14 @@ impl ComponentTree {
         let value = self.components[&comp_id].slots[slot as usize].value.clone();
         self.tainted_slots.insert((comp_id, slot), value);
         self.slot_settle.insert((comp_id, slot), self.settle_budget);
+    }
+
+    /// Moves the clock the timed components see forward, for tests. The
+    /// first call takes the clock off the system's.
+    #[cfg(test)]
+    pub(crate) fn advance_clock_for_test(&mut self, by: std::time::Duration) {
+        let now = self.clock_override.unwrap_or_else(std::time::Instant::now);
+        self.clock_override = Some(now + by);
     }
 
     /// Whether the slot keeps a value from an input that had no reading.
@@ -2243,6 +2262,8 @@ impl ComponentTree {
     /// Returns the list of comp_ids whose output slot values changed.
     pub fn execute_components(&mut self) -> Vec<u16> {
         self.refresh_unfed();
+        // One reading per pass: every component sees the same moment.
+        let now = self.clock_override.unwrap_or_else(std::time::Instant::now);
         // Phase 1: collect comp_ids that need evaluation and their current inputs
         let mut evaluations: Vec<(u16, u8, u8)> = Vec::new(); // (comp_id, kit_id, type_id)
         for comp in self.components.values() {
@@ -2312,6 +2333,15 @@ impl ComponentTree {
                 comp_id,
                 "SOX: component keeps its state until its inputs have a reading"
             );
+        }
+        // The time a component waits is not counted: its clock is held
+        // at the present, so it goes on from when it runs again. (Not
+        // cleared: a component that waits and runs by turns would then
+        // take a step at every turn, whatever the time.)
+        for comp_id in &frozen {
+            if let Some(st) = self.component_state.get_mut(comp_id) {
+                st.last_step = Some(now);
+            }
         }
         self.frozen_comps = frozen;
 
@@ -2633,8 +2663,9 @@ impl ComponentTree {
                             .get(comp_id)
                             .cloned()
                             .unwrap_or_default();
+                        let steps = steps_due(&mut st, now, *comp_id);
                         if input {
-                            st.counter += 1;
+                            st.counter = st.counter.saturating_add(steps);
                             let out = st.counter >= delay as i32;
                             slot_updates.push((1, SlotValue::Bool(out)));
                         } else {
@@ -2656,8 +2687,9 @@ impl ComponentTree {
                             .get(comp_id)
                             .cloned()
                             .unwrap_or_default();
+                        let steps = steps_due(&mut st, now, *comp_id);
                         if !input {
-                            st.counter += 1;
+                            st.counter = st.counter.saturating_add(steps);
                             let out = st.counter < delay as i32;
                             slot_updates.push((1, SlotValue::Bool(out)));
                         } else {
@@ -2709,13 +2741,16 @@ impl ComponentTree {
                         if st.direction == 0 {
                             st.direction = 1; // start going up
                         }
-                        let mut new_out = current_out + step * st.direction as f32;
-                        if new_out >= max_val {
-                            new_out = max_val;
-                            st.direction = -1;
-                        } else if new_out <= min_val {
-                            new_out = min_val;
-                            st.direction = 1;
+                        let mut new_out = current_out;
+                        for _ in 0..steps_due(&mut st, now, *comp_id) {
+                            new_out += step * st.direction as f32;
+                            if new_out >= max_val {
+                                new_out = max_val;
+                                st.direction = -1;
+                            } else if new_out <= min_val {
+                                new_out = min_val;
+                                st.direction = 1;
+                            }
                         }
                         slot_updates.push((1, SlotValue::Float(new_out)));
                         state_update = Some(st);
@@ -2768,19 +2803,27 @@ impl ComponentTree {
                         let min_val = get_float(&comp.slots, 5);
                         let max_val = get_float(&comp.slots, 6);
                         let mut out = get_float(&comp.slots, 1);
-                        if up {
-                            out += step;
-                            if out > max_val {
-                                out = max_val;
+                        let mut st = self
+                            .component_state
+                            .get(comp_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        for _ in 0..steps_due(&mut st, now, *comp_id) {
+                            if up {
+                                out += step;
+                                if out > max_val {
+                                    out = max_val;
+                                }
                             }
-                        }
-                        if dn {
-                            out -= step;
-                            if out < min_val {
-                                out = min_val;
+                            if dn {
+                                out -= step;
+                                if out < min_val {
+                                    out = min_val;
+                                }
                             }
                         }
                         slot_updates.push((1, SlotValue::Float(out)));
+                        state_update = Some(st);
                     }
 
                     _ => {}
@@ -3410,6 +3453,40 @@ fn channel_slots(ch: &ChannelInfo) -> Vec<VirtualSlot> {
 /// than a chain of links takes to settle after a start, so a healthy
 /// start logs nothing.
 const WITHHELD_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The most steps a timed component takes in one pass, an hour's worth.
+/// A longer gap (the SOX loop did not run) is cut to this.
+const MAX_CATCH_UP_STEPS: i32 = 3600;
+
+/// How many one-second steps a timed component (DlyOn, DlyOff, Ramp,
+/// UpDn) is due at `now`, and moves its `last_step` on by that many
+/// seconds, so the part of a second left over counts toward the next.
+///
+/// These components measure seconds. Counting evaluations instead made
+/// them run fast whenever a pass came early: every `/live` operation runs
+/// one (R-70). The first evaluation is one step.
+fn steps_due(st: &mut ComponentState, now: std::time::Instant, comp_id: u16) -> i32 {
+    let Some(last) = st.last_step else {
+        st.last_step = Some(now);
+        return 1;
+    };
+    let secs = now.saturating_duration_since(last).as_secs();
+    if secs == 0 {
+        return 0;
+    }
+    if secs > MAX_CATCH_UP_STEPS as u64 {
+        tracing::warn!(
+            comp_id,
+            gap_secs = secs,
+            max_steps = MAX_CATCH_UP_STEPS,
+            "SOX: timed component was not evaluated for a long time; it takes the most steps allowed, not the whole gap"
+        );
+        st.last_step = Some(now);
+        return MAX_CATCH_UP_STEPS;
+    }
+    st.last_step = Some(last + std::time::Duration::from_secs(secs));
+    secs as i32
+}
 
 /// Whether a component's output depends on what it held before, in its
 /// own output slot or in `ComponentState`: Count (16), DlyOff (19), DlyOn
@@ -10942,6 +11019,12 @@ mod tests {
     // ---- Stateful component tests ----
 
     /// Helper: create a DlyOn component (kit_id=2, type_id=20)
+    /// One pass of the components, one second after the last.
+    fn tick(tree: &mut ComponentTree) -> Vec<u16> {
+        tree.advance_clock_for_test(std::time::Duration::from_secs(1));
+        tree.execute_components()
+    }
+
     fn make_dlyon(comp_id: u16, input: bool, delay: f32) -> VirtualComponent {
         VirtualComponent {
             comp_id,
@@ -11240,18 +11323,202 @@ mod tests {
 
     // --- DlyOn tests ---
 
+    // ---- timed components count seconds, not passes (R-70) ----
+
+    /// The components run once, `ms` after the last time.
+    fn after_ms(tree: &mut ComponentTree, ms: u64) {
+        tree.advance_clock_for_test(std::time::Duration::from_millis(ms));
+        tree.execute_components();
+    }
+
+    fn float_out(tree: &ComponentTree, comp_id: u16) -> f32 {
+        match &tree.get(comp_id).unwrap().slots[1].value {
+            SlotValue::Float(v) => *v,
+            other => panic!("expected Float, got {other:?}"),
+        }
+    }
+
+    fn bool_out(tree: &ComponentTree, comp_id: u16) -> bool {
+        tree.get(comp_id).unwrap().slots[1].value == SlotValue::Bool(true)
+    }
+
+    /// DlyOn 200 (in true, 3 s), Ramp 201 (0..10 by 1), UpDn 202 (4.0, up,
+    /// by 1, 0..10), DlyOff 203 (in false, 3 s), after their first step.
+    fn timed_tree() -> ComponentTree {
+        let mut tree = ComponentTree::new();
+        tree.add(make_dlyon(200, true, 3.0));
+        tree.add(make_ramp(201, 0.0, 10.0, 1.0));
+        tree.add(make_updn(202, 4.0, true, false, 1.0, 0.0, 10.0));
+        tree.add(make_dlyoff(203, false, 3.0));
+        tick(&mut tree);
+        assert_eq!(tree.component_state[&200].counter, 1);
+        assert_eq!(float_out(&tree, 201), 1.0);
+        assert_eq!(float_out(&tree, 202), 5.0);
+        assert_eq!(tree.component_state[&203].counter, 1);
+        tree
+    }
+
+    #[test]
+    fn passes_within_the_same_second_move_no_timed_component() {
+        let mut tree = timed_tree();
+        for _ in 0..10 {
+            tree.execute_components();
+        }
+        after_ms(&mut tree, 900);
+        assert_eq!(tree.component_state[&200].counter, 1);
+        assert!(!bool_out(&tree, 200));
+        assert_eq!(float_out(&tree, 201), 1.0);
+        assert_eq!(float_out(&tree, 202), 5.0);
+        assert_eq!(tree.component_state[&203].counter, 1);
+        assert!(bool_out(&tree, 203));
+    }
+
+    #[test]
+    fn the_passes_a_live_operation_runs_do_not_run_a_timer_out() {
+        let mut tree = timed_tree();
+        for _ in 0..50 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(!bool_out(&tree, 200));
+        assert!(bool_out(&tree, 203));
+        assert_eq!(float_out(&tree, 201), 1.0);
+    }
+
+    #[test]
+    fn parts_of_a_second_add_up_to_a_step() {
+        let mut tree = timed_tree();
+        after_ms(&mut tree, 400);
+        after_ms(&mut tree, 400);
+        assert_eq!(float_out(&tree, 201), 1.0);
+        after_ms(&mut tree, 400);
+        assert_eq!(float_out(&tree, 201), 2.0);
+        // 0.2 s is left over: 0.8 s more makes the next step.
+        after_ms(&mut tree, 800);
+        assert_eq!(float_out(&tree, 201), 3.0);
+        assert_eq!(tree.component_state[&200].counter, 3);
+        assert!(bool_out(&tree, 200));
+    }
+
+    #[test]
+    fn a_pass_after_a_gap_takes_the_steps_of_the_whole_gap() {
+        let mut tree = timed_tree();
+        after_ms(&mut tree, 5_000);
+        assert_eq!(float_out(&tree, 201), 6.0);
+        assert_eq!(float_out(&tree, 202), 10.0); // 5 + 5, held at max
+        assert!(bool_out(&tree, 200)); // 1 + 5 >= 3
+        assert!(!bool_out(&tree, 203)); // 1 + 5 >= 3: off
+
+        // The ramp turns at its bound inside the gap: 7, 8, 9, 10, 9, 8.
+        after_ms(&mut tree, 6_000);
+        assert_eq!(float_out(&tree, 201), 8.0);
+        assert_eq!(tree.component_state[&201].direction, -1);
+    }
+
+    #[test]
+    fn a_very_long_gap_is_cut_to_the_most_steps_allowed() {
+        let mut tree = ComponentTree::new();
+        tree.add(make_dlyon(200, true, 5000.0));
+        tick(&mut tree);
+        after_ms(&mut tree, 100_000_000);
+        assert_eq!(tree.component_state[&200].counter, 1 + MAX_CATCH_UP_STEPS);
+        assert!(!bool_out(&tree, 200));
+        // The rest of the gap is dropped, not kept for later.
+        after_ms(&mut tree, 1_000);
+        assert_eq!(tree.component_state[&200].counter, 2 + MAX_CATCH_UP_STEPS);
+    }
+
+    #[test]
+    fn an_input_resets_a_delay_at_once_also_between_steps() {
+        let mut tree = timed_tree();
+        tree.get_mut(200).unwrap().slots[2].value = SlotValue::Bool(false);
+        tree.get_mut(203).unwrap().slots[2].value = SlotValue::Bool(true);
+        tree.execute_components(); // no time has passed
+        assert_eq!(tree.component_state[&200].counter, 0);
+        assert!(!bool_out(&tree, 200));
+        assert_eq!(tree.component_state[&203].counter, 0);
+        assert!(bool_out(&tree, 203));
+    }
+
+    #[test]
+    fn the_time_a_component_waits_for_an_input_is_not_counted() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        unfed_true(&mut tree);
+        tree.add(make_dlyon(220, false, 30.0));
+        tree.user_added_ids.insert(220);
+        assert!(tree.add_link(200, 1, 220, 2));
+        tree.advance_clock_for_test(std::time::Duration::ZERO);
+        tree.component_state.insert(
+            220,
+            ComponentState {
+                counter: 2,
+                last_step: tree.clock_override,
+                ..Default::default()
+            },
+        );
+        tree.advance_clock_for_test(std::time::Duration::from_secs(100));
+        passes(&mut tree, 3);
+        assert!(tree.frozen_comps.contains(&220));
+        assert_eq!(tree.component_state[&220].counter, 2);
+        // Its clock was moved along: the 100 s are not owed as steps, and
+        // a pass right after the wait is not a step either.
+        let now = tree.clock_override.unwrap();
+        assert_eq!(tree.component_state[&220].last_step, Some(now));
+        let mut st = tree.component_state[&220].clone();
+        assert_eq!(steps_due(&mut st, now, 220), 0);
+        assert_eq!(
+            steps_due(&mut st, now + std::time::Duration::from_secs(1), 220),
+            1
+        );
+    }
+
+    #[test]
+    fn waiting_and_running_by_turns_does_not_step_a_timer_at_every_turn() {
+        // The bridge 200 is unfed; taking its link away and putting it
+        // back makes the timer run and wait by turns within one second.
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_dlyon(220, true, 30.0));
+        tree.user_added_ids.insert(220);
+        tick(&mut tree);
+        assert_eq!(tree.component_state[&220].counter, 1);
+        unfed_true(&mut tree);
+        for _ in 0..20 {
+            assert!(tree.add_link(200, 1, 220, 2));
+            pass(&mut tree);
+            assert!(tree.remove_link(200, 1, 220, 2));
+            tree.note_user_write(220, 2);
+            pass(&mut tree);
+        }
+        assert!(tree.component_state[&220].counter <= 1);
+    }
+
+    #[test]
+    fn steps_due_counts_whole_seconds_and_keeps_the_rest() {
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut st = ComponentState::default();
+        assert_eq!(steps_due(&mut st, at(0), 1), 1); // first evaluation
+        assert_eq!(steps_due(&mut st, at(999), 1), 0);
+        assert_eq!(st.last_step, Some(at(0)));
+        assert_eq!(steps_due(&mut st, at(2_500), 1), 2);
+        assert_eq!(st.last_step, Some(at(2_000)));
+        assert_eq!(steps_due(&mut st, at(3_000), 1), 1);
+        // A clock reading before the last step is no step, and no panic.
+        assert_eq!(steps_due(&mut st, at(1_000), 1), 0);
+        assert_eq!(st.last_step, Some(at(3_000)));
+    }
+
     #[test]
     fn dlyon_stays_false_before_delay() {
         let mut tree = ComponentTree::new();
         tree.add(make_dlyon(200, true, 3.0)); // delay=3 seconds
                                               // Tick 1: counter=1, delay=3 -> out=false
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Bool(false)
         );
         // Tick 2: counter=2 -> still false
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Bool(false)
@@ -11262,9 +11529,9 @@ mod tests {
     fn dlyon_goes_true_after_delay() {
         let mut tree = ComponentTree::new();
         tree.add(make_dlyon(200, true, 3.0));
-        tree.execute_components(); // tick 1
-        tree.execute_components(); // tick 2
-        tree.execute_components(); // tick 3: counter=3 >= delay=3 -> out=true
+        tick(&mut tree); // tick 1
+        tick(&mut tree); // tick 2
+        tick(&mut tree); // tick 3: counter=3 >= delay=3 -> out=true
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Bool(true));
     }
 
@@ -11272,18 +11539,18 @@ mod tests {
     fn dlyon_resets_when_input_goes_false() {
         let mut tree = ComponentTree::new();
         tree.add(make_dlyon(200, true, 3.0));
-        tree.execute_components(); // tick 1
-        tree.execute_components(); // tick 2
-                                   // Now set input to false
+        tick(&mut tree); // tick 1
+        tick(&mut tree); // tick 2
+                         // Now set input to false
         tree.get_mut(200).unwrap().slots[2].value = SlotValue::Bool(false);
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Bool(false)
         );
         // Set back to true — counter should have reset, so need 3 more ticks
         tree.get_mut(200).unwrap().slots[2].value = SlotValue::Bool(true);
-        tree.execute_components(); // tick 1 after reset
+        tick(&mut tree); // tick 1 after reset
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Bool(false)
@@ -11294,7 +11561,7 @@ mod tests {
     fn dlyon_input_false_means_out_false() {
         let mut tree = ComponentTree::new();
         tree.add(make_dlyon(200, false, 1.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Bool(false)
@@ -11308,13 +11575,13 @@ mod tests {
         let mut tree = ComponentTree::new();
         // Start with input=true, then switch to false
         tree.add(make_dlyoff(200, true, 3.0));
-        tree.execute_components(); // in=true -> out=true, counter reset
+        tick(&mut tree); // in=true -> out=true, counter reset
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Bool(true));
         // Switch input to false
         tree.get_mut(200).unwrap().slots[2].value = SlotValue::Bool(false);
-        tree.execute_components(); // tick 1: counter=1 < 3 -> out=true still
+        tick(&mut tree); // tick 1: counter=1 < 3 -> out=true still
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Bool(true));
-        tree.execute_components(); // tick 2: counter=2 < 3 -> out=true still
+        tick(&mut tree); // tick 2: counter=2 < 3 -> out=true still
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Bool(true));
     }
 
@@ -11322,9 +11589,9 @@ mod tests {
     fn dlyoff_goes_false_after_delay() {
         let mut tree = ComponentTree::new();
         tree.add(make_dlyoff(200, false, 3.0));
-        tree.execute_components(); // tick 1
-        tree.execute_components(); // tick 2
-        tree.execute_components(); // tick 3: counter=3 >= 3 -> out=false
+        tick(&mut tree); // tick 1
+        tick(&mut tree); // tick 2
+        tick(&mut tree); // tick 3: counter=3 >= 3 -> out=false
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Bool(false)
@@ -11335,11 +11602,11 @@ mod tests {
     fn dlyoff_resets_when_input_goes_true() {
         let mut tree = ComponentTree::new();
         tree.add(make_dlyoff(200, false, 3.0));
-        tree.execute_components(); // tick 1 with in=false
-        tree.execute_components(); // tick 2
-                                   // Set input back to true
+        tick(&mut tree); // tick 1 with in=false
+        tick(&mut tree); // tick 2
+                         // Set input back to true
         tree.get_mut(200).unwrap().slots[2].value = SlotValue::Bool(true);
-        tree.execute_components(); // in=true -> out=true, counter reset
+        tick(&mut tree); // in=true -> out=true, counter reset
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Bool(true));
     }
 
@@ -11394,18 +11661,18 @@ mod tests {
         let mut tree = ComponentTree::new();
         tree.add(make_ramp(200, 0.0, 10.0, 3.0)); // min=0, max=10, step=3
                                                   // Start at 0.0, direction=up
-        tree.execute_components(); // 0 + 3 = 3.0
+        tick(&mut tree); // 0 + 3 = 3.0
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(3.0));
-        tree.execute_components(); // 3 + 3 = 6.0
+        tick(&mut tree); // 3 + 3 = 6.0
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(6.0));
-        tree.execute_components(); // 6 + 3 = 9.0
+        tick(&mut tree); // 6 + 3 = 9.0
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(9.0));
-        tree.execute_components(); // 9 + 3 = 12.0 >= 10 -> clamped to 10.0, direction reverses
+        tick(&mut tree); // 9 + 3 = 12.0 >= 10 -> clamped to 10.0, direction reverses
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Float(10.0)
         );
-        tree.execute_components(); // 10 - 3 = 7.0 (now going down)
+        tick(&mut tree); // 10 - 3 = 7.0 (now going down)
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(7.0));
     }
 
@@ -11415,11 +11682,11 @@ mod tests {
         // Start at min, going down initially won't happen since direction defaults to up
         // Let's set it up already going down by first reaching the top
         tree.add(make_ramp(200, 0.0, 5.0, 6.0)); // step=6, overshoots max immediately
-        tree.execute_components(); // 0 + 6 = 6 >= 5 -> clamp to 5, reverse to down
+        tick(&mut tree); // 0 + 6 = 6 >= 5 -> clamp to 5, reverse to down
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(5.0));
-        tree.execute_components(); // 5 - 6 = -1 <= 0 -> clamp to 0, reverse to up
+        tick(&mut tree); // 5 - 6 = -1 <= 0 -> clamp to 0, reverse to up
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(0.0));
-        tree.execute_components(); // 0 + 6 = 6 >= 5 -> clamp to 5, reverse
+        tick(&mut tree); // 0 + 6 = 6 >= 5 -> clamp to 5, reverse
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(5.0));
     }
 
@@ -11487,7 +11754,7 @@ mod tests {
     fn updn_increments_on_up() {
         let mut tree = ComponentTree::new();
         tree.add(make_updn(200, 5.0, true, false, 1.0, 0.0, 10.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(6.0));
     }
 
@@ -11495,7 +11762,7 @@ mod tests {
     fn updn_decrements_on_dn() {
         let mut tree = ComponentTree::new();
         tree.add(make_updn(200, 5.0, false, true, 1.0, 0.0, 10.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(4.0));
     }
 
@@ -11503,7 +11770,7 @@ mod tests {
     fn updn_clamps_to_max() {
         let mut tree = ComponentTree::new();
         tree.add(make_updn(200, 9.5, true, false, 1.0, 0.0, 10.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(
             tree.get(200).unwrap().slots[1].value,
             SlotValue::Float(10.0)
@@ -11514,7 +11781,7 @@ mod tests {
     fn updn_clamps_to_min() {
         let mut tree = ComponentTree::new();
         tree.add(make_updn(200, 0.5, false, true, 1.0, 0.0, 10.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(0.0));
     }
 
@@ -11523,7 +11790,7 @@ mod tests {
         let mut tree = ComponentTree::new();
         // up and dn both true with same step -> net zero change
         tree.add(make_updn(200, 5.0, true, true, 1.0, 0.0, 10.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(5.0));
     }
 
@@ -11531,7 +11798,7 @@ mod tests {
     fn updn_no_change_when_neither() {
         let mut tree = ComponentTree::new();
         tree.add(make_updn(200, 5.0, false, false, 1.0, 0.0, 10.0));
-        tree.execute_components();
+        tick(&mut tree);
         assert_eq!(tree.get(200).unwrap().slots[1].value, SlotValue::Float(5.0));
     }
 
