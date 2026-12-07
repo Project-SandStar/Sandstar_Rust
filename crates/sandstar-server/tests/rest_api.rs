@@ -1343,6 +1343,11 @@ async fn formats_returns_mime_types() {
     assert_eq!(body[0]["mime"], "application/json");
     assert_eq!(body[0]["receive"], true);
     assert_eq!(body[0]["send"], true);
+    // text/zinc is sent on request but not accepted: no op takes a Zinc
+    // body (R-46).
+    assert_eq!(body[1]["mime"], "text/zinc");
+    assert_eq!(body[1]["receive"], false);
+    assert_eq!(body[1]["send"], true);
     // text/plain is send-only
     assert_eq!(body[2]["mime"], "text/plain");
     assert_eq!(body[2]["receive"], false);
@@ -1364,6 +1369,23 @@ async fn formats_zinc_response() {
     assert!(body.starts_with("ver:\"3.0\""));
     assert!(body.contains("mime,receive,send"));
     assert!(body.contains("\"application/json\""));
+    assert!(body.contains("\"text/zinc\",F,T"), "{body}");
+}
+
+/// What `/api/formats` says about Zinc is what the server does: a Zinc
+/// body is refused, a Zinc answer is given.
+#[tokio::test]
+async fn a_zinc_request_body_is_refused_as_formats_says() {
+    let server = TestServer::start().await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(server.url("/api/pointWrite"))
+        .header("content-type", "text/zinc")
+        .body("ver:\"3.0\"\nid,level,val\n@1113,17,1\n")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
 }
 
 // ── HisRead ───────────────────────────────────────────────

@@ -325,7 +325,7 @@ Rewritten 2026-11-18. Ranked by risk first, then value.
 5. **MQTT reconnect.** The event loop exits on the first error and the driver status stays `Ok`.
 6. **BACnet COV in production.** `add_watch` has no production caller, so COV subscriptions never start; values arrive by the 5 s poll.
 7. **REST-created drivers** get no poll tick and are lost on restart.
-8. **Zinc request bodies.** `/api/formats` advertises `text/zinc` receive, but every POST handler takes JSON.
+8. **Zinc request bodies.** Every POST handler takes JSON; `/api/formats` says so since S-95 (`text/zinc`: `receive` false, `send` true).
 9. **Sedona VM.** Decide its future: fix native memory access, mark experimental, or remove. It is not used in production.
 
 ### 🟢 Feature work
