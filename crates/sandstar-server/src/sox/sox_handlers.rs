@@ -1142,6 +1142,53 @@ impl ComponentTree {
         &self.channel_comp_by_id
     }
 
+    /// The user wrote this slot (editor, SOX write or action). A slot that
+    /// kept a value from an input with no reading stops waiting, also when
+    /// the value written is the one it held: a value set by hand is meant.
+    /// A slot that is still linked is not released, its link will write it
+    /// again; a channel component's slots are the engine's.
+    pub fn note_user_write(&mut self, comp_id: u16, slot: u8) {
+        if self.is_channel_comp(comp_id) {
+            return;
+        }
+        // As in `execute_links`: a link whose source is gone feeds nothing.
+        let linked = self.components.get(&comp_id).is_some_and(|comp| {
+            comp.links.iter().any(|link| {
+                link.to_comp == comp_id
+                    && link.to_slot == slot
+                    && self.components.contains_key(&link.from_comp)
+            })
+        });
+        if linked {
+            return;
+        }
+        let key = (comp_id, slot);
+        let kept = self.tainted_slots.remove(&key).is_some();
+        let waiting = self.slot_settle.remove(&key).is_some();
+        if kept || waiting {
+            tracing::info!(
+                comp_id,
+                slot,
+                "SOX: slot written by the user; it no longer keeps a value from an unfed input"
+            );
+        }
+    }
+
+    /// Marks the slot as keeping its present value from an unfed input,
+    /// for tests of the write paths in other modules.
+    #[cfg(test)]
+    pub(crate) fn keep_slot_for_test(&mut self, comp_id: u16, slot: u8) {
+        let value = self.components[&comp_id].slots[slot as usize].value.clone();
+        self.tainted_slots.insert((comp_id, slot), value);
+        self.slot_settle.insert((comp_id, slot), self.settle_budget);
+    }
+
+    /// Whether the slot keeps a value from an input that had no reading.
+    #[cfg(test)]
+    pub(crate) fn keeps_unfed_value(&self, comp_id: u16, slot: u8) -> bool {
+        self.tainted_slots.contains_key(&(comp_id, slot))
+    }
+
     pub fn is_channel_comp(&self, comp_id: u16) -> bool {
         comp_id >= CHANNEL_COMP_BASE && comp_id < self.channel_comp_end
     }
@@ -7666,14 +7713,19 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     };
 
     if let Some(val) = new_value {
+        let mut written: Option<usize> = None;
         if let Some(comp) = tree.get_mut(comp_id) {
-            for slot in comp.slots.iter_mut() {
+            for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.name == target_slot {
                     slot.value = val.clone();
                     tracing::info!(comp_id, slot = %slot.name, ?val, "SOX: action applied");
+                    written = Some(index);
                     break;
                 }
             }
+        }
+        if let Some(slot) = written.and_then(|index| u8::try_from(index).ok()) {
+            tree.note_user_write(comp_id, slot);
         }
         if tree.is_user_added(comp_id) {
             tree.mark_dirty();
@@ -7734,6 +7786,7 @@ fn handle_write(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         tracing::info!(comp_id, slot_id, name = %slot.name, ?value, "SOX: slot value updated");
         slot.value = value;
     }
+    tree.note_user_write(comp_id, slot_id);
 
     // Mark dirty if this is a user-added component
     if tree.is_user_added(comp_id) {
@@ -14250,6 +14303,151 @@ mod tests {
         tree.components.get_mut(&223).unwrap().slots[2].value = SlotValue::Bool(true);
         passes(&mut tree, 2);
         assert_eq!(slot_of(&tree, 223, 1), SlotValue::Bool(true));
+    }
+
+    // ---- a write by the user releases a kept slot (R-69) ----
+
+    /// Component 224 whose `out` (slot 1) keeps 3.0 from the unfed bridge
+    /// 200 after the link was removed; slot 2 is a `set` action.
+    fn kept_float_slot() -> ComponentTree {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_source_comp(200, NO_PARENT, "ch9999", 3.0));
+        let mut target = make_source_comp(224, NO_PARENT, "c", 0.0);
+        target.slots[1].type_id = SoxValueType::Float as u8;
+        target.slots.push(VirtualSlot {
+            name: "set".into(),
+            type_id: 4,
+            flags: SLOT_FLAG_ACTION,
+            value: SlotValue::Null,
+        });
+        tree.add(target);
+        tree.user_added_ids.insert(200);
+        tree.user_added_ids.insert(224);
+        assert!(tree.add_link(200, 1, 224, 1));
+        passes(&mut tree, 3);
+        assert!(tree.remove_link(200, 1, 224, 1));
+        passes(&mut tree, 3);
+        assert!(tree.keeps_unfed_value(224, 1));
+        assert_eq!(bridged_out(&tree, 224, 1), 3.0);
+        tree
+    }
+
+    fn released(tree: &mut ComponentTree) -> bool {
+        let now = !tree.keeps_unfed_value(224, 1) && !tree.slot_settle.contains_key(&(224, 1));
+        passes(tree, 3);
+        now && !tree.keeps_unfed_value(224, 1) && !tree.slot_settle.contains_key(&(224, 1))
+    }
+
+    #[test]
+    fn writing_the_value_a_kept_slot_already_holds_releases_it() {
+        let mut tree = kept_float_slot();
+        tree.note_user_write(224, 1);
+        assert!(released(&mut tree));
+        assert_eq!(bridged_out(&tree, 224, 1), 3.0);
+    }
+
+    #[test]
+    fn a_sox_write_of_the_same_value_releases_a_kept_slot() {
+        let mut tree = kept_float_slot();
+        let mut subs = SubscriptionManager::new();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&224u16.to_be_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&3.0f32.to_be_bytes());
+        let req = SoxRequest {
+            cmd: SoxCmd::Write,
+            req_id: 1,
+            payload,
+        };
+        assert_eq!(handle_sox_request(&req, &mut tree, &mut subs, 1).cmd, b'W');
+        assert_eq!(bridged_out(&tree, 224, 1), 3.0);
+        assert!(released(&mut tree));
+    }
+
+    #[test]
+    fn a_sox_action_that_sets_the_same_value_releases_a_kept_slot() {
+        let mut tree = kept_float_slot();
+        let mut subs = SubscriptionManager::new();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&224u16.to_be_bytes());
+        payload.push(2);
+        payload.extend_from_slice(&3.0f32.to_be_bytes());
+        let req = SoxRequest {
+            cmd: SoxCmd::Invoke,
+            req_id: 1,
+            payload,
+        };
+        handle_sox_request(&req, &mut tree, &mut subs, 1);
+        assert_eq!(bridged_out(&tree, 224, 1), 3.0);
+        assert!(released(&mut tree));
+    }
+
+    #[test]
+    fn a_write_to_a_slot_that_is_still_linked_does_not_end_its_wait() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_source_comp(200, NO_PARENT, "ch9999", 3.0));
+        tree.add(make_source_comp(224, NO_PARENT, "c", 0.0));
+        tree.user_added_ids.insert(200);
+        tree.user_added_ids.insert(224);
+        assert!(tree.add_link(200, 1, 224, 1));
+        passes(&mut tree, 3);
+        assert!(tree
+            .slot_settle
+            .get(&(224, 1))
+            .is_some_and(|left| *left > 0));
+        tree.note_user_write(224, 1);
+        assert!(tree
+            .slot_settle
+            .get(&(224, 1))
+            .is_some_and(|left| *left > 0));
+        passes(&mut tree, 3);
+        assert!(tree
+            .slot_settle
+            .get(&(224, 1))
+            .is_some_and(|left| *left > 0));
+    }
+
+    #[test]
+    fn a_write_right_after_the_link_went_also_releases_the_slot() {
+        // The slot is not yet recorded as kept: that happens at the next
+        // pass. The write must still count.
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_source_comp(200, NO_PARENT, "ch9999", 3.0));
+        tree.add(make_source_comp(224, NO_PARENT, "c", 0.0));
+        tree.user_added_ids.insert(200);
+        tree.user_added_ids.insert(224);
+        assert!(tree.add_link(200, 1, 224, 1));
+        passes(&mut tree, 3);
+        assert!(tree.remove_link(200, 1, 224, 1));
+        tree.note_user_write(224, 1);
+        assert!(released(&mut tree));
+    }
+
+    #[test]
+    fn a_link_whose_source_is_gone_does_not_keep_a_write_from_counting() {
+        let mut tree = ComponentTree::from_channels(&io_channels("Ok", 5.0));
+        tree.add(make_source_comp(200, NO_PARENT, "ch9999", 3.0));
+        tree.add(make_source_comp(224, NO_PARENT, "c", 0.0));
+        tree.user_added_ids.insert(200);
+        tree.user_added_ids.insert(224);
+        assert!(tree.add_link(200, 1, 224, 1));
+        passes(&mut tree, 3);
+        // The source goes without its link being taken off the target.
+        tree.components.remove(&200);
+        assert!(!tree.components[&224].links.is_empty());
+        tree.note_user_write(224, 1);
+        assert!(released(&mut tree));
+    }
+
+    #[test]
+    fn noting_a_write_where_nothing_waits_changes_nothing() {
+        let mut tree = kept_float_slot();
+        let channel_comp = tree.channel_comps()[&360];
+        tree.note_user_write(224, 0);
+        tree.note_user_write(9999, 1);
+        tree.note_user_write(224, 200);
+        tree.note_user_write(channel_comp, 6);
+        assert!(tree.keeps_unfed_value(224, 1));
     }
 
     #[test]
