@@ -40,6 +40,10 @@ toml = { workspace = true }
 fs2 = { workspace = true }
 libc = { version = "0.2", optional = true }
 axum = { workspace = true }
+# Direct use for the HTTP/1.1-only REST listener (rest/http1.rs, R-72).
+# Both are already in the tree through axum; no new package.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"] }
 serde_json = { workspace = true }
 tower-http = { workspace = true }
 async-trait = { workspace = true }

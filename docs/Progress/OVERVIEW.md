@@ -242,6 +242,7 @@ Router: `router_with_auth` in `crates/sandstar-server/src/rest/mod.rs`, plus rou
 - roxWarp cluster is fail-closed (R-54, S-36): the cluster port (default 7443) and outbound peer connections use mTLS (`--cluster-cert/--cluster-key/--cluster-ca`), or plain WS only with `--cluster-insecure`. No certificates and no flag, or a broken or incomplete mTLS setup: no cluster listener and no peer connections, with a WARN/ERROR line saying why; `/api/cluster/status` keeps answering. The field unit runs `--cluster` without either, so 7443 is closed there after S-36.
 - The request counter, rate limit, body limit and CORS wrap every route on the REST port, including the tags, alerts, roxWarp/cluster and simulator routers merged in `main.rs` (`rest::with_global_layers`, applied last; R-53, S-35). Before S-35 those routers were outside these layers.
 - CORS: any origin, with an explicit method and header list.
+- The plain REST listener serves HTTP/1.1 only (`rest/http1.rs`, R-72, S-98): it does not answer the HTTP/2 preface or an `h2c` upgrade; WebSocket upgrades work. The TLS listener and the cluster listeners (`axum-server`) still accept HTTP/2.
 - Engine calls from REST, the `/api/ws` WebSocket, SOX, roxWarp and drivers wait at most 10 s (`ENGINE_REPLY_TIMEOUT`). REST then answers `503 {"err":"engine timeout"}`; for writes and other state-changing commands the text adds "may still be applied" (R-28, S-20).
 - On an engine timeout (R-28, S-21):
   - `/health` waits at most 2 s and answers `503 {"healthy":false,"uptimeSecs":0}`; a healthy engine still gives 200.

@@ -59,5 +59,5 @@ See `README.md` §"Security" for the full list of middleware in force.
 ## What's not in scope
 
 - Physical security of the BeagleBone (local serial console, bootloader tampering).
-- Supply-chain security of the build host itself (we use `cargo audit` in CI; report compromised dependency advisories through that channel).
+- Supply-chain security of the build host itself (`cargo audit` is run by hand before a release, not in CI; the last run and what it left open are in `CHANGELOG.md`).
 - Denial-of-service via saturating the serial/I2C/GPIO hardware at the electrical layer.
