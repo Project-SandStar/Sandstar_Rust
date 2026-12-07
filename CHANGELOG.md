@@ -27,6 +27,13 @@ This project uses a single workspace version — bumps apply to every crate.
   - Digital, triac and virtual channels are unchanged.
   - **Not covered:** the engine does not know the PWM period, so a duty longer than the period but under 4.29 s is still passed to the hardware layer.
 
+- **Caller mistakes were answered 500, and a negative write duration made a write permanent** (R-75, S-100).
+  - `pointWrite` with a negative `duration` is refused with 400. It used to be taken as "no expiry", so a typo could hold an output for good. `0`, or no `duration` at all, is still the way to write without expiry. **Upgrade note:** a client that sends a negative duration now gets 400.
+  - `pointWrite` to a channel that cannot be written (an input) answers 400, not 500.
+  - `GET /api/drivers/{id}/learn` with an unknown driver id answers 404, not 500.
+  - `POST /api/reload` with no configuration directory (demo mode) answers 409, not 500.
+  - The "invalid write duration" message prints the number in short form instead of up to 300 digits.
+
 ---
 
 ## [2.19.0] — 2026-12-07

@@ -19,8 +19,8 @@ pub const MAX_WHO_LEN: usize = 16;
 
 /// Longest timed write accepted, in seconds (one year).
 ///
-/// `Engine::channel_write_level` rejects longer, negative-infinite or NaN
-/// durations; without a bound `Duration::from_secs_f64` and `Instant + d`
+/// `Engine::channel_write_level` rejects longer, negative, infinite or NaN
+/// durations (0 means no expiry); without a bound `Duration::from_secs_f64` and `Instant + d`
 /// panic on a huge value from REST (R-10).
 pub const MAX_WRITE_DURATION_SECS: f64 = 365.0 * 24.0 * 3600.0;
 

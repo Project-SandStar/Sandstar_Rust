@@ -109,7 +109,7 @@ For `localIo`, an engine that does not answer within 10 s marks the point `"Down
 
 ### `GET /api/drivers/{id}/learn`
 
-Ask the driver to discover its points. Returns a Haystack-style grid. Drivers that don't implement learn return `501 Not Implemented`.
+Ask the driver to discover its points. Returns a Haystack-style grid. Drivers that don't implement learn return `501 Not Implemented`; an unknown driver id returns `404 Not Found` (it returned 500 before S-100).
 
 ```bash
 curl -s http://<device-ip>:8085/api/drivers/bacnet-local/learn | python3 -m json.tool
