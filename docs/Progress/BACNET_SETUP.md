@@ -243,6 +243,8 @@ Key log lines to look for:
 - `BACnet poll: points still failing points=N for_secs=S` — `warn` every 10 min while points keep failing
 - `BACnet COV subscribed process_id=<id>` — COV active
 - `BACnet COV subscription renewed` — lifetime renewal working
+- `BACnet: reply from an unexpected address ignored from=<addr> expected=<addr>` — `warn`, at most once a minute: an answer with the invoke ID of a waiting request came from an address other than the device's. See §6.
+- `BACnet: COV notification that matches no subscription ignored` — `warn`, at most once a minute: a notification whose process ID, object, device or source address is not that of a subscription. See §6.
 
 ---
 
@@ -306,6 +308,17 @@ The `point_id` in your BACnet config doesn't correspond to a defined channel. Ad
 - Check the driver issued SubscribeCOV: log line `BACnet COV subscribed`.
 - On a firewalld host you also need the firewalld rule (§3) — COV notifications arrive as unsolicited UDP with a source IP that doesn't match any outbound conntrack entry.
 - COV cache entries expire after 600s. If the device isn't pushing notifications, the cache stays stale. `sync_cur` falls back to polling.
+- A notification is stored only if it matches a subscription: the process ID Sandstar issued, the object, the device instance, and the address the device was discovered at. `BACnet: COV notification that matches no subscription ignored` means one did not; the fields of the line say which device and object it named.
+
+### Points time out and the log says `reply from an unexpected address ignored`
+
+Sandstar takes an answer only from the address and port the request went to, which is where the device's I-Am came from. A device that answers from another interface or port, or sits behind NAT, is not read.
+
+- Compare `from` and `expected` in the log line with the device's network settings.
+- A device behind a BACnet router is fine: its I-Am and its answers both come from the router's address.
+- If neither address belongs to the device, something else on the network is answering BACnet requests.
+
+This check is not authentication. BACnet/IP has none: a node on the same network that forges the source address is not stopped, and neither is one that answers the Who-Is as the device while the driver opens (the last I-Am received then decides the device's address). Keep BACnet devices on a network of their own.
 
 ---
 
