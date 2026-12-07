@@ -6,7 +6,7 @@
 > - The renewal log line is `COV subscription renewed` (no "BACnet" prefix). A write to a missing channel logs `BACnet engine write_channel failed — is point_id a configured virtual channel?` with `error=channel N not found`.
 > - Logs: on the field device the systemd journal needs `sudo` and keeps well under an hour. The durable log is `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD` (newest 14 kept); read it instead of `journalctl` for anything older.
 > - A systemd drop-in that sets `SANDSTAR_BACNET_CONFIGS` is not owned by the `.deb`; include it in the pre-deploy backup ([DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md)).
-> - Known gaps: COV subscriptions never start in production (no production caller of `add_watch`; values arrive by the 5 s poll); drivers created via REST get no poll tick; replies are not checked against the source address. Since S-24 (R-5) a BVLL frame whose length field is below the 4-byte header is dropped as malformed instead of panicking; frames shorter than 4 bytes or with a length beyond the buffer were already dropped.
+> - Known gaps: COV subscriptions never start in production (no production caller of `add_watch`; values arrive by the 5 s poll); drivers created via REST get no poll tick; discovery through a BBMD finds no device that announces itself by broadcast (§4); the I-Ams received while the driver opens decide the device addresses, unchecked (the last one for a device wins). Since S-93 (R-34) a reply is taken only from the address its request went to and a COV notification only if it matches a subscription (§6). Since S-24 (R-5) a BVLL frame whose length field is below the 4-byte header is dropped as malformed instead of panicking; frames shorter than 4 bytes or with a length beyond the buffer were already dropped.
 
 Sandstar v2.6.0+ supports BACnet/IP as a network driver: discovery (Who-Is / I-Am), ReadProperty, WriteProperty, ReadPropertyMultiple batching, SubscribeCOV notifications with 240s renewal, and BBMD foreign-device registration for multi-subnet deployments.
 
@@ -164,6 +164,8 @@ On startup Sandstar will:
 2. Send Who-Is **both** locally AND via `Distribute-Broadcast-To-Network` through the BBMD.
 
 Registration failure is **non-fatal** — the driver falls back to local-broadcast only and logs a warning.
+
+> **Known gap (found 2026-12-07 by reading the code, not tried against a BBMD; R-71).** Registration and the Who-Is through the BBMD work as described, but the answers mostly do not arrive in a form Sandstar reads. A device on the other subnet normally sends its I-Am as a broadcast, and the BBMD passes a broadcast on to a foreign device as a `Forwarded-NPDU` (BVLL function `0x04`), which carries the sender's address in six bytes before the NPDU. `decode_packet` does not look at the BVLL function and reads those bytes as the NPDU, so the frame is dropped as malformed (`BACnet: dropped malformed frame` with `NPDU version <n> != 1` in its `error` field). Only a device that sends its I-Am straight to Sandstar's address is discovered. Until this is fixed, expect `Discovery finds zero devices` (§6) for devices behind a BBMD, with one malformed-frame warning a minute while they answer.
 
 ---
 
