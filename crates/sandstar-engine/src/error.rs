@@ -29,6 +29,11 @@ pub enum EngineError {
     #[error("invalid value for channel {0}: not finite")]
     NonFiniteValue(u32),
 
+    /// A finite value that the output cannot take (R-73). The text starts like
+    /// `NonFiniteValue` on purpose: REST maps that prefix to 400.
+    #[error("invalid value for channel {0}: {1} is outside the output range {2} to {3}")]
+    OutputOutOfRange(u32, f64, f64, f64),
+
     #[error("invalid write duration {1} for channel {0} (must be finite and at most {max} s)", max = crate::priority::MAX_WRITE_DURATION_SECS)]
     InvalidWriteDuration(u32, f64),
 

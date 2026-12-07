@@ -966,6 +966,36 @@ pub fn validate_channels_vs_hardware<H: HalRead + HalWrite + HalDiagnostics>(
         ));
     }
 
+    // A PWM output without `low` and `high` has no range of its own: any
+    // duty up to the hardware limit (about 4.29 s) is written (R-73).
+    let mut unbounded: Vec<u32> = engine
+        .channels
+        .iter()
+        .filter(|(_, ch)| {
+            ch.enabled
+                && ch.channel_type == ChannelType::Pwm
+                && ch.direction.is_output()
+                && (ch.conv.low.is_none() || ch.conv.high.is_none())
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    unbounded.sort_unstable();
+    if !unbounded.is_empty() {
+        let sample: Vec<String> = unbounded.iter().take(5).map(|id| id.to_string()).collect();
+        let extra = if unbounded.len() > 5 {
+            format!(" +{} more", unbounded.len() - 5)
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "{} PWM output channel(s) have no low/high range: writes are limited only by the hardware range of 0 to {} ns (channels: [{}]{})",
+            unbounded.len(),
+            u32::MAX,
+            sample.join(", "),
+            extra
+        ));
+    }
+
     warnings
 }
 
@@ -1000,6 +1030,61 @@ fn parse_direction(s: &str) -> ChannelDirection {
 mod tests {
     use super::*;
     use sandstar_hal::mock::MockHal;
+
+    #[test]
+    fn a_pwm_output_without_low_and_high_is_reported() {
+        let mut validation = sandstar_hal::HalValidation::default();
+        for name in ["adc", "i2c", "gpio", "pwm", "uart"] {
+            validation.add(name, true, "ok");
+        }
+        let pwm = |id: u32, dir, low: Option<f64>, high: Option<f64>, enabled| {
+            let conv = ValueConv {
+                low,
+                high,
+                ..ValueConv::default()
+            };
+            let mut ch = Channel::new(id, ChannelType::Pwm, dir, 0, 0, false, conv, "pwm");
+            ch.enabled = enabled;
+            ch
+        };
+        let mut engine = Engine::new(MockHal::new());
+        let out = ChannelDirection::Out;
+        engine.channels.add(pwm(10, out, None, None, true)).unwrap();
+        engine
+            .channels
+            .add(pwm(11, out, Some(0.0), None, true))
+            .unwrap();
+        // Not reported: has a range, is disabled, is an input.
+        engine
+            .channels
+            .add(pwm(12, out, Some(0.0), Some(20_000.0), true))
+            .unwrap();
+        engine
+            .channels
+            .add(pwm(13, out, None, None, false))
+            .unwrap();
+        engine
+            .channels
+            .add(pwm(14, ChannelDirection::In, None, None, true))
+            .unwrap();
+
+        let warnings = validate_channels_vs_hardware(&engine, &validation);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("2 PWM output channel(s)"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("[10, 11]"), "{warnings:?}");
+
+        let bounded = {
+            let mut e = Engine::new(MockHal::new());
+            e.channels
+                .add(pwm(12, out, Some(0.0), Some(20_000.0), true))
+                .unwrap();
+            e
+        };
+        assert!(validate_channels_vs_hardware(&bounded, &validation).is_empty());
+    }
     use std::io::Write;
     use tempfile::NamedTempFile;
 

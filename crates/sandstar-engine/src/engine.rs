@@ -38,6 +38,31 @@ const RETRY_COOLDOWN_BASE: u32 = 30;
 /// At 1 Hz this caps at ~300 seconds (5 minutes).
 const RETRY_COOLDOWN_MAX: u32 = 300;
 
+/// Longest PWM duty the hardware layer takes, in nanoseconds (about 4.29 s).
+/// Same bound as `sandstar-hal-linux` `Pwm::write_duty`.
+pub const PWM_MAX_DUTY_NS: f64 = u32::MAX as f64;
+
+/// The raw values a PWM output may be given (R-73).
+///
+/// Never below 0 or above [`PWM_MAX_DUTY_NS`]. With both `low` and `high`
+/// configured the range is narrowed to them; `revert` and `convert` already
+/// clamp into that range, so the narrowing is a second line, not the first.
+/// Limits that are not finite or are inverted are refused earlier by
+/// `limits_error`; if they got here anyway the hardware range is used.
+fn pwm_raw_range(limits: (Option<f64>, Option<f64>)) -> (f64, f64) {
+    match limits {
+        (Some(low), Some(high)) if low.is_finite() && high.is_finite() && low <= high => {
+            // INVARIANT: both clamps have finite bounds with min <= max
+            // (0 <= PWM_MAX_DUTY_NS, and lo was just clamped below it), so
+            // neither can panic.
+            let lo = low.clamp(0.0, PWM_MAX_DUTY_NS);
+            let hi = high.clamp(lo, PWM_MAX_DUTY_NS);
+            (lo, hi)
+        }
+        _ => (0.0, PWM_MAX_DUTY_NS),
+    }
+}
+
 /// Key for I2C backoff state: (device, address).
 type I2cBackoffKey = (u32, u32);
 
@@ -577,13 +602,30 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         }
 
         // Snapshot fields for HAL dispatch
-        let (channel_type, address, device, has_adc_mode) = {
+        let (channel_type, address, device, has_adc_mode, raw_limits) = {
             let ch = self
                 .channels
                 .get(id)
                 .ok_or(EngineError::ChannelNotFound(id))?;
-            (ch.channel_type, ch.address, ch.device, ch.conv.adc_mode)
+            (
+                ch.channel_type,
+                ch.address,
+                ch.device,
+                ch.conv.adc_mode,
+                (ch.conv.low, ch.conv.high),
+            )
         };
+
+        // PWM is the only output that takes a number. A duty the hardware
+        // layer would refuse is refused here, where the caller sees it: the
+        // HAL error below only marks the channel Down and still returns Ok
+        // (R-73).
+        if channel_type == ChannelType::Pwm {
+            let (lo, hi) = pwm_raw_range(raw_limits);
+            if !(lo..=hi).contains(&value.raw) {
+                return Err(EngineError::OutputOutOfRange(id, value.raw, lo, hi));
+            }
+        }
 
         // 5-6. HAL dispatch
         let hal_result: std::result::Result<(), sandstar_hal::HalError> = match channel_type {
@@ -632,6 +674,33 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         Ok(())
     }
 
+    /// Refuse a value that a PWM output could not be given (R-73).
+    ///
+    /// Runs the same conversion and range check as `channel_write`, without
+    /// writing anything. Other channel types are not checked here: their
+    /// behaviour is unchanged.
+    fn check_pwm_level_value(&self, id: ChannelId, cur: f64) -> Result<()> {
+        let ch = self
+            .channels
+            .get(id)
+            .ok_or(EngineError::ChannelNotFound(id))?;
+        if ch.channel_type != ChannelType::Pwm || !ch.direction.is_output() {
+            return Ok(());
+        }
+        if let Some(reason) = ch.conv.limits_error() {
+            return Err(EngineError::ConversionFault(id, reason));
+        }
+        let mut ev = EngineValue::default();
+        ev.set_cur(cur);
+        ev.flags = ValueFlags::CUR;
+        ch.conv.revert(&mut ev, &self.tables, id)?;
+        let (lo, hi) = pwm_raw_range((ch.conv.low, ch.conv.high));
+        if !(lo..=hi).contains(&ev.raw) {
+            return Err(EngineError::OutputOutOfRange(id, ev.raw, lo, hi));
+        }
+        Ok(())
+    }
+
     /// Write a value at a specific priority level (BACnet-style).
     ///
     /// Sets the value at the given level (1-17), then determines the
@@ -667,6 +736,13 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         if !duration.is_finite() || duration > priority::MAX_WRITE_DURATION_SECS {
             return Err(EngineError::InvalidWriteDuration(id, duration));
         }
+        // The value is checked for the level it is written to, not only when
+        // it is the effective one: a duty stored under an active level would
+        // be refused later, when that level is released or expires, and the
+        // level above it could then never be released (R-73).
+        if let Some(v) = value {
+            self.check_pwm_level_value(id, v)?;
+        }
 
         // Lazy-init priority array. The previous state is kept so a write
         // the hardware path rejects is not left in the array as if applied.
@@ -699,13 +775,15 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             ev.set_cur(effective_val);
             ev.flags = ValueFlags::CUR;
             if let Err(e) = self.channel_write(id, &mut ev) {
-                // A value the conversion rejects never reached hardware, so
+                // A value the conversion or the range check rejects never reached hardware, so
                 // it is rolled back out of the array. Other errors keep the
                 // old behaviour: e.g. WriteNotSupported on an Analog output
                 // still stores the level, which configs may rely on.
                 if matches!(
                     e,
-                    EngineError::NonFiniteValue(_) | EngineError::ConversionFault(..)
+                    EngineError::NonFiniteValue(_)
+                        | EngineError::ConversionFault(..)
+                        | EngineError::OutputOutOfRange(..)
                 ) {
                     if let Some(ch) = self.channels.get_mut(id) {
                         ch.priority_array = previous_array;
@@ -3163,6 +3241,176 @@ mod tests {
             engine.get_write_levels(7).unwrap().is_none(),
             "rejected write left in the priority array"
         );
+    }
+
+    // ── PWM output range (R-73) ────────────────────────────────
+
+    #[test]
+    fn pwm_write_outside_the_hardware_range_is_refused_and_not_stored() {
+        // No conversion: raw = cur. The hardware layer takes 0..=u32::MAX ns.
+        for bad in [-1.0, -1e-9, PWM_MAX_DUTY_NS + 1.0, 1e308, f64::MAX] {
+            let mut engine = make_engine();
+            engine.channels.add(pwm_channel(7)).unwrap();
+            let err = engine
+                .channel_write_level(7, 8, Some(bad), "test", 0.0)
+                .unwrap_err();
+            assert!(
+                matches!(err, EngineError::OutputOutOfRange(7, ..)),
+                "{bad}: got {err:?}"
+            );
+            assert!(engine.hal.pwm_writes().is_empty(), "{bad} reached the HAL");
+            assert!(
+                engine.get_write_levels(7).unwrap().is_none(),
+                "{bad}: rejected write left in the priority array"
+            );
+        }
+    }
+
+    #[test]
+    fn pwm_write_at_the_edges_of_the_hardware_range_is_written() {
+        for good in [0.0, 1.0, 500_000.0, PWM_MAX_DUTY_NS] {
+            let mut engine = make_engine();
+            engine.channels.add(pwm_channel(7)).unwrap();
+            engine
+                .channel_write_level(7, 8, Some(good), "test", 0.0)
+                .unwrap();
+            let writes = engine.hal.pwm_writes();
+            assert_eq!(writes.len(), 1, "{good}");
+            assert_eq!(writes[0].duty, good);
+        }
+    }
+
+    #[test]
+    fn a_refused_pwm_write_keeps_the_level_that_was_applied() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine
+            .channel_write_level(7, 8, Some(1000.0), "test", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(7, 1, Some(1e308), "test", 0.0)
+            .unwrap_err();
+        let pa = engine.get_write_levels(7).unwrap().unwrap();
+        assert!(pa.levels()[0].value.is_none(), "level 1 was stored");
+        assert_eq!(pa.levels()[7].value, Some(1000.0));
+        assert_eq!(engine.hal.pwm_writes().len(), 1);
+        assert_eq!(engine.channels.get(7).unwrap().value.raw, 1000.0);
+    }
+
+    #[test]
+    fn a_pwm_value_under_an_active_level_is_refused_too() {
+        // Level 8 is active; a bad value at level 10 would not be effective
+        // now, but would be when level 8 is released.
+        for bad in [1e308, -1.0, PWM_MAX_DUTY_NS + 1.0] {
+            let mut engine = make_engine();
+            engine.channels.add(pwm_channel(7)).unwrap();
+            engine
+                .channel_write_level(7, 8, Some(1000.0), "test", 0.0)
+                .unwrap();
+            let err = engine
+                .channel_write_level(7, 10, Some(bad), "test", 0.0)
+                .unwrap_err();
+            assert!(
+                matches!(err, EngineError::OutputOutOfRange(7, ..)),
+                "{bad}: got {err:?}"
+            );
+            let pa = engine.get_write_levels(7).unwrap().unwrap();
+            assert!(pa.levels()[9].value.is_none(), "{bad} stored at level 10");
+            // Level 8 can still be released.
+            engine.channel_write_level(7, 8, None, "test", 0.0).unwrap();
+            assert_eq!(engine.hal.pwm_writes().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_disabled_pwm_channel_does_not_store_a_bad_value() {
+        let mut engine = make_engine();
+        let mut ch = pwm_channel(7);
+        ch.enabled = false;
+        engine.channels.add(ch).unwrap();
+        engine
+            .channel_write_level(7, 8, Some(1e308), "test", 0.0)
+            .unwrap_err();
+        assert!(engine
+            .get_write_levels(7)
+            .unwrap()
+            .is_none_or(|pa| pa.levels()[7].value.is_none()));
+    }
+
+    #[test]
+    fn pwm_with_low_and_high_still_clamps_an_engineering_value() {
+        // revert clamps into low..=high (C behaviour); the range check must
+        // not turn that into an error.
+        let mut engine = make_engine();
+        let mut ch = pwm_channel(7);
+        ch.conv.low = Some(0.0);
+        ch.conv.high = Some(20_000.0);
+        engine.channels.add(ch).unwrap();
+        engine
+            .channel_write_level(7, 8, Some(5.0), "test", 0.0)
+            .unwrap();
+        let writes = engine.hal.pwm_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].duty, 20_000.0);
+    }
+
+    #[test]
+    fn a_raw_pwm_write_never_reaches_the_hal_outside_low_and_high() {
+        // convert() clamps a raw write into low..=high before the range
+        // check; whichever of the two acts, the HAL must not see a duty
+        // outside the configured range.
+        let mut engine = make_engine();
+        let mut ch = pwm_channel(7);
+        ch.conv.low = Some(100.0);
+        ch.conv.high = Some(20_000.0);
+        engine.channels.add(ch).unwrap();
+        for raw in [100.0, 20_000.0, 99.0, 20_001.0, -5.0, 1e308] {
+            let mut value = EngineValue::default();
+            value.set_raw(raw);
+            let _ = engine.channel_write(7, &mut value);
+        }
+        let writes = engine.hal.pwm_writes();
+        assert!(!writes.is_empty());
+        for w in &writes {
+            assert!((100.0..=20_000.0).contains(&w.duty), "duty {}", w.duty);
+        }
+    }
+
+    #[test]
+    fn pwm_raw_range_never_leaves_the_hardware_range() {
+        assert_eq!(pwm_raw_range((None, None)), (0.0, PWM_MAX_DUTY_NS));
+        assert_eq!(pwm_raw_range((Some(5.0), None)), (0.0, PWM_MAX_DUTY_NS));
+        assert_eq!(
+            pwm_raw_range((Some(-10.0), Some(1e12))),
+            (0.0, PWM_MAX_DUTY_NS)
+        );
+        assert_eq!(pwm_raw_range((Some(-10.0), Some(-1.0))), (0.0, 0.0));
+        assert_eq!(
+            pwm_raw_range((Some(1e12), Some(1e13))),
+            (PWM_MAX_DUTY_NS, PWM_MAX_DUTY_NS)
+        );
+        // Unusable limits fall back to the hardware range.
+        assert_eq!(
+            pwm_raw_range((Some(10.0), Some(0.0))),
+            (0.0, PWM_MAX_DUTY_NS)
+        );
+        assert_eq!(
+            pwm_raw_range((Some(f64::NAN), Some(1.0))),
+            (0.0, PWM_MAX_DUTY_NS)
+        );
+    }
+
+    #[test]
+    fn digital_and_virtual_outputs_take_any_finite_value_as_before() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine
+            .channel_write_level(5, 8, Some(1e308), "test", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(5, 8, Some(-1e308), "test", 0.0)
+            .unwrap();
+        assert_eq!(engine.hal.digital_writes().len(), 2);
     }
 
     #[test]

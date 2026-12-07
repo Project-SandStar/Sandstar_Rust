@@ -18,6 +18,15 @@ This project uses a single workspace version — bumps apply to every crate.
   - `hyper` and `hyper-util` are now direct dependencies of the server; both were already in the tree through `axum`.
   - **Still open:** 9 advisories remain. `rustls` 0.22.4 and `rustls-webpki` 0.102.8 come with `rumqttc` 0.24 (MQTT over TLS only); `quick-xml` 0.37.5 parses kit manifests, which come from disk or from an authenticated upload. `cargo audit` is run by hand; it is not in CI.
 
+### Fixed
+
+- **A PWM output took any finite number** (R-73, S-99). A write of `1e308` to a PWM channel without `low`/`high` was answered 200 and stored; on the device the hardware layer refuses such a duty, the channel goes `Down`, and the caller is not told.
+  - The engine now refuses a PWM duty below 0 or above 4,294,967,295 ns (the range the hardware layer takes) before it reaches the hardware. REST `pointWrite` answers 400 with `invalid value for channel N: V is outside the output range 0 to 4294967295`; the value is not stored and the priority array is left as it was. The same holds for every writer that goes through the engine (WebSocket, IPC, control loops, Sedona).
+  - A channel with `low` and `high` is unchanged: a value outside them is clamped into the range, as before.
+  - At start-up, enabled PWM outputs without `low`/`high` are listed in one warning: `N PWM output channel(s) have no low/high range …`.
+  - Digital, triac and virtual channels are unchanged.
+  - **Not covered:** the engine does not know the PWM period, so a duty longer than the period but under 4.29 s is still passed to the hardware layer.
+
 ---
 
 ## [2.19.0] — 2026-12-07

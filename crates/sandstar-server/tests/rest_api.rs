@@ -1620,6 +1620,39 @@ async fn point_write_out_of_range_level_zero() {
 }
 
 #[tokio::test]
+async fn point_write_rejects_a_pwm_duty_outside_the_hardware_range_with_400() {
+    // R-73: 1e308 used to be answered 200 and stored on the channel.
+    let server = TestServer::start().await;
+    let client = reqwest::Client::new();
+    for value in [1e308, -1.0, 4_294_967_296.0] {
+        let resp = client
+            .post(server.url("/api/pointWrite"))
+            .json(&serde_json::json!({ "channel": 2002, "value": value, "level": 8 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "value {value}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let err = body["err"].as_str().unwrap_or_default();
+        assert!(err.contains("outside the output range"), "{err}");
+    }
+    let resp = reqwest::get(server.url("/api/pointWrite?channel=2002"))
+        .await
+        .unwrap();
+    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
+    assert!(body[7]["val"].is_null(), "rejected write was not stored");
+
+    // A duty inside the range is still written.
+    let resp = client
+        .post(server.url("/api/pointWrite"))
+        .json(&serde_json::json!({ "channel": 2002, "value": 500000.0, "level": 8 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn point_write_rejects_untimeable_duration_with_400() {
     // 1e300 s panicked in Duration::from_secs_f64 and aborted the process
     // (R-10); the server must answer and stay up.
