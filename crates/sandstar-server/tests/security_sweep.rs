@@ -717,7 +717,6 @@ async fn read_routes_survive_hostile_paths_and_queries() {
             continue;
         }
         let (s, text) = send_full(&app, "GET", path, None, Vec::new()).await;
-        let route = path.split('?').next().unwrap_or(path);
         if s == StatusCode::INTERNAL_SERVER_ERROR {
             let shown: String = path.chars().take(80).collect();
             bad.push(format!("GET {shown} -> {s} {text}"));
