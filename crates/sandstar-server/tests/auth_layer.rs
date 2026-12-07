@@ -8,23 +8,14 @@
 //!
 //! The SOX tree and `/file/*` reads sit behind the editor gate (R-55, S-33).
 //!
-//! Limitation: the route list is maintained by hand. A new write route that
-//! is not added to `WRITE_ROUTES` is not covered by this test.
-
-use std::sync::{Arc, Mutex, RwLock};
+//! The route lists are maintained by hand, but `tests/route_inventory.rs`
+//! reads the `.route(...)` calls from the source and fails when a route is
+//! missing from them.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use sandstar_server::alerts::{alert_router, AlertConfig, AlertManager};
-use sandstar_server::auth::{AuthState, AuthStore};
-use sandstar_server::rest::{self, EngineCmd, EngineHandle};
-use sandstar_server::roxwarp::cluster::{ClusterConfig, DeltaEngine};
-use sandstar_server::roxwarp::RoxWarpState;
-use sandstar_server::sox::dyn_slots::DynSlotStore;
-use sandstar_server::sox::sox_handlers::{ComponentTree, ManifestDb};
-use sandstar_server::sox::SharedComponentTree;
-use tokio::sync::mpsc;
+use sandstar_server::auth::AuthStore;
 use tower::ServiceExt;
 
 #[allow(dead_code)]
@@ -92,53 +83,7 @@ const READ_ROUTES: &[&str] = &[
 ];
 
 fn build_app(auth: AuthStore) -> (Router, tokio::task::JoinHandle<()>) {
-    // Keep `PUT /file/*` from writing anywhere: with no file root it answers
-    // 503 before touching the disk.
-    std::env::remove_var("SANDSTAR_FILE_ROOT");
-    std::env::remove_var("SANDSTAR_WEB_DIR");
-    let auth_state = AuthState::new(auth);
-
-    let manifest_db = Arc::new(ManifestDb::load(""));
-    let tree: SharedComponentTree = Arc::new(RwLock::new(ComponentTree::new_with_manifest(
-        manifest_db.clone(),
-    )));
-    let sox_state = rest::sox_api::SoxApiState {
-        tree,
-        manifest_db,
-        dyn_store: None,
-    };
-
-    let engine = common::setup_demo_engine();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>(64);
-    let handle = EngineHandle::new(cmd_tx);
-    let cmd_task = common::spawn_cmd_loop(engine, cmd_rx);
-
-    let dyn_store = Arc::new(RwLock::new(DynSlotStore::with_defaults()));
-    let alerts = Arc::new(Mutex::new(AlertManager::new(AlertConfig::default())));
-    let rw_state = RoxWarpState {
-        delta_engine: Arc::new(DeltaEngine::new("s31".into())),
-        config: ClusterConfig {
-            node_id: "s31".to_string(),
-            port: 0,
-            peers: vec![],
-            heartbeat_interval_secs: 1,
-            anti_entropy_interval_secs: 10,
-            feed_interval_secs: 60,
-            cert_path: None,
-            key_path: None,
-            ca_path: None,
-            enable_mdns: false,
-            allow_plain: false,
-        },
-        sox_tree: None,
-    };
-
-    // Same order as `main.rs`: every router first, global layers last.
-    let app = rest::api_routes(handle, auth_state.clone(), None, Some(sox_state))
-        .merge(rest::tags::router(dyn_store, auth_state.clone()))
-        .merge(alert_router(alerts, auth_state.clone()))
-        .merge(rest::roxwarp_router(rw_state, auth_state));
-    (rest::with_global_layers(app, 0), cmd_task)
+    common::full_app(auth, false)
 }
 
 async fn status(

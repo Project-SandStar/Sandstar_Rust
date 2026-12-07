@@ -275,3 +275,72 @@ pub fn setup_demo_engine() -> Engine<MockHal> {
 
     engine
 }
+
+/// The 8085 app assembled the way `main.rs` does it: core routes, SOX,
+/// tags, alerts and roxWarp first, the global layers last.
+///
+/// `plain_cluster` mounts the peer WebSocket (`/roxwarp`) on this app, as
+/// `--cluster-insecure` does; otherwise only the cluster status and query
+/// routes are mounted. `PUT /file/*` cannot write: the file root is unset,
+/// so the handler answers 503 before touching the disk.
+#[allow(dead_code)]
+pub fn full_app(
+    auth: AuthStore,
+    plain_cluster: bool,
+) -> (axum::Router, tokio::task::JoinHandle<()>) {
+    use std::sync::{Arc, Mutex, RwLock};
+
+    use sandstar_server::alerts::{alert_router, AlertConfig, AlertManager};
+    use sandstar_server::auth::AuthState;
+    use sandstar_server::roxwarp::cluster::{ClusterConfig, DeltaEngine};
+    use sandstar_server::roxwarp::RoxWarpState;
+    use sandstar_server::sox::dyn_slots::DynSlotStore;
+    use sandstar_server::sox::sox_handlers::{ComponentTree, ManifestDb};
+    use sandstar_server::sox::SharedComponentTree;
+
+    std::env::remove_var("SANDSTAR_FILE_ROOT");
+    std::env::remove_var("SANDSTAR_WEB_DIR");
+    let auth_state = AuthState::new(auth);
+
+    let manifest_db = Arc::new(ManifestDb::load(""));
+    let tree: SharedComponentTree = Arc::new(RwLock::new(ComponentTree::new_with_manifest(
+        manifest_db.clone(),
+    )));
+    let sox_state = rest::sox_api::SoxApiState {
+        tree,
+        manifest_db,
+        dyn_store: None,
+    };
+
+    let engine = setup_demo_engine();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>(64);
+    let handle = EngineHandle::new(cmd_tx);
+    let cmd_task = spawn_cmd_loop(engine, cmd_rx);
+
+    let dyn_store = Arc::new(RwLock::new(DynSlotStore::with_defaults()));
+    let alerts = Arc::new(Mutex::new(AlertManager::new(AlertConfig::default())));
+    let rw_state = RoxWarpState {
+        delta_engine: Arc::new(DeltaEngine::new("test".into())),
+        config: ClusterConfig {
+            node_id: "test".to_string(),
+            port: 0,
+            peers: vec![],
+            heartbeat_interval_secs: 1,
+            anti_entropy_interval_secs: 10,
+            feed_interval_secs: 60,
+            cert_path: None,
+            key_path: None,
+            ca_path: None,
+            enable_mdns: false,
+            allow_plain: plain_cluster,
+        },
+        sox_tree: None,
+    };
+
+    // Same order as `main.rs`: every router first, global layers last.
+    let app = rest::api_routes(handle, auth_state.clone(), None, Some(sox_state))
+        .merge(rest::tags::router(dyn_store, auth_state.clone()))
+        .merge(alert_router(alerts, auth_state.clone()))
+        .merge(rest::roxwarp_router(rw_state, auth_state));
+    (rest::with_global_layers(app, 0), cmd_task)
+}
