@@ -4,6 +4,7 @@
 //! into a single `Engine<H>` struct generic over HAL traits.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use sandstar_hal::{HalDiagnostics, HalError, HalRead, HalWrite};
 use tracing::{debug, info, warn};
@@ -41,6 +42,18 @@ const RETRY_COOLDOWN_MAX: u32 = 300;
 /// Longest PWM duty the hardware layer takes, in nanoseconds (about 4.29 s).
 /// Same bound as `sandstar-hal-linux` `Pwm::write_duty`.
 pub const PWM_MAX_DUTY_NS: f64 = u32::MAX as f64;
+
+/// A failed output write is retried on each of this many polls (R-79).
+pub const HAL_RETRY_FAST_ATTEMPTS: u32 = 10;
+/// After the fast attempts a failed output write is retried this often.
+pub const HAL_RETRY_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Retry state of one output whose hardware write failed.
+#[derive(Debug, Clone, Copy)]
+pub struct HalWriteRetry {
+    pub attempts: u32,
+    pub last: Instant,
+}
 
 /// The raw values a PWM output may be given (R-73).
 ///
@@ -134,6 +147,9 @@ pub struct Engine<H> {
     pub refused_writes: HashSet<ChannelId>,
     /// Output channels whose last hardware write failed; same purpose.
     pub failed_hal_writes: HashSet<ChannelId>,
+    /// Retry bookkeeping for the channels in `failed_hal_writes`: how many
+    /// retries were made and when the last one was (R-79).
+    pub hal_write_retries: HashMap<ChannelId, HalWriteRetry>,
 }
 
 impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
@@ -148,6 +164,7 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             i2c_backoff: HashMap::new(),
             refused_writes: HashSet::new(),
             failed_hal_writes: HashSet::new(),
+            hal_write_retries: HashMap::new(),
         }
     }
 
@@ -686,6 +703,8 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
                 if self.failed_hal_writes.remove(&id) {
                     info!(channel = id, "output write reaches the hardware again");
                 }
+                // A later failure starts with the fast attempts again.
+                self.hal_write_retries.remove(&id);
             }
         }
 
@@ -908,6 +927,79 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         }
 
         Ok(())
+    }
+
+    /// Write again the outputs whose last hardware write failed (R-79).
+    ///
+    /// A failed write used to leave the output where it was until the value
+    /// changed; a writer that writes once (SOX logic at start-up) then never
+    /// drove the pin. The value of the failed write is written
+    /// again: on each of the first `HAL_RETRY_FAST_ATTEMPTS` polls, then every
+    /// `HAL_RETRY_SLOW_INTERVAL`. `channel_write` logs the recovery and takes
+    /// the channel out of `failed_hal_writes`.
+    ///
+    /// Only the local hardware path comes through here.
+    pub fn retry_failed_output_writes(&mut self) {
+        if self.failed_hal_writes.is_empty() {
+            if !self.hal_write_retries.is_empty() {
+                self.hal_write_retries.clear();
+            }
+            return;
+        }
+        let ids: Vec<ChannelId> = self.failed_hal_writes.iter().copied().collect();
+        for id in ids {
+            // The value to write is the one the failed write carried:
+            // `channel_write` stores it on the channel also when the
+            // hardware refuses it, whoever the writer was (a priority level,
+            // an expiry, a direct write). The priority array is not read
+            // here, so a channel without one is retried too and a newer
+            // direct write is not replaced by an older level.
+            let val = match self.channels.get(id) {
+                Some(ch) if ch.enabled && ch.direction.is_output() && ch.value.cur.is_finite() => {
+                    ch.value.cur
+                }
+                // Gone, disabled or no longer an output (reload): there is
+                // nothing to drive any more.
+                _ => {
+                    self.failed_hal_writes.remove(&id);
+                    self.hal_write_retries.remove(&id);
+                    continue;
+                }
+            };
+
+            let now = Instant::now();
+            let state = self.hal_write_retries.entry(id).or_insert(HalWriteRetry {
+                attempts: 0,
+                last: now,
+            });
+            if state.attempts >= HAL_RETRY_FAST_ATTEMPTS
+                && now.duration_since(state.last) < HAL_RETRY_SLOW_INTERVAL
+            {
+                continue;
+            }
+            state.attempts = state.attempts.saturating_add(1);
+            state.last = now;
+
+            let mut ev = EngineValue::default();
+            ev.set_cur(val);
+            ev.flags = ValueFlags::CUR;
+            if let Err(e) = self.channel_write(id, &mut ev) {
+                // The engine itself refuses the value now (e.g. the channel
+                // was reconfigured). Not a hardware failure any more, and a
+                // retry cannot change it: said once, then left to the next
+                // write.
+                warn!(
+                    channel = id,
+                    value = val,
+                    error = %e,
+                    "retry of a failed output write was refused; not retried again, the output keeps its last hardware value"
+                );
+                self.failed_hal_writes.remove(&id);
+                self.hal_write_retries.remove(&id);
+            }
+        }
+        let failed = &self.failed_hal_writes;
+        self.hal_write_retries.retain(|id, _| failed.contains(id));
     }
 
     /// Expire any timed priority writes across all channels.
@@ -1179,6 +1271,9 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         //    This ensures that `effective()` returns the correct value
         //    after any duration-limited overrides have lapsed.
         self.expire_priority_timers();
+
+        // 0b. Outputs whose last hardware write failed are written again.
+        self.retry_failed_output_writes();
 
         // 1. Pre-read I2C channels to coalesce redundant hardware access.
         let i2c_cache = self.pre_read_i2c_channels();
@@ -3406,6 +3501,207 @@ mod tests {
             engine.channels.get(7).unwrap().value.status,
             EngineStatus::Ok
         );
+    }
+
+    // ── Retry of a failed hardware write (R-79) ────────────────
+
+    #[test]
+    fn a_failed_output_write_is_written_again_on_the_next_poll() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "sox-logic", 0.0)
+            .unwrap();
+        assert!(engine.failed_hal_writes.contains(&5));
+        assert!(engine.hal.digital_writes().is_empty());
+
+        // Still failing: retried, still tracked.
+        engine.poll_update();
+        assert!(engine.failed_hal_writes.contains(&5));
+        assert_eq!(engine.hal_write_retries.get(&5).unwrap().attempts, 1);
+
+        // The hardware answers: the value the writer wrote once arrives.
+        engine.hal.set_write_failure(false);
+        engine.poll_update();
+        assert!(!engine.failed_hal_writes.contains(&5));
+        assert!(engine.hal_write_retries.is_empty());
+        assert_eq!(engine.hal.digital_writes().len(), 1);
+        assert_eq!(
+            engine.channels.get(5).unwrap().value.status,
+            EngineStatus::Ok
+        );
+        assert_eq!(engine.channels.get(5).unwrap().value.cur, 1.0);
+
+        // Nothing is written again once it has arrived.
+        engine.poll_update();
+        assert_eq!(engine.hal.digital_writes().len(), 1);
+    }
+
+    #[test]
+    fn the_retry_writes_the_value_that_is_effective_now() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        // A higher priority level turns it off while the hardware is failing.
+        engine
+            .channel_write_level(5, 8, Some(0.0), "b", 0.0)
+            .unwrap();
+        engine.hal.set_write_failure(false);
+        engine.poll_update();
+        let writes = engine.hal.digital_writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(engine.channels.get(5).unwrap().value.cur, 0.0);
+    }
+
+    #[test]
+    fn a_lasting_failure_is_retried_slowly_after_the_fast_attempts() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        for _ in 0..(HAL_RETRY_FAST_ATTEMPTS + 5) {
+            engine.poll_update();
+        }
+        // The polls after the fast attempts did not retry.
+        assert_eq!(
+            engine.hal_write_retries.get(&5).unwrap().attempts,
+            HAL_RETRY_FAST_ATTEMPTS
+        );
+
+        // Once the slow interval has passed, one more attempt is made.
+        let Some(past) =
+            Instant::now().checked_sub(HAL_RETRY_SLOW_INTERVAL + Duration::from_secs(1))
+        else {
+            return; // the clock of this machine started less than 31 s ago
+        };
+        engine.hal_write_retries.get_mut(&5).unwrap().last = past;
+        engine.hal.set_write_failure(false);
+        engine.poll_update();
+        assert!(!engine.failed_hal_writes.contains(&5));
+        assert_eq!(engine.hal.digital_writes().len(), 1);
+    }
+
+    #[test]
+    fn a_direct_write_without_a_priority_array_is_retried_too() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        let mut ev = EngineValue::default();
+        ev.set_cur(1.0);
+        ev.flags = ValueFlags::CUR;
+        engine.channel_write(5, &mut ev).unwrap();
+        assert!(engine.channels.get(5).unwrap().priority_array.is_none());
+        assert!(engine.failed_hal_writes.contains(&5));
+
+        engine.hal.set_write_failure(false);
+        engine.poll_update();
+        assert!(!engine.failed_hal_writes.contains(&5));
+        assert_eq!(engine.hal.digital_writes().len(), 1);
+        assert_eq!(engine.channels.get(5).unwrap().value.cur, 1.0);
+    }
+
+    #[test]
+    fn the_retry_writes_the_last_write_not_an_older_level() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        // A direct write of 0 fails in the hardware; level 17 still says 1.
+        engine.hal.set_write_failure(true);
+        let mut ev = EngineValue::default();
+        ev.set_cur(0.0);
+        ev.flags = ValueFlags::CUR;
+        engine.channel_write(5, &mut ev).unwrap();
+
+        engine.hal.set_write_failure(false);
+        engine.poll_update();
+        assert_eq!(engine.hal.digital_writes().len(), 2);
+        assert_eq!(engine.channels.get(5).unwrap().value.cur, 0.0);
+    }
+
+    #[test]
+    fn a_disabled_channel_leaves_the_retry_list() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        engine.channels.get_mut(5).unwrap().enabled = false;
+        engine.poll_update();
+        assert!(engine.failed_hal_writes.is_empty());
+        assert!(engine.hal_write_retries.is_empty());
+    }
+
+    #[test]
+    fn a_retry_the_engine_refuses_is_said_once_and_dropped() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(7, 8, Some(10.0), "t", 0.0)
+            .unwrap();
+        assert!(engine.failed_hal_writes.contains(&7));
+        // Reconfigured while failing: the limits are not usable any more,
+        // so the engine refuses every write to the channel (R-10).
+        {
+            let ch = engine.channels.get_mut(7).unwrap();
+            ch.conv.low = Some(5.0);
+            ch.conv.high = Some(0.0);
+        }
+        engine.hal.set_write_failure(false);
+        engine.poll_update();
+        assert!(engine.failed_hal_writes.is_empty());
+        assert!(engine.hal_write_retries.is_empty());
+        assert!(engine.hal.pwm_writes().is_empty());
+    }
+
+    #[test]
+    fn a_new_failure_after_a_recovery_gets_the_fast_attempts_again() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        for _ in 0..(HAL_RETRY_FAST_ATTEMPTS + 2) {
+            engine.poll_update();
+        }
+        // Recovers through an ordinary write, then fails again before a poll.
+        engine.hal.set_write_failure(false);
+        engine
+            .channel_write_level(5, 17, Some(0.0), "a", 0.0)
+            .unwrap();
+        assert!(engine.hal_write_retries.is_empty());
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        engine.poll_update();
+        assert_eq!(engine.hal_write_retries.get(&5).unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn a_removed_channel_is_dropped_from_the_retry_list() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.hal.set_write_failure(true);
+        engine
+            .channel_write_level(5, 17, Some(1.0), "a", 0.0)
+            .unwrap();
+        engine.poll_update();
+        engine.failed_hal_writes.insert(999); // a channel that does not exist
+        engine.poll_update();
+        assert!(!engine.failed_hal_writes.contains(&999));
+        assert!(!engine.hal_write_retries.contains_key(&999));
+        assert!(engine.failed_hal_writes.contains(&5));
     }
 
     // ── PWM output range (R-73) ────────────────────────────────
