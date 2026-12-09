@@ -7,6 +7,12 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Digital and Triac outputs could not be driven on the BeagleBone** (R-80, S-103). The GPIO layer wrote a pin's number to `export` on every first write, also when the pin was already exported; on the device's kernel that fails with `Operation not permitted` and removes the pin from sysfs. An exported pin is now used as it is.
+- **A failed output write is written again** (R-79, S-103). A pin exported by the server gets its group permissions from udev a moment later, so the direction write that follows the export can fail; a writer that writes once (SOX logic at start-up) then never drove the output. The engine now writes the value of the failed write again on each of the next 10 polls, then every 30 s, until the hardware takes it; a channel that was disabled or reconfigured meanwhile is dropped from the retries. `output write reaches the hardware again` is logged when it does.
+
 ## [2.20.0] — 2026-12-09
 
 ### Security
