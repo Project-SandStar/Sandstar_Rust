@@ -7,6 +7,40 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
+## [2.20.0] — 2026-12-09
+
+### Security
+
+- **The REST port accepted HTTP/2 from anyone, and several dependencies had published advisories** (R-72, S-98). `cargo audit` listed 31 advisories. Two were reachable without a credential on the device build: `h2` (RUSTSEC-2026-0258) and `serde_json` (RUSTSEC-2026-0650, -0649).
+  - The plain REST listener (port 8085 by default) now serves HTTP/1.1 only (`rest/http1.rs`). A client that opens the port with the HTTP/2 preface, or asks for an `h2c` upgrade, is no longer switched to HTTP/2. WebSocket upgrades (`/api/ws`, `/live`, `/api/rows`) work as before. Browsers do not use HTTP/2 without TLS, and SkySpark and the editor speak HTTP/1.1 on this port. **Upgrade note:** a client that connected with HTTP/2 "prior knowledge" on the plain port can no longer connect.
+  - The TLS listener (`--tls-cert`) and the cluster listeners still accept HTTP/2; they run the patched `h2`.
+  - Updated in `Cargo.lock`, no manifest version changed: `h2` 0.4.21, `serde_json` 1.0.157, `rustls` 0.23.48, `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12, `tokio` 1.51.6, `rand` 0.9.5, `url` 2.5.9, `anyhow`, `rustix`, `openssl` (the last four are not part of the device build), and the yanked `pin-project-lite` and `spin`. They pulled newer `libc`, `mio`, `socket2` and `tokio-macros`. Every new version declares a Rust version of 1.80 or lower (MSRV stays 1.82).
+  - `hyper` and `hyper-util` are now direct dependencies of the server; both were already in the tree through `axum`.
+  - **Still open:** 9 advisories remain. `rustls` 0.22.4 and `rustls-webpki` 0.102.8 come with `rumqttc` 0.24 (MQTT over TLS only); `quick-xml` 0.37.5 parses kit manifests, which come from disk or from an authenticated upload. `cargo audit` is run by hand; it is not in CI.
+
+### Fixed
+
+- **A PWM output took any finite number** (R-73, S-99). A write of `1e308` to a PWM channel without `low`/`high` was answered 200 and stored; on the device the hardware layer refuses such a duty, the channel goes `Down`, and the caller is not told.
+  - The engine now refuses a PWM duty below 0 or above 4,294,967,295 ns (the range the hardware layer takes) before it reaches the hardware. REST `pointWrite` answers 400 with `invalid value for channel N: V is outside the output range 0 to 4294967295`; the value is not stored and the priority array is left as it was. The same holds for every writer that goes through the engine (WebSocket, IPC, control loops, Sedona).
+  - A channel with `low` and `high` is unchanged: a value outside them is clamped into the range, as before.
+  - At start-up, enabled PWM outputs without `low`/`high` are listed in one warning: `N PWM output channel(s) have no low/high range …`.
+  - Digital, triac and virtual channels are unchanged.
+  - **Not covered:** the engine does not know the PWM period, so a duty longer than the period but under 4.29 s is still passed to the hardware layer.
+
+- **Caller mistakes were answered 500, and a negative write duration made a write permanent** (R-75, S-100).
+  - `pointWrite` with a negative `duration` is refused with 400. It used to be taken as "no expiry", so a typo could hold an output for good. `0`, or no `duration` at all, is still the way to write without expiry. **Upgrade note:** a client that sends a negative duration now gets 400.
+  - `pointWrite` to a channel that cannot be written (an input) answers 400, not 500.
+  - `GET /api/drivers/{id}/learn` with an unknown driver id answers 404, not 500.
+  - `POST /api/reload` with no configuration directory (demo mode) answers 409, not 500.
+  - The "invalid write duration" message prints the number in short form instead of up to 300 digits.
+
+- **A write that did not reach the output left no line in the log** (R-77, S-101). Two cases are now logged, each once when it starts and once when it ends; repeats in between go to `debug`.
+  - The hardware layer fails a write (for example a missing sysfs file): `output write failed in the hardware layer: value NOT applied, channel marked Down`, then `output write reaches the hardware again`. The caller still gets a success answer, as before; the channel status is `Down`.
+  - The engine refuses a write (out of range, not finite, channel not writable): `write refused: output unchanged` with the channel, level, writer and reason, then `write accepted again`. Control loops and the Sedona bridge logged this only at `debug`, so a frozen output had no line in an `info` journal.
+  - No change to what is written or to any answer.
+
+---
+
 ## [2.19.0] — 2026-12-07
 
 ### Fixed

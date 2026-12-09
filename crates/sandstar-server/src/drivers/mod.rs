@@ -619,6 +619,13 @@ async fn driver_learn_async(
             Json(serde_json::json!({"error": "learn not supported by this driver"})),
         )
             .into_response(),
+        // The actor reports an unknown id as a ConfigFault with exactly this
+        // text; a driver's own config fault stays a 500 (R-75).
+        Err(DriverError::ConfigFault(msg)) if msg == format!("driver '{id}' not found") => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": msg})),
+        )
+            .into_response(),
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),

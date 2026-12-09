@@ -758,11 +758,9 @@ async fn start_http_server(
             "REST API listening on http://{} (no rate limit)", local_addr,
         );
     }
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(tcp_listener, app).await {
-            tracing::error!(err = %e, "REST server error");
-        }
-    });
+    // HTTP/1.1 only: the HTTP/2 parser stays out of reach of unauthenticated
+    // clients (R-72). WebSocket upgrades still work.
+    tokio::spawn(rest::http1::serve(tcp_listener, app));
     Ok(())
 }
 

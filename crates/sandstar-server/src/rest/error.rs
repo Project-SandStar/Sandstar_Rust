@@ -12,6 +12,9 @@ pub enum AppError {
     BadRequest(String),
     /// 403 — action forbidden (e.g., write rejected in read-only mode).
     Forbidden(String),
+    /// 409 — the request is fine but the server is not in a state to do it
+    /// (e.g., reload with no config directory).
+    Conflict(String),
     /// 500 — internal server error.
     Internal(String),
     /// 503 — the engine did not answer in time (R-28); retry later.
@@ -24,6 +27,7 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         };
@@ -42,9 +46,13 @@ impl From<String> for AppError {
             Self::NotFound(s)
         } else if s.contains("read-only") {
             Self::Forbidden(s)
+        } else if s.starts_with("no config directory") {
+            // Reload in demo mode: nothing to reload from (R-75).
+            Self::Conflict(s)
         } else if s.starts_with("invalid write level")
             || s.starts_with("invalid value for channel")
             || s.starts_with("invalid write duration")
+            || s.starts_with("write not supported for channel")
         {
             // Engine input validation (EngineError Display): the request is
             // wrong, not the server (R-10).
@@ -92,9 +100,19 @@ mod tests {
             EngineError::InvalidWriteLevel(0),
             EngineError::NonFiniteValue(7),
             EngineError::InvalidWriteDuration(7, 1e300),
+            EngineError::InvalidWriteDuration(7, -5.0),
+            EngineError::WriteNotSupported(7),
+            EngineError::OutputOutOfRange(7, 1e308, 0.0, 4_294_967_295.0),
         ] {
             assert_eq!(status_of(&e.to_string()), StatusCode::BAD_REQUEST, "{e}");
         }
+        assert_eq!(
+            status_of("no config directory — running in demo mode"),
+            StatusCode::CONFLICT
+        );
+        // The duration is printed short, whatever its size (R-75).
+        let long = EngineError::InvalidWriteDuration(7, 1e308).to_string();
+        assert!(long.len() < 120, "{long}");
         // A config problem on the channel is the server's, not the request's.
         let fault = EngineError::ConversionFault(7, "low 10 is above high 0".into());
         assert_eq!(
