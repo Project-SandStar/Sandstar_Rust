@@ -7,7 +7,7 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ---
 
-## [Unreleased]
+## [2.20.0] — 2026-12-09
 
 ### Security
 
