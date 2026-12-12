@@ -1384,7 +1384,7 @@ mod flow_tests {
             drain(&mut rx),
             vec![WriteJob {
                 channel: CH_OUT,
-                value: 1.0,
+                value: Some(1.0),
                 level: 17,
                 who: "sox-logic"
             }]
@@ -1439,7 +1439,7 @@ mod flow_tests {
         assert_eq!(jobs.len(), 1, "{jobs:?}");
         assert_eq!(
             (jobs[0].channel, jobs[0].value, jobs[0].level),
-            (CH_OUT, 1.0, 17)
+            (CH_OUT, Some(1.0), 17)
         );
     }
 
