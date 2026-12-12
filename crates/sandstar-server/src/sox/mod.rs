@@ -770,7 +770,10 @@ async fn run_sox_server(
                 let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
                 if tree.take_dirty() {
                     if let Err(e) = tree.save_user_components() {
-                        warn!("SOX: failed to save user components: {e}");
+                        // Not on disk: try again at the next pass, as the
+                        // dynamic slot store below does (R-74).
+                        tree.mark_dirty();
+                        warn!("SOX: failed to save user components, will try again: {e}");
                     }
                 }
                 drop(tree);
