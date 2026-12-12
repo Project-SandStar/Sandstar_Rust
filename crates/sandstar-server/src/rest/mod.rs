@@ -73,6 +73,15 @@ pub enum EngineCmd {
         duration: f64,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Release `level` of `channel` if `who` holds it with a value;
+    /// `Ok(false)` when it does not. One step, so a level someone else
+    /// wrote in between is not cleared (R-81).
+    ReleaseLevelIfWriter {
+        channel: u32,
+        level: u8,
+        who: String,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     GetWriteLevels {
         channel: u32,
         reply: oneshot::Sender<Result<Vec<sandstar_ipc::types::WriteLevelInfo>, String>>,
@@ -307,6 +316,23 @@ impl EngineHandle {
                 level,
                 who,
                 duration,
+                reply,
+            }
+        })
+        .await?
+    }
+
+    pub async fn release_level_if_writer(
+        &self,
+        channel: u32,
+        level: u8,
+        who: String,
+    ) -> Result<bool, String> {
+        self.request("release_level", Effect::Changes("write"), |reply| {
+            EngineCmd::ReleaseLevelIfWriter {
+                channel,
+                level,
+                who,
                 reply,
             }
         })

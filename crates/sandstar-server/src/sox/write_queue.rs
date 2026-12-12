@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::rest::{is_engine_timeout, EngineHandle};
 
@@ -45,7 +45,9 @@ const WARN_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteJob {
     pub channel: u32,
-    pub value: f64,
+    /// The value to write; `None` releases the level, and only if `who`
+    /// is the one that wrote it (R-81).
+    pub value: Option<f64>,
     /// Priority level (8 for client `w`, 17 for logic→channel).
     pub level: u8,
     pub who: &'static str,
@@ -56,6 +58,9 @@ struct Report {
     dropped: AtomicU64,
     failed: AtomicU64,
     last_warn: Mutex<Option<Instant>>,
+    /// Channels whose release the engine did not answer; the component
+    /// tree takes them and makes them due again (R-81).
+    lost_releases: Mutex<Vec<u32>>,
 }
 
 impl Report {
@@ -64,6 +69,7 @@ impl Report {
             dropped: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             last_warn: Mutex::new(None),
+            lost_releases: Mutex::new(Vec::new()),
         }
     }
 
@@ -85,7 +91,7 @@ impl Report {
             debug!(
                 channel = j.channel,
                 level = j.level,
-                value = j.value,
+                value = ?j.value,
                 who = j.who,
                 reason,
                 "SOX: channel write dropped"
@@ -103,6 +109,16 @@ impl Report {
                 reason,
                 "SOX: channel writes dropped (R-40); not retried; further reports within 60 s at debug"
             );
+        }
+    }
+
+    /// Keep the releases among `jobs` for the tree to send again.
+    fn lose_releases(&self, jobs: &[WriteJob]) {
+        let mut lost = crate::lock::lock_or_recover(&self.lost_releases, "SOX lost releases");
+        for job in jobs.iter().filter(|job| job.value.is_none()) {
+            if !lost.contains(&job.channel) {
+                lost.push(job.channel);
+            }
         }
     }
 
@@ -154,7 +170,7 @@ impl SoxWriteQueue {
     /// was dropped (non-finite value, queue full, or the writer is gone).
     pub fn submit(&self, job: WriteJob) -> bool {
         // The engine rejects these too; dropping here counts them (R-9).
-        if !job.value.is_finite() {
+        if job.value.is_some_and(|value| !value.is_finite()) {
             self.report.drop_jobs(&[job], "non-finite value");
             return false;
         }
@@ -169,6 +185,47 @@ impl SoxWriteQueue {
                 false
             }
         }
+    }
+
+    /// Hand a release of `level` on `channel` to the writer without
+    /// waiting. The level is freed only if `who` holds it. Returns
+    /// `false` when the queue did not take it; that is not counted as a
+    /// drop, because the caller sends it again.
+    pub fn submit_release(&self, channel: u32, level: u8, who: &'static str) -> bool {
+        let taken = self
+            .tx
+            .try_send(WriteJob {
+                channel,
+                value: None,
+                level,
+                who,
+            })
+            .is_ok();
+        if !taken {
+            debug!(
+                channel,
+                level, who, "SOX: release not queued; it is sent again"
+            );
+        }
+        taken
+    }
+
+    /// The channels whose release the engine did not answer, each once.
+    pub fn take_lost_releases(&self) -> Vec<u32> {
+        std::mem::take(&mut *crate::lock::lock_or_recover(
+            &self.report.lost_releases,
+            "SOX lost releases",
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_lost_release_for_test(&self, channel: u32) {
+        self.report.lose_releases(&[WriteJob {
+            channel,
+            value: None,
+            level: 17,
+            who: "sox-logic",
+        }]);
     }
 
     /// A queue with no writer: the test reads what was submitted.
@@ -216,14 +273,40 @@ async fn run_writer(mut rx: mpsc::Receiver<WriteJob>, engine: EngineHandle, repo
         }
         let mut jobs = batch.into_iter();
         while let Some(job) = jobs.next() {
+            // A release frees the level only if this writer still holds it,
+            // which the engine checks and does in one step.
+            if job.value.is_none() {
+                match engine
+                    .release_level_if_writer(job.channel, job.level, job.who.to_string())
+                    .await
+                {
+                    Ok(true) => info!(
+                        channel = job.channel,
+                        level = job.level,
+                        who = job.who,
+                        "SOX: released the level of a channel bridge that is gone"
+                    ),
+                    Ok(false) => debug!(
+                        channel = job.channel,
+                        level = job.level,
+                        who = job.who,
+                        "SOX: level not released: this writer does not hold it"
+                    ),
+                    // Not answered: due again once the engine is back.
+                    Err(e) if is_engine_timeout(&e) => {
+                        let mut stale = vec![job];
+                        stale.extend(jobs);
+                        report.lose_releases(&stale);
+                        report.drop_jobs(&stale, "stale after engine timeout");
+                        break;
+                    }
+                    // Refused: said once here, not sent again.
+                    Err(e) => report.fail(&job, &e),
+                }
+                continue;
+            }
             match engine
-                .write_channel(
-                    job.channel,
-                    Some(job.value),
-                    job.level,
-                    job.who.to_string(),
-                    0.0,
-                )
+                .write_channel(job.channel, job.value, job.level, job.who.to_string(), 0.0)
                 .await
             {
                 Ok(()) => {}
@@ -231,6 +314,7 @@ async fn run_writer(mut rx: mpsc::Receiver<WriteJob>, engine: EngineHandle, repo
                 // rest of this batch is stale by now.
                 Err(e) if is_engine_timeout(&e) => {
                     let stale: Vec<WriteJob> = jobs.collect();
+                    report.lose_releases(&stale);
                     report.drop_jobs(&stale, "stale after engine timeout");
                     break;
                 }
@@ -248,7 +332,7 @@ mod tests {
     fn job(channel: u32, value: f64, level: u8) -> WriteJob {
         WriteJob {
             channel,
-            value,
+            value: Some(value),
             level,
             who: "sox",
         }
@@ -271,7 +355,27 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<EngineCmd>(64);
         tokio::spawn(async move {
             let mut held = Vec::new();
+            let mut held_releases = Vec::new();
             while let Some(cmd) = rx.recv().await {
+                // "sox-logic" holds level 17 of every channel but 9.
+                if let EngineCmd::ReleaseLevelIfWriter {
+                    channel,
+                    level,
+                    who,
+                    reply,
+                } = cmd
+                {
+                    if matches!(mode, Mode::Hang) {
+                        held_releases.push(reply);
+                        continue;
+                    }
+                    let held = channel != 9;
+                    if held {
+                        log.lock().unwrap().push((channel, None, level, who));
+                    }
+                    let _ = reply.send(Ok(held));
+                    continue;
+                }
                 if let EngineCmd::WriteChannel {
                     channel,
                     value,
@@ -450,6 +554,88 @@ mod tests {
         assert_eq!(r.dropped.load(Ordering::Relaxed), 1);
         assert_eq!(r.failed.load(Ordering::Relaxed), 1);
         assert!(!r.warn_due(), "neither reset the limiter early");
+    }
+
+    fn release(channel: u32) -> WriteJob {
+        WriteJob {
+            channel,
+            value: None,
+            level: 17,
+            who: "sox-logic",
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_frees_the_level_its_writer_holds() {
+        let (eh, seen) = engine(Mode::Answer);
+        let q = SoxWriteQueue::spawn(eh);
+        assert!(q.submit(release(3)));
+        settle().await;
+        assert_eq!(writes(&seen), vec![(3, None, 17)]);
+        assert_eq!(seen.lock().unwrap()[0].3, "sox-logic");
+        assert_eq!((q.dropped(), q.failed()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_level_someone_else_holds_is_not_released() {
+        let (eh, seen) = engine(Mode::Answer);
+        let q = SoxWriteQueue::spawn(eh);
+        assert!(q.submit(release(9)));
+        // The writes after it in the batch still go.
+        assert!(q.submit(job(2, 2.0, 8)));
+        settle().await;
+        assert_eq!(writes(&seen), vec![(2, Some(2.0), 8)]);
+        assert_eq!((q.dropped(), q.failed()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_the_engine_does_not_answer_is_dropped_and_counted() {
+        let (eh, seen) = engine(Mode::Hang);
+        let q = SoxWriteQueue::spawn(eh);
+        assert!(q.submit(release(3)));
+        assert!(q.submit(job(2, 2.0, 8)));
+        tokio::time::sleep(crate::rest::ENGINE_REPLY_TIMEOUT * 2).await;
+        settle().await;
+        assert!(writes(&seen).is_empty());
+        assert_eq!(q.dropped(), 2);
+        // The release is kept for the tree to send again, once.
+        assert_eq!(q.take_lost_releases(), vec![3]);
+        assert!(q.take_lost_releases().is_empty());
+    }
+
+    #[test]
+    fn a_release_a_full_queue_does_not_take_is_not_counted_as_a_drop() {
+        let (q, _rx) = SoxWriteQueue::for_test(1);
+        assert!(q.submit_release(3, 17, "sox-logic"));
+        assert!(!q.submit_release(4, 17, "sox-logic"));
+        assert_eq!(q.dropped(), 0);
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_dropped_a_release_is_not() {
+        let (q, mut rx) = SoxWriteQueue::for_test(4);
+        assert!(!q.submit(job(1, f64::NAN, 8)));
+        assert!(q.submit(release(1)));
+        assert_eq!(rx.try_recv().unwrap(), release(1));
+        assert_eq!(q.dropped(), 1);
+    }
+
+    #[test]
+    fn the_last_of_a_write_and_a_release_is_kept() {
+        let write = WriteJob {
+            who: "sox-logic",
+            ..job(3, 1.0, 17)
+        };
+        let mut b = Vec::new();
+        for j in [write.clone(), release(3), release(4), write.clone()] {
+            push_coalesced(&mut b, j);
+        }
+        assert_eq!(b, vec![write.clone(), release(4)]);
+        let mut b = Vec::new();
+        for j in [write, release(3)] {
+            push_coalesced(&mut b, j);
+        }
+        assert_eq!(b, vec![release(3)]);
     }
 
     #[test]

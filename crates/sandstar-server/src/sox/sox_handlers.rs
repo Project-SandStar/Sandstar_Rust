@@ -284,6 +284,11 @@ pub struct ComponentTree {
     /// a slot they compute from is not a number. Kept only to log each
     /// once (R-74).
     nonfinite_comps: HashSet<u16>,
+    /// Output channels a bridge has handed a value to since this start, so
+    /// level 17 there may be held as "sox-logic". When nothing in the tree
+    /// feeds such a channel any more (its bridge was deleted or renamed)
+    /// the level is released (R-81).
+    owned_levels: HashSet<u32>,
     /// The time the timed components see; `None` is the system's
     /// monotonic clock. Set only by tests.
     clock_override: Option<std::time::Instant>,
@@ -486,6 +491,7 @@ impl ComponentTree {
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
             nonfinite_comps: HashSet::new(),
+            owned_levels: HashSet::new(),
             clock_override: None,
             channel_write_queue: None,
             name_to_comp: HashMap::new(),
@@ -522,6 +528,7 @@ impl ComponentTree {
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
             nonfinite_comps: HashSet::new(),
+            owned_levels: HashSet::new(),
             clock_override: None,
             channel_write_queue: None,
             manifest_db,
@@ -3044,6 +3051,10 @@ impl ComponentTree {
                         withheld_now.insert((comp_id, cid));
                         continue;
                     }
+                    // From here on the channel may hold a bridge's value.
+                    if let Ok(channel) = u32::try_from(channel_id) {
+                        self.owned_levels.insert(channel);
+                    }
                     if let Some(comp) = self.components.get_mut(&cid) {
                         if let Some(out_slot) = comp.slots.get_mut(6) {
                             if out_slot.value != value {
@@ -3192,6 +3203,70 @@ impl ComponentTree {
         usable_channel_value(ch)
     }
 
+    /// Whether a link carries a value into the `out` slot of the channel's
+    /// component.
+    fn channel_out_is_linked(&self, channel: u32) -> bool {
+        let Some(&cid) = self.channel_comp_by_id.get(&channel) else {
+            return false;
+        };
+        self.components
+            .values()
+            .any(|c| c.links.iter().any(|l| l.to_comp == cid && l.to_slot == 6))
+    }
+
+    /// Release level 17 of the output channels a bridge wrote that nothing
+    /// in the tree feeds any more: no `ch<N>` output bridge for the channel
+    /// (whether it carries or not) and no link into its `out`. Without
+    /// this the level stays, with the last value of a component that is
+    /// gone, until the next start (R-81).
+    ///
+    /// Decided when it is sent, not earlier: a bridge or a link that is
+    /// back by then keeps the level. A channel that is not an output in
+    /// the last refresh is left for later. Nothing goes while the engine
+    /// does not answer the refresh (R-69). A release the queue does not
+    /// take, or the engine did not answer, is due again at the next pass.
+    /// Returns the number queued.
+    pub fn forward_channel_releases(&mut self, queue: &super::write_queue::SoxWriteQueue) -> usize {
+        if self.channels_stale {
+            return 0;
+        }
+        self.owned_levels.extend(queue.take_lost_releases());
+        if self.owned_levels.is_empty() {
+            return 0;
+        }
+        let bridged: HashSet<i32> = self
+            .components
+            .values()
+            .filter_map(|comp| match self.channel_bridge_of(comp) {
+                Some(ChannelBridge::Out { channel, .. }) => Some(channel),
+                _ => None,
+            })
+            .collect();
+        let mut due: Vec<u32> = self
+            .owned_levels
+            .iter()
+            .copied()
+            .filter(|channel| {
+                i32::try_from(*channel)
+                    .is_ok_and(|id| self.output_channel_ids.contains(&id) && !bridged.contains(&id))
+                    && !self.channel_out_is_linked(*channel)
+            })
+            .collect();
+        due.sort_unstable();
+        let mut queued = 0;
+        for channel in due {
+            if queue.submit_release(channel, 17, "sox-logic") {
+                self.owned_levels.remove(&channel);
+                tracing::info!(
+                    channel,
+                    "SOX: nothing feeds the channel any more; the level its bridge wrote is to be released"
+                );
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// Give the tree the queue that takes channel writes to the engine.
     pub fn set_channel_write_queue(&mut self, queue: super::write_queue::SoxWriteQueue) {
         self.channel_write_queue = Some(queue);
@@ -3211,14 +3286,15 @@ impl ComponentTree {
         let mut changed = self.execute_links();
         changed.extend(self.execute_components());
         let writes = self.collect_channel_writes(&changed);
-        let Some(queue) = &self.channel_write_queue else {
+        let Some(queue) = self.channel_write_queue.clone() else {
             return 0;
         };
+        self.forward_channel_releases(&queue);
         let mut queued = 0;
         for (channel_id, value) in writes {
             if queue.submit(super::write_queue::WriteJob {
                 channel: channel_id,
-                value,
+                value: Some(value),
                 level: 17,
                 who: "sox-logic",
             }) {
@@ -14549,6 +14625,236 @@ mod tests {
 
         tree.update_from_channels(&io_channels("Ok", 5.0));
         assert_eq!(passes(&mut tree, 2), vec![(360, 0.0)]);
+    }
+
+    // ---- R-81: the level of a bridge that is gone ----
+
+    type Jobs = tokio::sync::mpsc::Receiver<crate::sox::write_queue::WriteJob>;
+
+    /// Outputs 360 and 370 (both at 1.0) and sensor 1113.
+    fn two_outputs() -> Vec<ChannelInfo> {
+        let mut channels = io_channels("Ok", 5.0);
+        let mut second = channels[0].clone();
+        second.id = 370;
+        channels.push(second);
+        channels
+    }
+
+    /// Outputs 360 and 370, the bridge 200 ("ch360", 0.0) and a queue of
+    /// `capacity`; the bridge has carried its value, which is queued.
+    fn carried_bridge(capacity: usize) -> (ComponentTree, Jobs) {
+        let mut tree = ComponentTree::from_channels(&two_outputs());
+        let (queue, rx) = crate::sox::write_queue::SoxWriteQueue::for_test(capacity);
+        tree.set_channel_write_queue(queue);
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", 0.0));
+        tree.user_added_ids.insert(200);
+        for _ in 0..6 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(tree.owned_levels.contains(&360));
+        (tree, rx)
+    }
+
+    fn queued(rx: &mut Jobs) -> Vec<(u32, Option<f64>, u8, &'static str)> {
+        let mut jobs = Vec::new();
+        while let Ok(job) = rx.try_recv() {
+            jobs.push((job.channel, job.value, job.level, job.who));
+        }
+        jobs
+    }
+
+    const WRITE_360: (u32, Option<f64>, u8, &str) = (360, Some(0.0), 17, "sox-logic");
+    const RELEASE_360: (u32, Option<f64>, u8, &str) = (360, None, 17, "sox-logic");
+
+    #[test]
+    fn deleting_a_bridge_that_wrote_releases_its_level_once() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        assert_eq!(queued(&mut rx), vec![WRITE_360]);
+        // While the bridge is there nothing is released.
+        tree.execute_dataflow_and_forward();
+        assert!(queued(&mut rx).is_empty());
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        assert!(tree.owned_levels.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_bridge_with_what_is_below_it_releases_its_level() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        assert!(tree.remove_subtree(200).is_some());
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_bridge_that_never_carried_releases_nothing() {
+        // Held from the first pass on: the engine does not answer.
+        let mut tree = ComponentTree::from_channels(&two_outputs());
+        let (queue, mut rx) = crate::sox::write_queue::SoxWriteQueue::for_test(8);
+        tree.set_channel_write_queue(queue);
+        tree.mark_channels_stale();
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", 0.0));
+        tree.user_added_ids.insert(200);
+        tree.execute_dataflow_and_forward();
+        tree.remove(200);
+        tree.update_from_channels(&two_outputs());
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_bridge_renamed_to_a_plain_name_releases_its_level() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        assert!(tree.rename(200, "plain".into()));
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_bridge_renamed_to_another_output_releases_the_one_it_left() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        assert!(tree.rename(200, "ch370".into()));
+        let mut jobs = Vec::new();
+        for _ in 0..6 {
+            tree.execute_dataflow_and_forward();
+            jobs.extend(queued(&mut rx));
+        }
+        assert!(jobs.contains(&RELEASE_360), "{jobs:?}");
+        assert!(
+            jobs.contains(&(370, Some(0.0), 17, "sox-logic")),
+            "{jobs:?}"
+        );
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+    }
+
+    #[test]
+    fn a_level_another_bridge_still_feeds_is_released_when_that_one_goes_too() {
+        // The second bridge never carries (its value is not a number), but
+        // while it is there the channel is not left without a source.
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        tree.add(make_source_comp(201, NO_PARENT, "ch_360", f32::NAN));
+        tree.user_added_ids.insert(201);
+        tree.remove(200);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        tree.remove(201);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_level_a_link_feeds_is_not_released() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        let dst = tree.channel_comps()[&360];
+        tree.add(make_source_comp(201, NO_PARENT, "plain", 0.0));
+        tree.user_added_ids.insert(201);
+        assert!(tree.add_link(201, 1, dst, 6));
+        tree.remove(200);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(!queued(&mut rx).contains(&RELEASE_360));
+        assert!(tree.owned_levels.contains(&360));
+        // The link goes: now nothing feeds the channel.
+        assert!(tree.remove_link(201, 1, dst, 6));
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_release_waits_while_the_engine_does_not_answer() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        tree.mark_channels_stale();
+        tree.remove(200);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        tree.update_from_channels(&two_outputs());
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_bridge_that_is_back_before_the_release_went_keeps_its_level() {
+        // Back while the engine does not answer, and with a value it
+        // cannot carry: the level is still its own.
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        tree.mark_channels_stale();
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", f32::NAN));
+        tree.user_added_ids.insert(200);
+        tree.update_from_channels(&two_outputs());
+        for _ in 0..6 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        assert!(tree.owned_levels.contains(&360));
+    }
+
+    #[test]
+    fn a_channel_missing_from_one_refresh_keeps_its_level() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        // 360 is not in this refresh: the bridge is not an output bridge
+        // for the moment.
+        let mut without = two_outputs();
+        without.remove(0);
+        tree.update_from_channels(&without);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        tree.update_from_channels(&two_outputs());
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(!queued(&mut rx).contains(&RELEASE_360));
+        assert!(tree.owned_levels.contains(&360));
+    }
+
+    #[test]
+    fn a_release_the_queue_does_not_take_is_tried_again() {
+        // The queue of one still holds the bridge's write.
+        let (mut tree, mut rx) = carried_bridge(1);
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![WRITE_360]);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_release_the_engine_did_not_answer_is_due_again() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![WRITE_360, RELEASE_360]);
+        tree.execute_dataflow_and_forward();
+        assert!(queued(&mut rx).is_empty());
+        // What the writer does after an engine timeout.
+        tree.channel_write_queue
+            .as_ref()
+            .unwrap()
+            .note_lost_release_for_test(360);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
     }
 
     #[test]

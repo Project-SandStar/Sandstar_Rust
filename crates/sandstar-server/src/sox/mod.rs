@@ -359,7 +359,7 @@ async fn run_sox_server(
                                         // Queued without waiting (don't block the SOX loop).
                                         if write_queue.submit(write_queue::WriteJob {
                                             channel: channel_id,
-                                            value,
+                                            value: Some(value),
                                             level: 8, // priority level 8 (operator)
                                             who: "sox",
                                         }) {
@@ -647,6 +647,8 @@ async fn run_sox_server(
                             .copied()
                             .collect();
                         let channel_writes = tree.collect_channel_writes(&all_changed);
+                        // Levels of bridges that are gone (R-81); never waits.
+                        tree.forward_channel_releases(&write_queue);
                         // Queued after dropping the lock.
                         let bridge_writes = channel_writes;
 
@@ -737,7 +739,7 @@ async fn run_sox_server(
                         for (channel_id, value) in bridge_writes {
                             if write_queue.submit(write_queue::WriteJob {
                                 channel: channel_id,
-                                value,
+                                value: Some(value),
                                 level: 17, // priority level 17 (default) — same as browser writes
                                 who: "sox-logic",
                             }) {
