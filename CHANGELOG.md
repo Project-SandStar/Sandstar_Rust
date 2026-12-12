@@ -14,6 +14,9 @@ This project uses a single workspace version — bumps apply to every crate.
 ### Fixed
 - **Digital and Triac outputs could not be driven on the BeagleBone** (R-80, S-103). The GPIO layer wrote a pin's number to `export` on every first write, also when the pin was already exported; on the device's kernel that fails with `Operation not permitted` and removes the pin from sysfs. An exported pin is now used as it is.
 - **A failed output write is written again** (R-79, S-103). A pin exported by the server gets its group permissions from udev a moment later, so the direction write that follows the export can fail; a writer that writes once (SOX logic at start-up) then never drove the output. The engine now writes the value of the failed write again on each of the next 10 polls, then every 30 s, until the hardware takes it; a channel that was disabled or reconfigured meanwhile is dropped from the retries. `output write reaches the hardware again` is logged when it does.
+- **A SOX `Ramp` or `UpDn` no longer sticks at NaN** (R-74, S-106). With a `min`, `max`, `step` or `out` slot that is not a number (a float NaN is a Sedona null and can be written) the component does not step and keeps its output; one `WARN` names the component and the slot, one `INFO` says when it steps again. The time it could not step is not made up afterwards. Writing such a value to a slot is still accepted.
+- **A SOX `save` or `hibernate` that cannot write the components file is answered with an error** and logged as `ERROR` (R-74, S-106); the client used to get a success. The periodic save tries again at its next pass after a failure; it used to give up until the next edit. An `invoke` request too short to name a component and a slot is answered with an error; it used to be run on component 0, slot 0.
+- **A SOX `Count` at the top of its range stays there** instead of wrapping to a negative count (R-74, S-106).
 
 ## [2.20.0] — 2026-12-09
 
