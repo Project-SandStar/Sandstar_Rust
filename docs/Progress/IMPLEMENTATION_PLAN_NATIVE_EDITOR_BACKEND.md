@@ -2,8 +2,8 @@
 
 > **Status (2026-11-18): Partially completed (~75%).** G-0 to G-5 done; G-7 and G-8 partial; G-6 open. v2.9.0 and v2.9.1 are tagged. Audited against `master` `b48484b`.
 > - **Completed:** G-2a/2b `369d84f` (`crates/sandstar-server/src/sox/sox_ops.rs`); G-2c `f260189` (`rest/live.rs`); G-3 `5d164ad` (`rest/sedona_state.rs`); G-4/G-5/G-7 skeleton `42ff920` (`file_ops.rs`, `library.rs`, `editor_assets.rs`); production fixes `03b4979` (pong, typed `w` decoding; v2.9.0) and `44de90b`.
-> - **Done differently:** `/live` `w` uses a typed decoder (`handle_write_slot_live`), so the "base64 → UTF-8 string" follow-up is resolved. Editor endpoint tests are in `tests/editor_integration.rs`.
-> - **Open:** G-6 (`.sab` → `.sax` conversion endpoint); G-7 `.deb` bundling and SCRAM on `/live` and `/file`, which are outside the auth layer (R-2); G-8 (`live_protocol.rs` tests, `EDITOR_SETUP.md`); G-2c `whatMask`, `configProps`, split event frames; `r` (read property) has no `/live` handler.
+> - **Done differently:** `/live` `w` uses a typed decoder (`handle_write_slot_live`), so the "base64 → UTF-8 string" follow-up is resolved. Event frames are split since S-108 (2026-12-13): a config change gives `what:"c"`, a runtime change `what:"r"`, and the first tick after a subscribe sends the current values once; `whatMask` is still ignored. Editor endpoint tests are in `tests/editor_integration.rs`.
+> - **Open:** G-6 (`.sab` → `.sax` conversion endpoint); G-7 `.deb` bundling and SCRAM on `/live` and `/file`, which are outside the auth layer (R-2); G-8 (`live_protocol.rs` tests, `EDITOR_SETUP.md`); G-2c `whatMask`, `configProps`; `r` (read property) has no `/live` handler.
 > - **Known inaccuracies below:** "handles all 19 Fantom msgTypes" (`r` is unhandled, `f`/`z`/`b` are rejected); there is no `rest::mod::build_app` (routes are in `router_with_auth`); the changelog stops at 04-23. Site-specific addresses were replaced with placeholders (2026-11-18).
 
 **Goal:** Remove the SkySpark + `bassgSoxWebSocket` Fantom pod dependency of the Vue-based Sedona Web Editor. When this plan completes, a freshly-provisioned BeagleBone running only the Sandstar `.deb` package serves the full visual DDC editor from `http://<device>/editor`. No Java runtime, no SkySpark, no Fantom.
@@ -115,7 +115,9 @@ all 19 Fantom msgTypes with a single dispatcher:
 * Event push loop (`e` frames) running on the same 500 ms cadence as
   RoWS. Subscribed components emit tree-change frames when children
   shift and config-slot frames on value change. Binary slot payloads
-  use the same encoder as ReadComp.
+  use the same encoder as ReadComp. *(Since S-108 a runtime-slot change
+  gives its own `what='r'` frame; before that runtime values were never
+  pushed, R-82.)*
 * File ops (`f`, `z`, `b`) return `!` errors pointing to Phase 14.0G-4
   — keeps the envelope honest so the editor can fall back to the
   HTTP `/file/*` path once G-4 lands.

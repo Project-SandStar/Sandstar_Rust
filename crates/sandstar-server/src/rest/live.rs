@@ -241,6 +241,11 @@ fn handle_live_msg(
         Err(cause) => return render_error(reply_num, &cause),
     };
 
+    let newly_subscribed: Vec<u16> = match &op {
+        SoxOp::Subscribe { comp_ids, .. } => comp_ids.clone(),
+        _ => Vec::new(),
+    };
+
     let mut session = SessionState {
         subscribed,
         cov_cache,
@@ -248,6 +253,15 @@ fn handle_live_msg(
         compact_cov,
     };
     let response = apply_op(state, op, &mut session);
+
+    // A subscribe stores a snapshot, so the event loop would stay silent
+    // until the next change. The editor does not read the components again
+    // when it subscribes after a reconnect, and would keep showing values
+    // from before the outage as live. Dropping the slot snapshot makes the
+    // next tick send the current config and runtime values once (R-82).
+    for comp_id in &newly_subscribed {
+        session.cov_cache.remove(comp_id);
+    }
 
     // Drive dataflow synchronously after a tree-mutating op so editor
     // clients observe link-propagated values on the very next COV tick.
@@ -730,9 +744,11 @@ fn encode_slots_for_what(comp: &VirtualComponent, what: char) -> Vec<u8> {
 // ── Event-push building ────────────────────────────
 
 /// Produce `e` frames for subscribed components that have changed
-/// since the last tick. Config and runtime changes map to `e`/`what='c'`
-/// and `e`/`what='r'` frames respectively; tree-structure changes map to
-/// `e`/`what='t'`.
+/// since the last tick. A changed config slot gives an `e`/`what='c'`
+/// frame with every config slot, a changed runtime slot an `e`/`what='r'`
+/// frame with every runtime slot (config first when both changed);
+/// tree-structure changes map to `e`/`what='t'`. Action slots are in
+/// neither payload and never cause a frame.
 fn build_live_events(
     tree_handle: &SharedComponentTree,
     subscribed: &HashSet<u16>,
@@ -784,26 +800,48 @@ fn build_live_events(
             .iter()
             .map(|s| slot_value_to_json(&s.value))
             .collect();
-        let slots_changed = cov_cache
+        // Which kind of slot changed decides the frame: the editor decodes a
+        // 'c' payload as the config slots in order and an 'r' payload as the
+        // runtime slots in order, and keeps the two apart (R-82). Without a
+        // cached snapshot of the same shape, both kinds count as changed.
+        let cached = cov_cache
             .get(&comp_id)
-            .is_none_or(|cached| cached != &current_slots);
-        if slots_changed {
-            // Push a config frame. Runtime frames would double the push;
-            // for MVP we emit one 'c' frame which the editor re-reads for
-            // runtime slots on demand. A follow-up can split into
-            // config + runtime frames if the editor's state worker
-            // rejects the collapsed form.
-            let payload = encode_slots_for_what(comp, 'c');
+            .filter(|cached| cached.len() == current_slots.len());
+        let mut config_changed = false;
+        let mut runtime_changed = false;
+        for (idx, slot) in comp.slots.iter().enumerate() {
+            if slot.flags & SLOT_FLAG_ACTION != 0 {
+                continue;
+            }
+            let same = cached
+                .and_then(|cached| cached.get(idx))
+                .is_some_and(|old| current_slots.get(idx) == Some(old));
+            if same {
+                continue;
+            }
+            if slot.flags & SLOT_FLAG_CONFIG != 0 {
+                config_changed = true;
+            } else {
+                runtime_changed = true;
+            }
+        }
+        for (changed, what) in [(config_changed, 'c'), (runtime_changed, 'r')] {
+            if !changed {
+                continue;
+            }
+            let payload = encode_slots_for_what(comp, what);
             let b64 = BASE64.encode(&payload);
             frames.push(
                 json!({
                     "msgType": "e",
                     "compId": comp_id,
-                    "what": "c",
+                    "what": what.to_string(),
                     "compProps": { "propValues": b64 },
                 })
                 .to_string(),
             );
+        }
+        if cached.is_none() || config_changed || runtime_changed {
             cov_cache.insert(comp_id, current_slots);
         }
     }
@@ -1786,6 +1824,42 @@ mod flow_tests {
         let reply = conn.send_json(json!({ "msgType": "s", "replyNum": 1, "compIds": ids }));
         assert_eq!(reply["msgType"], "S");
         assert_eq!(reply["numSubscribed"], ids.len());
+        // The first tick after a subscribe sends the current values; the
+        // tests below look at what follows it.
+        conn.events();
+    }
+
+    #[test]
+    fn a_subscribe_is_followed_by_the_current_values_once() {
+        let mut conn = conn_with_calc();
+        // Values that changed while nobody was subscribed, as after an outage.
+        set_slot(&conn, CALC, C_CFG, 3.0);
+        set_slot(&conn, CALC, C_OUT, 4.0);
+
+        let reply =
+            conn.send_json(json!({ "msgType": "s", "replyNum": 1, "compIds": [CALC, SRC] }));
+        assert_eq!(reply["msgType"], "S");
+
+        let events = conn.events();
+        let of =
+            |id: u16| -> Vec<&JsonValue> { events.iter().filter(|e| e["compId"] == id).collect() };
+        let calc = of(CALC);
+        assert_eq!(calc.len(), 2, "{events:?}");
+        assert_eq!(calc[0]["what"], "c");
+        assert_eq!(calc[1]["what"], "r");
+        assert_eq!(payload(calc[1]), 4.0f32.to_be_bytes());
+        // SRC has no runtime slot: its config values only. No tree event:
+        // the tree snapshot of the subscribe is kept.
+        let src = of(SRC);
+        assert_eq!(src.len(), 1, "{events:?}");
+        assert_eq!(src[0]["what"], "c");
+        // Sent once.
+        assert!(conn.events().is_empty());
+
+        // Subscribing again sends them again: a reconnect is a new session,
+        // but a second subscribe on the same one must not be silent either.
+        conn.send_json(json!({ "msgType": "s", "replyNum": 2, "compIds": [CALC] }));
+        assert_eq!(conn.events().len(), 2);
     }
 
     #[test]
@@ -1912,6 +1986,204 @@ mod flow_tests {
         let reply = conn.send_json(json!({ "msgType": "x", "watchId": "w" }));
         assert_eq!(reply["msgType"], "X");
         conn.send_json(write_msg(DST, S_FLOAT, &2.0f32.to_be_bytes()));
+        assert!(conn.events().is_empty());
+    }
+
+    // ── events: config and runtime slots apart (R-82, S-108) ──
+
+    const CALC: u16 = 202;
+    // Slot indices of the component with a runtime and an action slot.
+    const C_CFG: usize = 1;
+    const C_OUT: usize = 2;
+    const C_SET: usize = 3;
+
+    /// SRC and DST plus CALC: meta, a config float, a runtime float, an action.
+    fn conn_with_calc() -> Conn {
+        use crate::sox::sox_handlers::{SLOT_FLAG_ACTION, SLOT_FLAG_RUNTIME};
+        let conn = Conn::new();
+        let mut calc = comp(CALC, ROOT, "calc");
+        calc.slots.truncate(2);
+        calc.slots.push(VirtualSlot {
+            name: "out".into(),
+            type_id: SoxValueType::Float as u8,
+            flags: SLOT_FLAG_RUNTIME,
+            value: SlotValue::Float(0.0),
+        });
+        calc.slots.push(VirtualSlot {
+            name: "set".into(),
+            type_id: SoxValueType::Float as u8,
+            flags: SLOT_FLAG_ACTION,
+            value: SlotValue::Float(0.0),
+        });
+        conn.state.tree.write().unwrap().add(calc);
+        conn
+    }
+
+    /// Change a slot the way the logic does: in the tree, not over the wire.
+    fn set_slot(conn: &Conn, comp_id: u16, idx: usize, value: f32) {
+        let mut tree = conn.state.tree.write().unwrap();
+        tree.get_mut(comp_id).unwrap().slots[idx].value = SlotValue::Float(value);
+    }
+
+    fn payload(event: &JsonValue) -> Vec<u8> {
+        BASE64
+            .decode(event["compProps"]["propValues"].as_str().unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_runtime_change_gives_one_runtime_event_with_the_runtime_slots_only() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[CALC]);
+        assert!(conn.events().is_empty());
+
+        set_slot(&conn, CALC, C_OUT, 7.0);
+
+        let events = conn.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["msgType"], "e");
+        assert_eq!(events[0]["compId"], CALC);
+        assert_eq!(events[0]["what"], "r");
+        // The runtime payload is the one runtime float, nothing else.
+        assert_eq!(payload(&events[0]), 7.0f32.to_be_bytes());
+        // The change is reported once.
+        assert!(conn.events().is_empty());
+    }
+
+    #[test]
+    fn a_config_change_gives_no_runtime_event() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[CALC]);
+
+        set_slot(&conn, CALC, C_CFG, 3.0);
+
+        let events = conn.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["what"], "c");
+        // meta (int 0) then the config float; the runtime float is not in it.
+        let mut expected = 0i32.to_be_bytes().to_vec();
+        expected.extend_from_slice(&3.0f32.to_be_bytes());
+        assert_eq!(payload(&events[0]), expected);
+    }
+
+    #[test]
+    fn config_and_runtime_changes_give_a_config_event_then_a_runtime_event() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[CALC]);
+
+        set_slot(&conn, CALC, C_CFG, 3.0);
+        set_slot(&conn, CALC, C_OUT, 4.0);
+
+        let events = conn.events();
+        let whats: Vec<&str> = events.iter().map(|e| e["what"].as_str().unwrap()).collect();
+        assert_eq!(whats, ["c", "r"], "{events:?}");
+        assert_eq!(payload(&events[1]), 4.0f32.to_be_bytes());
+        assert!(conn.events().is_empty());
+    }
+
+    #[test]
+    fn an_action_slot_change_gives_no_event() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[CALC]);
+
+        set_slot(&conn, CALC, C_SET, 9.0);
+
+        assert!(conn.events().is_empty());
+        // A later runtime change is still seen.
+        set_slot(&conn, CALC, C_OUT, 1.0);
+        let events = conn.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["what"], "r");
+    }
+
+    #[test]
+    fn a_component_without_runtime_slots_never_gets_a_runtime_event() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[SRC, CALC]);
+
+        conn.send_json(write_msg(SRC, S_FLOAT, &5.0f32.to_be_bytes()));
+        set_slot(&conn, CALC, C_OUT, 2.0);
+
+        let events = conn.events();
+        let of = |id: u16| -> Vec<String> {
+            events
+                .iter()
+                .filter(|e| e["compId"] == id)
+                .map(|e| e["what"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(of(SRC), ["c"], "{events:?}");
+        assert_eq!(of(CALC), ["r"], "{events:?}");
+    }
+
+    #[test]
+    fn a_component_first_seen_without_a_snapshot_gets_both_events() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[CALC]);
+        // No snapshot, as for a component added to the set by another path.
+        conn.cov_cache.clear();
+
+        let events = conn.events();
+        let whats: Vec<&str> = events.iter().map(|e| e["what"].as_str().unwrap()).collect();
+        assert_eq!(whats, ["c", "r"], "{events:?}");
+        assert!(conn.events().is_empty());
+    }
+
+    #[test]
+    fn property_and_operator_slots_travel_in_the_runtime_event() {
+        use crate::sox::sox_handlers::{SLOT_FLAG_OPERATOR, SLOT_FLAG_PROPERTY};
+        let mut conn = conn_with_calc();
+        {
+            // The editor counts every slot that is neither config nor action
+            // as runtime, whatever its other flag bits are.
+            let mut tree = conn.state.tree.write().unwrap();
+            let calc = tree.get_mut(CALC).unwrap();
+            for (name, flags) in [("plain", SLOT_FLAG_PROPERTY), ("oper", SLOT_FLAG_OPERATOR)] {
+                calc.slots.push(VirtualSlot {
+                    name: name.into(),
+                    type_id: SoxValueType::Float as u8,
+                    flags,
+                    value: SlotValue::Float(0.0),
+                });
+            }
+        }
+        subscribe(&mut conn, &[CALC]);
+
+        set_slot(&conn, CALC, 4, 5.0);
+        set_slot(&conn, CALC, 5, 6.0);
+
+        let events = conn.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["what"], "r");
+        // out, plain, oper in slot order; the action slot between them is left out.
+        let mut expected = 0.0f32.to_be_bytes().to_vec();
+        expected.extend_from_slice(&5.0f32.to_be_bytes());
+        expected.extend_from_slice(&6.0f32.to_be_bytes());
+        assert_eq!(payload(&events[0]), expected);
+    }
+
+    #[test]
+    fn a_slot_added_after_the_snapshot_gives_both_events_once() {
+        let mut conn = conn_with_calc();
+        subscribe(&mut conn, &[CALC]);
+
+        conn.state
+            .tree
+            .write()
+            .unwrap()
+            .get_mut(CALC)
+            .unwrap()
+            .slots
+            .push(VirtualSlot {
+                name: "extra".into(),
+                type_id: SoxValueType::Float as u8,
+                flags: SLOT_FLAG_CONFIG,
+                value: SlotValue::Float(0.0),
+            });
+
+        let events = conn.events();
+        let whats: Vec<&str> = events.iter().map(|e| e["what"].as_str().unwrap()).collect();
+        assert_eq!(whats, ["c", "r"], "{events:?}");
         assert!(conn.events().is_empty());
     }
 }
