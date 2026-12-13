@@ -157,13 +157,19 @@ impl LinuxGpio {
             })?;
         let val = if value { "1" } else { "0" };
 
-        sysfs::write_cached(&mut pin.value_write_fd, &path, val).map_err(|e| {
-            HalError::DeviceError {
+        let written = sysfs::write_cached(&mut pin.value_write_fd, &path, val);
+        if let Err(e) = written {
+            // The cached descriptor may point at a pin that is gone (it was
+            // unexported under us). Forget the pin, so the next write checks
+            // the directory, exports if needed and opens the file again.
+            self.pins.remove(&address);
+            return Err(HalError::DeviceError {
                 device: 0,
                 address,
                 message: format!("gpio write failed: {}", e),
-            }
-        })
+            });
+        }
+        Ok(())
     }
 
     /// Export a GPIO pin and set its direction.
@@ -181,17 +187,22 @@ impl LinuxGpio {
         let export_path = self.sysfs_root.join("export");
         let addr_str = address.to_string();
 
-        // Export the pin (may fail if already exported by another process)
-        if let Err(e) = sysfs::write(&export_path, &addr_str) {
-            // Check if the pin directory already exists (exported externally)
-            if !self.pin_dir(address).exists() {
-                return Err(HalError::DeviceError {
-                    device: 0,
-                    address,
-                    message: format!("gpio export failed: {}", e),
-                });
+        // A pin that is already exported (by the device tree, by a boot
+        // script or by an earlier attempt of ours) is left alone. On the
+        // BeagleBone kernel (4.9) writing its number to `export` again
+        // fails with EPERM and *removes* the pin from sysfs, so every other
+        // write lost the pin (R-80).
+        if !self.pin_dir(address).exists() {
+            if let Err(e) = sysfs::write(&export_path, &addr_str) {
+                // Exported by someone else between the check and the write.
+                if !self.pin_dir(address).exists() {
+                    return Err(HalError::DeviceError {
+                        device: 0,
+                        address,
+                        message: format!("gpio export failed: {}", e),
+                    });
+                }
             }
-            // Pin already exported — proceed to set direction
         }
 
         // Set direction
@@ -302,7 +313,7 @@ mod tests {
     fn test_export_creates_direction() {
         let dir = TempDir::new().unwrap();
         let root = create_mock_gpio_root(&dir);
-        // Pre-create the pin directory (simulating kernel creating it after export)
+        // The pin is already exported (device tree, boot script).
         create_mock_pin(&root, 47, "", "0");
 
         let mut gpio = LinuxGpio::with_sysfs_root(root.clone());
@@ -311,10 +322,77 @@ mod tests {
         // Verify direction was set to "out"
         let direction = fs::read_to_string(root.join("gpio47/direction")).unwrap();
         assert_eq!(direction, "out");
+    }
 
-        // Verify export file was written
-        let export_content = fs::read_to_string(root.join("export")).unwrap();
-        assert_eq!(export_content, "47");
+    /// R-80: on the BeagleBone kernel, writing the number of an exported pin
+    /// to `export` removes the pin. An exported pin is never exported again.
+    #[test]
+    fn an_exported_pin_is_not_written_to_the_export_file() {
+        let dir = TempDir::new().unwrap();
+        let root = create_mock_gpio_root(&dir);
+        create_mock_pin(&root, 68, "in", "0");
+
+        let mut gpio = LinuxGpio::with_sysfs_root(root.clone());
+        gpio.write(68, true).unwrap();
+
+        assert_eq!(fs::read_to_string(root.join("export")).unwrap(), "");
+        assert_eq!(
+            fs::read_to_string(root.join("gpio68/direction")).unwrap(),
+            "out"
+        );
+        assert_eq!(fs::read_to_string(root.join("gpio68/value")).unwrap(), "1");
+    }
+
+    /// A write that fails forgets the pin, so the next write does not reuse
+    /// a descriptor of a pin that was unexported under us.
+    #[test]
+    fn a_failed_value_write_forgets_the_pin() {
+        let dir = TempDir::new().unwrap();
+        let root = create_mock_gpio_root(&dir);
+        create_mock_pin(&root, 68, "in", "0");
+
+        let mut gpio = LinuxGpio::with_sysfs_root(root.clone());
+        gpio.write(68, true).unwrap();
+        assert!(gpio.pins.contains_key(&68));
+
+        // The pin disappears; the value path is now a directory, so opening
+        // or writing it fails whatever the platform does with the old handle.
+        gpio.pins.get_mut(&68).unwrap().value_write_fd = None;
+        fs::remove_file(root.join("gpio68/value")).unwrap();
+        fs::create_dir(root.join("gpio68/value")).unwrap();
+        gpio.write(68, false).unwrap_err();
+        assert!(!gpio.pins.contains_key(&68));
+
+        // Back again: the next write goes through from the start.
+        fs::remove_dir(root.join("gpio68/value")).unwrap();
+        fs::write(root.join("gpio68/value"), "0").unwrap();
+        gpio.write(68, true).unwrap();
+        assert_eq!(fs::read_to_string(root.join("gpio68/value")).unwrap(), "1");
+    }
+
+    /// A pin that is not exported yet is exported; here no kernel creates the
+    /// pin directory, so the direction write fails and the pin is not
+    /// tracked. The next write starts over and finds the directory.
+    #[test]
+    fn a_missing_pin_is_exported_and_a_failed_direction_leaves_it_untracked() {
+        let dir = TempDir::new().unwrap();
+        let root = create_mock_gpio_root(&dir);
+
+        let mut gpio = LinuxGpio::with_sysfs_root(root.clone());
+        let err = gpio.write(68, true).unwrap_err();
+        assert!(
+            err.to_string().contains("gpio set direction failed"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(root.join("export")).unwrap(), "68");
+
+        // The kernel (and udev) have caught up: the retry succeeds and does
+        // not touch `export` again.
+        fs::write(root.join("export"), "").unwrap();
+        create_mock_pin(&root, 68, "in", "0");
+        gpio.write(68, true).unwrap();
+        assert_eq!(fs::read_to_string(root.join("export")).unwrap(), "");
+        assert_eq!(fs::read_to_string(root.join("gpio68/value")).unwrap(), "1");
     }
 
     #[test]

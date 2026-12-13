@@ -150,6 +150,36 @@ pub fn handle_engine_cmd<H: HalRead + HalWrite + HalDiagnostics>(
                 let _ = reply.send(result);
             }
         }
+        EngineCmd::ReleaseLevelIfWriter {
+            channel,
+            level,
+            who,
+            reply,
+        } => {
+            let result = if ctx.config.read_only {
+                Err("server is in read-only validation mode".to_string())
+            } else {
+                match engine.get_write_levels(channel) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(array) => {
+                        let held = array
+                            .and_then(|array| {
+                                array.levels().get(usize::from(level).checked_sub(1)?)
+                            })
+                            .is_some_and(|slot| slot.value.is_some() && slot.who == who);
+                        if held {
+                            engine
+                                .channel_write_level(channel, level, None, &who, 0.0)
+                                .map(|_| true)
+                                .map_err(|e| e.to_string())
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                }
+            };
+            let _ = reply.send(result);
+        }
         EngineCmd::GetWriteLevels { channel, reply } => {
             use sandstar_ipc::types::WriteLevelInfo;
             let result = match engine.get_write_levels(channel) {
@@ -876,6 +906,112 @@ mod tests {
         // Level 8 is index 7
         assert_eq!(levels[7].val, Some(72.0));
         assert_eq!(levels[7].who, "test-user");
+    }
+
+    /// `make_engine` and the virtual output 2001.
+    fn engine_with_output() -> Engine<MockHal> {
+        let mut engine = make_engine();
+        let _ = engine.channels.add(Channel::new(
+            2001,
+            ChannelType::VirtualAnalog,
+            ChannelDirection::Out,
+            0,
+            2001,
+            false,
+            ValueConv::default(),
+            "vao1",
+        ));
+        engine
+    }
+
+    /// R-81: a level is released only by the writer that holds it.
+    #[test]
+    fn a_level_is_released_only_for_the_writer_that_holds_it() {
+        let mut engine = engine_with_output();
+        let config = make_config();
+        let history = HistoryStore::new(100);
+        let mut watches = HashMap::new();
+        let mut counter = 0u64;
+
+        let mut release = |engine: &mut Engine<MockHal>, channel: u32, level: u8, who: &str| {
+            let mut ctx = make_ctx(&config, &mut watches, &mut counter, &history);
+            let (reply, rx) = oneshot::channel();
+            handle_engine_cmd(
+                EngineCmd::ReleaseLevelIfWriter {
+                    channel,
+                    level,
+                    who: who.into(),
+                    reply,
+                },
+                engine,
+                &mut ctx,
+            );
+            rx.blocking_recv().unwrap()
+        };
+        let level_17 = |engine: &Engine<MockHal>| {
+            engine
+                .get_write_levels(2001)
+                .unwrap()
+                .and_then(|array| array.levels().get(16).map(|slot| slot.value))
+                .flatten()
+        };
+
+        // Nothing written yet, and a level that does not exist.
+        assert_eq!(release(&mut engine, 2001, 17, "sox-logic"), Ok(false));
+        assert_eq!(release(&mut engine, 2001, 0, "sox-logic"), Ok(false));
+        assert_eq!(release(&mut engine, 2001, 18, "sox-logic"), Ok(false));
+        assert!(release(&mut engine, 999_999, 17, "sox-logic").is_err());
+
+        engine
+            .channel_write_level(2001, 17, Some(1.0), "sox-logic", 0.0)
+            .unwrap();
+        assert_eq!(release(&mut engine, 2001, 17, "someone"), Ok(false));
+        // With an array there: levels that do not exist, and a level
+        // that holds nothing.
+        assert_eq!(release(&mut engine, 2001, 0, "sox-logic"), Ok(false));
+        assert_eq!(release(&mut engine, 2001, 18, "sox-logic"), Ok(false));
+        assert_eq!(release(&mut engine, 2001, 255, "sox-logic"), Ok(false));
+        assert_eq!(release(&mut engine, 2001, 16, "sox-logic"), Ok(false));
+        assert_eq!(level_17(&engine), Some(1.0));
+        assert_eq!(release(&mut engine, 2001, 17, "sox-logic"), Ok(true));
+        assert_eq!(level_17(&engine), None);
+        assert_eq!(release(&mut engine, 2001, 17, "sox-logic"), Ok(false));
+    }
+
+    #[test]
+    fn a_release_is_refused_in_read_only_mode() {
+        let mut engine = engine_with_output();
+        engine
+            .channel_write_level(2001, 17, Some(1.0), "sox-logic", 0.0)
+            .unwrap();
+        let mut config = make_config();
+        config.read_only = true;
+        let history = HistoryStore::new(100);
+        let mut watches = HashMap::new();
+        let mut counter = 0u64;
+        let mut ctx = make_ctx(&config, &mut watches, &mut counter, &history);
+        let (reply, rx) = oneshot::channel();
+        handle_engine_cmd(
+            EngineCmd::ReleaseLevelIfWriter {
+                channel: 2001,
+                level: 17,
+                who: "sox-logic".into(),
+                reply,
+            },
+            &mut engine,
+            &mut ctx,
+        );
+        assert!(rx
+            .blocking_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("read-only"));
+        let held = engine
+            .get_write_levels(2001)
+            .unwrap()
+            .and_then(|array| array.levels().get(16).map(|slot| slot.value))
+            .flatten();
+        assert_eq!(held, Some(1.0), "nothing is cleared");
     }
 
     #[test]

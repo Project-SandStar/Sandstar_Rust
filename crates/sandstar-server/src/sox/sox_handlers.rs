@@ -280,6 +280,15 @@ pub struct ComponentTree {
     /// because an input they rest on has had no reading yet. Kept only to
     /// log each once (R-65).
     frozen_comps: HashSet<u16>,
+    /// Ramp and UpDn components that did not step at the last pass because
+    /// a slot they compute from is not a number. Kept only to log each
+    /// once (R-74).
+    nonfinite_comps: HashSet<u16>,
+    /// Output channels a bridge has handed a value to since this start, so
+    /// level 17 there may be held as "sox-logic". When nothing in the tree
+    /// feeds such a channel any more (its bridge was deleted or renamed)
+    /// the level is released (R-81).
+    owned_levels: HashSet<u32>,
     /// The time the timed components see; `None` is the system's
     /// monotonic clock. Set only by tests.
     clock_override: Option<std::time::Instant>,
@@ -481,6 +490,8 @@ impl ComponentTree {
             refused_links: HashSet::new(),
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
+            nonfinite_comps: HashSet::new(),
+            owned_levels: HashSet::new(),
             clock_override: None,
             channel_write_queue: None,
             name_to_comp: HashMap::new(),
@@ -516,6 +527,8 @@ impl ComponentTree {
             refused_links: HashSet::new(),
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
+            nonfinite_comps: HashSet::new(),
+            owned_levels: HashSet::new(),
             clock_override: None,
             channel_write_queue: None,
             manifest_db,
@@ -605,6 +618,7 @@ impl ComponentTree {
         self.slot_settle.retain(|(id, _), _| *id != comp_id);
         self.tainted_slots.retain(|(id, _), _| *id != comp_id);
         self.frozen_comps.remove(&comp_id);
+        self.nonfinite_comps.remove(&comp_id);
         self.component_state.remove(&comp_id);
         Some(comp)
     }
@@ -681,6 +695,7 @@ impl ComponentTree {
             self.slot_settle.retain(|(held, _), _| held != id);
             self.tainted_slots.retain(|(held, _), _| held != id);
             self.frozen_comps.remove(id);
+            self.nonfinite_comps.remove(id);
         }
         for peer in peers {
             if let Some(comp) = self.components.get_mut(&peer) {
@@ -2348,6 +2363,10 @@ impl ComponentTree {
         // Phase 2: compute outputs
         // state_update: optional new ComponentState to write back after computation
         let mut updates: ComponentUpdates = Vec::new();
+        // Ramp and UpDn components that cannot step at this pass (with the
+        // slot that is not a number), and those that can.
+        let mut stalled: Vec<(u16, &'static str)> = Vec::new();
+        let mut stepping: Vec<u16> = Vec::new();
         for (comp_id, _kit_id, type_id) in &evaluations {
             if let Some(comp) = self.components.get(comp_id) {
                 let mut slot_updates: Vec<(usize, SlotValue)> = Vec::new();
@@ -2714,7 +2733,8 @@ impl ComponentTree {
                         let mut new_out = current_out;
                         // Detect rising edge: prev=false, current=true
                         if input && !st.prev_bool {
-                            new_out += 1;
+                            // A counter at the top of its range stays there.
+                            new_out = new_out.saturating_add(1);
                             if preset > 0 && new_out >= preset {
                                 new_out = 0;
                             }
@@ -2741,18 +2761,35 @@ impl ComponentTree {
                         if st.direction == 0 {
                             st.direction = 1; // start going up
                         }
-                        let mut new_out = current_out;
-                        for _ in 0..steps_due(&mut st, now, *comp_id) {
-                            new_out += step * st.direction as f32;
-                            if new_out >= max_val {
-                                new_out = max_val;
-                                st.direction = -1;
-                            } else if new_out <= min_val {
-                                new_out = min_val;
-                                st.direction = 1;
+                        // The clock moves on either way: the time a ramp
+                        // cannot step is not owed as steps afterwards.
+                        let steps = steps_due(&mut st, now, *comp_id);
+                        // A slot that is not a number (a float NaN is a
+                        // Sedona null, and a user can write one) would
+                        // leave `out` at NaN for good. The ramp holds
+                        // what it has instead (R-74).
+                        if let Some(slot) = first_non_finite(&[
+                            ("out", current_out),
+                            ("min", min_val),
+                            ("max", max_val),
+                            ("step", step),
+                        ]) {
+                            stalled.push((*comp_id, slot));
+                        } else {
+                            stepping.push(*comp_id);
+                            let mut new_out = current_out;
+                            for _ in 0..steps {
+                                new_out += step * st.direction as f32;
+                                if new_out >= max_val {
+                                    new_out = max_val;
+                                    st.direction = -1;
+                                } else if new_out <= min_val {
+                                    new_out = min_val;
+                                    st.direction = 1;
+                                }
                             }
+                            slot_updates.push((1, SlotValue::Float(new_out)));
                         }
-                        slot_updates.push((1, SlotValue::Float(new_out)));
                         state_update = Some(st);
                     }
 
@@ -2808,21 +2845,34 @@ impl ComponentTree {
                             .get(comp_id)
                             .cloned()
                             .unwrap_or_default();
-                        for _ in 0..steps_due(&mut st, now, *comp_id) {
-                            if up {
-                                out += step;
-                                if out > max_val {
-                                    out = max_val;
+                        let steps = steps_due(&mut st, now, *comp_id);
+                        // As for Ramp: no step from a slot that is not a
+                        // number (R-74).
+                        if let Some(slot) = first_non_finite(&[
+                            ("out", out),
+                            ("step", step),
+                            ("min", min_val),
+                            ("max", max_val),
+                        ]) {
+                            stalled.push((*comp_id, slot));
+                        } else {
+                            stepping.push(*comp_id);
+                            for _ in 0..steps {
+                                if up {
+                                    out += step;
+                                    if out > max_val {
+                                        out = max_val;
+                                    }
+                                }
+                                if dn {
+                                    out -= step;
+                                    if out < min_val {
+                                        out = min_val;
+                                    }
                                 }
                             }
-                            if dn {
-                                out -= step;
-                                if out < min_val {
-                                    out = min_val;
-                                }
-                            }
+                            slot_updates.push((1, SlotValue::Float(out)));
                         }
-                        slot_updates.push((1, SlotValue::Float(out)));
                         state_update = Some(st);
                     }
 
@@ -2831,6 +2881,21 @@ impl ComponentTree {
                 if !slot_updates.is_empty() || state_update.is_some() {
                     updates.push((*comp_id, slot_updates, state_update));
                 }
+            }
+        }
+
+        for (comp_id, slot) in stalled {
+            if self.nonfinite_comps.insert(comp_id) {
+                tracing::warn!(
+                    comp_id,
+                    slot,
+                    "SOX: timed component does not step: a slot it computes from is not a number; it steps again when the slot is written"
+                );
+            }
+        }
+        for comp_id in stepping {
+            if self.nonfinite_comps.remove(&comp_id) {
+                tracing::info!(comp_id, "SOX: timed component steps again");
             }
         }
 
@@ -2986,6 +3051,10 @@ impl ComponentTree {
                         withheld_now.insert((comp_id, cid));
                         continue;
                     }
+                    // From here on the channel may hold a bridge's value.
+                    if let Ok(channel) = u32::try_from(channel_id) {
+                        self.owned_levels.insert(channel);
+                    }
                     if let Some(comp) = self.components.get_mut(&cid) {
                         if let Some(out_slot) = comp.slots.get_mut(6) {
                             if out_slot.value != value {
@@ -3134,6 +3203,70 @@ impl ComponentTree {
         usable_channel_value(ch)
     }
 
+    /// Whether a link carries a value into the `out` slot of the channel's
+    /// component.
+    fn channel_out_is_linked(&self, channel: u32) -> bool {
+        let Some(&cid) = self.channel_comp_by_id.get(&channel) else {
+            return false;
+        };
+        self.components
+            .values()
+            .any(|c| c.links.iter().any(|l| l.to_comp == cid && l.to_slot == 6))
+    }
+
+    /// Release level 17 of the output channels a bridge wrote that nothing
+    /// in the tree feeds any more: no `ch<N>` output bridge for the channel
+    /// (whether it carries or not) and no link into its `out`. Without
+    /// this the level stays, with the last value of a component that is
+    /// gone, until the next start (R-81).
+    ///
+    /// Decided when it is sent, not earlier: a bridge or a link that is
+    /// back by then keeps the level. A channel that is not an output in
+    /// the last refresh is left for later. Nothing goes while the engine
+    /// does not answer the refresh (R-69). A release the queue does not
+    /// take, or the engine did not answer, is due again at the next pass.
+    /// Returns the number queued.
+    pub fn forward_channel_releases(&mut self, queue: &super::write_queue::SoxWriteQueue) -> usize {
+        if self.channels_stale {
+            return 0;
+        }
+        self.owned_levels.extend(queue.take_lost_releases());
+        if self.owned_levels.is_empty() {
+            return 0;
+        }
+        let bridged: HashSet<i32> = self
+            .components
+            .values()
+            .filter_map(|comp| match self.channel_bridge_of(comp) {
+                Some(ChannelBridge::Out { channel, .. }) => Some(channel),
+                _ => None,
+            })
+            .collect();
+        let mut due: Vec<u32> = self
+            .owned_levels
+            .iter()
+            .copied()
+            .filter(|channel| {
+                i32::try_from(*channel)
+                    .is_ok_and(|id| self.output_channel_ids.contains(&id) && !bridged.contains(&id))
+                    && !self.channel_out_is_linked(*channel)
+            })
+            .collect();
+        due.sort_unstable();
+        let mut queued = 0;
+        for channel in due {
+            if queue.submit_release(channel, 17, "sox-logic") {
+                self.owned_levels.remove(&channel);
+                tracing::info!(
+                    channel,
+                    "SOX: nothing feeds the channel any more; the level its bridge wrote is to be released"
+                );
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// Give the tree the queue that takes channel writes to the engine.
     pub fn set_channel_write_queue(&mut self, queue: super::write_queue::SoxWriteQueue) {
         self.channel_write_queue = Some(queue);
@@ -3153,14 +3286,15 @@ impl ComponentTree {
         let mut changed = self.execute_links();
         changed.extend(self.execute_components());
         let writes = self.collect_channel_writes(&changed);
-        let Some(queue) = &self.channel_write_queue else {
+        let Some(queue) = self.channel_write_queue.clone() else {
             return 0;
         };
+        self.forward_channel_releases(&queue);
         let mut queued = 0;
         for (channel_id, value) in writes {
             if queue.submit(super::write_queue::WriteJob {
                 channel: channel_id,
-                value,
+                value: Some(value),
                 level: 17,
                 who: "sox-logic",
             }) {
@@ -3453,6 +3587,14 @@ fn channel_slots(ch: &ChannelInfo) -> Vec<VirtualSlot> {
 /// than a chain of links takes to settle after a start, so a healthy
 /// start logs nothing.
 const WITHHELD_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The name of the first value that is not a number, if there is one.
+fn first_non_finite(values: &[(&'static str, f32)]) -> Option<&'static str> {
+    values
+        .iter()
+        .find(|(_, value)| !value.is_finite())
+        .map(|(name, _)| *name)
+}
 
 /// The most steps a timed component takes in one pass, an hour's worth.
 /// A longer gap (the SOX loop did not run) is cut to this.
@@ -7733,8 +7875,11 @@ pub fn handle_reorder(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse
 /// and update the component's "out" slot value in the tree.
 fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     let mut reader = SoxReader::new(&req.payload);
-    let comp_id = reader.read_u16().unwrap_or(0);
-    let slot_id = reader.read_u8().unwrap_or(0);
+    // A request too short to name a component and a slot is refused: read
+    // as component 0, slot 0 it would be run on the app component (R-74).
+    let (Some(comp_id), Some(slot_id)) = (reader.read_u16(), reader.read_u8()) else {
+        return error_msg(req.cmd, req.req_id, "invoke: short request");
+    };
 
     // Look up the action slot name and the "out" (or "in") slot type
     let (action_name, target_slot, target_type) = {
@@ -7780,7 +7925,12 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         "save" | "hibernate" => {
             // Save/Hibernate: explicitly persist all user components to disk
             tracing::info!(action = %action_name, "SOX: saving user components");
-            let _ = tree.save_user_components();
+            // A save that fails is said to the client and the log: the
+            // user would otherwise take the components for saved (R-74).
+            if let Err(e) = tree.save_user_components() {
+                tracing::error!(action = %action_name, error = %e, "SOX: saving user components failed");
+                return error_msg(req.cmd, req.req_id, "save failed");
+            }
             None // no slot value change
         }
         _ => {
@@ -11482,13 +11632,180 @@ mod tests {
         assert_eq!(tree.component_state[&220].counter, 1);
         unfed_true(&mut tree);
         for _ in 0..20 {
+            // Two seconds go by while it waits, none before it runs again.
             assert!(tree.add_link(200, 1, 220, 2));
+            tree.advance_clock_for_test(std::time::Duration::from_secs(2));
             pass(&mut tree);
+            assert!(tree.frozen_comps.contains(&220));
             assert!(tree.remove_link(200, 1, 220, 2));
             tree.note_user_write(220, 2);
             pass(&mut tree);
+            assert!(!tree.frozen_comps.contains(&220));
         }
-        assert!(tree.component_state[&220].counter <= 1);
+        // Not 41 (the waits counted) and not 21 (a step at every turn).
+        assert_eq!(tree.component_state[&220].counter, 1);
+    }
+
+    // ---- R-74: slots that are not a number, a full counter ----
+
+    const NOT_NUMBERS: [f32; 3] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+    #[test]
+    fn a_ramp_does_not_step_from_a_slot_that_is_not_a_number() {
+        // Ramp slots: out=1, min=2, max=3, step=4.
+        for slot in [2usize, 3, 4] {
+            for bad in NOT_NUMBERS {
+                let mut tree = timed_tree();
+                tree.get_mut(201).unwrap().slots[slot].value = SlotValue::Float(bad);
+                after_ms(&mut tree, 3_000);
+                assert_eq!(float_out(&tree, 201), 1.0, "slot {slot} {bad}");
+                assert!(tree.nonfinite_comps.contains(&201), "slot {slot} {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_updn_does_not_step_from_a_slot_that_is_not_a_number() {
+        // UpDn slots: out=1, up=2, dn=3, step=4, min=5, max=6.
+        for slot in [4usize, 5, 6] {
+            for bad in NOT_NUMBERS {
+                let mut tree = timed_tree();
+                tree.get_mut(202).unwrap().slots[slot].value = SlotValue::Float(bad);
+                after_ms(&mut tree, 3_000);
+                assert_eq!(float_out(&tree, 202), 5.0, "slot {slot} {bad}");
+                assert!(tree.nonfinite_comps.contains(&202), "slot {slot} {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_timed_component_steps_again_when_the_slot_is_a_number_again() {
+        let mut tree = timed_tree();
+        tree.get_mut(201).unwrap().slots[4].value = SlotValue::Float(f32::NAN);
+        tree.get_mut(202).unwrap().slots[4].value = SlotValue::Float(f32::NAN);
+        after_ms(&mut tree, 60_000);
+        tree.get_mut(201).unwrap().slots[4].value = SlotValue::Float(1.0);
+        tree.get_mut(202).unwrap().slots[4].value = SlotValue::Float(1.0);
+        // The minute it could not step is not owed: one second, one step.
+        after_ms(&mut tree, 1_000);
+        assert_eq!(float_out(&tree, 201), 2.0);
+        assert_eq!(float_out(&tree, 202), 6.0);
+        assert!(tree.nonfinite_comps.is_empty());
+    }
+
+    #[test]
+    fn an_output_written_as_not_a_number_is_left_as_written() {
+        // A float NaN is a Sedona null: the write is kept, the component
+        // waits for a number.
+        let mut tree = timed_tree();
+        tree.get_mut(201).unwrap().slots[1].value = SlotValue::Float(f32::NAN);
+        tree.get_mut(202).unwrap().slots[1].value = SlotValue::Float(f32::NAN);
+        after_ms(&mut tree, 3_000);
+        assert!(float_out(&tree, 201).is_nan());
+        assert!(float_out(&tree, 202).is_nan());
+        assert!(tree.nonfinite_comps.contains(&201));
+        assert!(tree.nonfinite_comps.contains(&202));
+        tree.get_mut(201).unwrap().slots[1].value = SlotValue::Float(3.0);
+        tree.get_mut(202).unwrap().slots[1].value = SlotValue::Float(3.0);
+        after_ms(&mut tree, 1_000);
+        assert_eq!(float_out(&tree, 201), 4.0);
+        assert_eq!(float_out(&tree, 202), 4.0);
+        assert!(tree.nonfinite_comps.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_component_is_not_kept_as_one_that_cannot_step() {
+        let mut tree = timed_tree();
+        tree.get_mut(201).unwrap().slots[4].value = SlotValue::Float(f32::NAN);
+        after_ms(&mut tree, 1_000);
+        assert!(tree.nonfinite_comps.contains(&201));
+        tree.remove(201);
+        assert!(!tree.nonfinite_comps.contains(&201));
+        // Deleted with what is below it, too.
+        tree.get_mut(202).unwrap().slots[4].value = SlotValue::Float(f32::NAN);
+        after_ms(&mut tree, 1_000);
+        assert!(tree.nonfinite_comps.contains(&202));
+        assert!(tree.remove_subtree(202).is_some());
+        assert!(tree.nonfinite_comps.is_empty());
+    }
+
+    #[test]
+    fn a_counter_at_the_top_of_its_range_stays_there() {
+        let mut tree = ComponentTree::new();
+        tree.add(make_count(210, true, 0));
+        tree.get_mut(210).unwrap().slots[1].value = SlotValue::Int(i32::MAX);
+        tick(&mut tree);
+        assert_eq!(
+            tree.get(210).unwrap().slots[1].value,
+            SlotValue::Int(i32::MAX)
+        );
+    }
+
+    #[test]
+    fn an_invoke_too_short_to_name_a_slot_is_refused() {
+        let mut tree = ComponentTree::new();
+        for payload in [vec![], vec![0u8], vec![0u8, 1]] {
+            let req = SoxRequest {
+                cmd: SoxCmd::Invoke,
+                req_id: 7,
+                payload,
+            };
+            let resp = handle_invoke(&req, &mut tree);
+            assert_eq!(resp.cmd, b'!');
+        }
+    }
+
+    #[test]
+    fn a_save_that_fails_is_answered_with_an_error() {
+        // The file's parent is a file, so it cannot be written.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut tree = ComponentTree::new();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let id = tree.next_comp_id();
+        tree.add(VirtualComponent {
+            comp_id: id,
+            parent_id: NO_PARENT,
+            name: "saveFails".into(),
+            type_name: "control::ConstFloat".into(),
+            kit_id: 5,
+            type_id: 1,
+            children: Vec::new(),
+            slots: vec![
+                VirtualSlot {
+                    name: "meta".into(),
+                    type_id: 1,
+                    flags: 0,
+                    value: SlotValue::Int(0),
+                },
+                VirtualSlot {
+                    name: "save".into(),
+                    type_id: 4,
+                    flags: SLOT_FLAG_ACTION,
+                    value: SlotValue::Null,
+                },
+            ],
+            links: Vec::new(),
+        });
+        tree.mark_user_added(id);
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(1);
+        let req = SoxRequest {
+            cmd: SoxCmd::Invoke,
+            req_id: 9,
+            payload,
+        };
+        // Skipped when the path comes from the environment, not the tree.
+        if std::env::var("SANDSTAR_SOX_PERSIST_PATH").is_err() {
+            assert_eq!(handle_invoke(&req, &mut tree).cmd, b'!');
+        }
     }
 
     #[test]
@@ -14308,6 +14625,236 @@ mod tests {
 
         tree.update_from_channels(&io_channels("Ok", 5.0));
         assert_eq!(passes(&mut tree, 2), vec![(360, 0.0)]);
+    }
+
+    // ---- R-81: the level of a bridge that is gone ----
+
+    type Jobs = tokio::sync::mpsc::Receiver<crate::sox::write_queue::WriteJob>;
+
+    /// Outputs 360 and 370 (both at 1.0) and sensor 1113.
+    fn two_outputs() -> Vec<ChannelInfo> {
+        let mut channels = io_channels("Ok", 5.0);
+        let mut second = channels[0].clone();
+        second.id = 370;
+        channels.push(second);
+        channels
+    }
+
+    /// Outputs 360 and 370, the bridge 200 ("ch360", 0.0) and a queue of
+    /// `capacity`; the bridge has carried its value, which is queued.
+    fn carried_bridge(capacity: usize) -> (ComponentTree, Jobs) {
+        let mut tree = ComponentTree::from_channels(&two_outputs());
+        let (queue, rx) = crate::sox::write_queue::SoxWriteQueue::for_test(capacity);
+        tree.set_channel_write_queue(queue);
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", 0.0));
+        tree.user_added_ids.insert(200);
+        for _ in 0..6 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(tree.owned_levels.contains(&360));
+        (tree, rx)
+    }
+
+    fn queued(rx: &mut Jobs) -> Vec<(u32, Option<f64>, u8, &'static str)> {
+        let mut jobs = Vec::new();
+        while let Ok(job) = rx.try_recv() {
+            jobs.push((job.channel, job.value, job.level, job.who));
+        }
+        jobs
+    }
+
+    const WRITE_360: (u32, Option<f64>, u8, &str) = (360, Some(0.0), 17, "sox-logic");
+    const RELEASE_360: (u32, Option<f64>, u8, &str) = (360, None, 17, "sox-logic");
+
+    #[test]
+    fn deleting_a_bridge_that_wrote_releases_its_level_once() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        assert_eq!(queued(&mut rx), vec![WRITE_360]);
+        // While the bridge is there nothing is released.
+        tree.execute_dataflow_and_forward();
+        assert!(queued(&mut rx).is_empty());
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        assert!(tree.owned_levels.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_bridge_with_what_is_below_it_releases_its_level() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        assert!(tree.remove_subtree(200).is_some());
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_bridge_that_never_carried_releases_nothing() {
+        // Held from the first pass on: the engine does not answer.
+        let mut tree = ComponentTree::from_channels(&two_outputs());
+        let (queue, mut rx) = crate::sox::write_queue::SoxWriteQueue::for_test(8);
+        tree.set_channel_write_queue(queue);
+        tree.mark_channels_stale();
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", 0.0));
+        tree.user_added_ids.insert(200);
+        tree.execute_dataflow_and_forward();
+        tree.remove(200);
+        tree.update_from_channels(&two_outputs());
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_bridge_renamed_to_a_plain_name_releases_its_level() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        assert!(tree.rename(200, "plain".into()));
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_bridge_renamed_to_another_output_releases_the_one_it_left() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        assert!(tree.rename(200, "ch370".into()));
+        let mut jobs = Vec::new();
+        for _ in 0..6 {
+            tree.execute_dataflow_and_forward();
+            jobs.extend(queued(&mut rx));
+        }
+        assert!(jobs.contains(&RELEASE_360), "{jobs:?}");
+        assert!(
+            jobs.contains(&(370, Some(0.0), 17, "sox-logic")),
+            "{jobs:?}"
+        );
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+    }
+
+    #[test]
+    fn a_level_another_bridge_still_feeds_is_released_when_that_one_goes_too() {
+        // The second bridge never carries (its value is not a number), but
+        // while it is there the channel is not left without a source.
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        tree.add(make_source_comp(201, NO_PARENT, "ch_360", f32::NAN));
+        tree.user_added_ids.insert(201);
+        tree.remove(200);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        tree.remove(201);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_level_a_link_feeds_is_not_released() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        let dst = tree.channel_comps()[&360];
+        tree.add(make_source_comp(201, NO_PARENT, "plain", 0.0));
+        tree.user_added_ids.insert(201);
+        assert!(tree.add_link(201, 1, dst, 6));
+        tree.remove(200);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(!queued(&mut rx).contains(&RELEASE_360));
+        assert!(tree.owned_levels.contains(&360));
+        // The link goes: now nothing feeds the channel.
+        assert!(tree.remove_link(201, 1, dst, 6));
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_release_waits_while_the_engine_does_not_answer() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        tree.mark_channels_stale();
+        tree.remove(200);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        tree.update_from_channels(&two_outputs());
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_bridge_that_is_back_before_the_release_went_keeps_its_level() {
+        // Back while the engine does not answer, and with a value it
+        // cannot carry: the level is still its own.
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        tree.mark_channels_stale();
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        tree.add(make_source_comp(200, NO_PARENT, "ch360", f32::NAN));
+        tree.user_added_ids.insert(200);
+        tree.update_from_channels(&two_outputs());
+        for _ in 0..6 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(queued(&mut rx).is_empty());
+        assert!(tree.owned_levels.contains(&360));
+    }
+
+    #[test]
+    fn a_channel_missing_from_one_refresh_keeps_its_level() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        queued(&mut rx);
+        // 360 is not in this refresh: the bridge is not an output bridge
+        // for the moment.
+        let mut without = two_outputs();
+        without.remove(0);
+        tree.update_from_channels(&without);
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        tree.update_from_channels(&two_outputs());
+        for _ in 0..3 {
+            tree.execute_dataflow_and_forward();
+        }
+        assert!(!queued(&mut rx).contains(&RELEASE_360));
+        assert!(tree.owned_levels.contains(&360));
+    }
+
+    #[test]
+    fn a_release_the_queue_does_not_take_is_tried_again() {
+        // The queue of one still holds the bridge's write.
+        let (mut tree, mut rx) = carried_bridge(1);
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![WRITE_360]);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
+    }
+
+    #[test]
+    fn a_release_the_engine_did_not_answer_is_due_again() {
+        let (mut tree, mut rx) = carried_bridge(8);
+        tree.remove(200);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![WRITE_360, RELEASE_360]);
+        tree.execute_dataflow_and_forward();
+        assert!(queued(&mut rx).is_empty());
+        // What the writer does after an engine timeout.
+        tree.channel_write_queue
+            .as_ref()
+            .unwrap()
+            .note_lost_release_for_test(360);
+        tree.execute_dataflow_and_forward();
+        assert_eq!(queued(&mut rx), vec![RELEASE_360]);
     }
 
     #[test]
