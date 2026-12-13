@@ -9,6 +9,10 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **`/live` did not push runtime slot values** (R-82, S-108). The event loop noticed a changed runtime slot (`Add2.out`, `Tstat.cv`, `WriteFloat.out`) but only sent an `e` / `what:"c"` frame, which carries config slots, so the editor kept showing the value it read when the page was opened. A changed runtime slot now gives an `e` / `what:"r"` frame with the runtime slots; a changed config slot still gives the `c` frame, unchanged in format. A change in an action slot no longer causes a frame. Affected client: the Vue editor, which already decodes `r` events.
+- **`/live` stayed silent after a subscribe until the next change** (R-82, S-108). A subscribe stored a snapshot of the current values, so a client that subscribed again after a reconnect and did not read the components kept the values from before the outage. The first tick after a subscribe now sends the current config and runtime values of the subscribed components once.
+
 ## [2.21.0] — 2026-12-12
 
 ### Fixed
