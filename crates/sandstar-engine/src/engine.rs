@@ -841,6 +841,20 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
         if let Some(v) = value {
             self.check_pwm_level_value(id, v)?;
         }
+        // An input channel can never be written, so the level is refused
+        // before it reaches the array: it used to stay there after the
+        // hardware path refused the write, and `write-levels` then showed a
+        // write that never applied. A release (`None`) is still accepted, so
+        // a level left by an older version can be cleared.
+        if value.is_some() {
+            let ch = self
+                .channels
+                .get(id)
+                .ok_or(EngineError::ChannelNotFound(id))?;
+            if !ch.direction.is_output() && !ch.channel_type.is_virtual() {
+                return Err(EngineError::WriteNotSupported(id));
+            }
+        }
 
         // Lazy-init priority array. The previous state is kept so a write
         // the hardware path rejects is not left in the array as if applied.
@@ -3362,6 +3376,72 @@ mod tests {
                 "{v} was stored in the priority array"
             );
         }
+    }
+
+    #[test]
+    fn write_level_on_an_input_channel_leaves_no_level() {
+        let mut engine = make_engine();
+        engine.channels.add(analog_channel(1100)).unwrap();
+        engine.channels.add(digital_channel(40)).unwrap();
+
+        for id in [1100, 40] {
+            let err = engine
+                .channel_write_level(id, 8, Some(1.0), "test", 0.0)
+                .unwrap_err();
+            assert!(
+                matches!(err, EngineError::WriteNotSupported(c) if c == id),
+                "{id}: got {err:?}"
+            );
+            assert!(
+                engine.get_write_levels(id).unwrap().is_none(),
+                "{id}: the refused write created a priority array"
+            );
+        }
+    }
+
+    #[test]
+    fn release_on_an_input_channel_clears_a_level_left_by_an_older_version() {
+        let mut engine = make_engine();
+        engine.channels.add(analog_channel(1100)).unwrap();
+        // The state an older version left behind: a level stored on an input.
+        let mut left = priority::PriorityArray::default();
+        left.set_level(8, Some(1.0), "old", 0.0);
+        engine.channels.get_mut(1100).unwrap().priority_array = Some(left);
+
+        // A new value is refused and the old level is untouched.
+        assert!(engine
+            .channel_write_level(1100, 8, Some(2.0), "test", 0.0)
+            .is_err());
+        let pa = engine.get_write_levels(1100).unwrap().unwrap();
+        assert_eq!(pa.levels()[7].value, Some(1.0));
+
+        // The release goes through and empties the level.
+        let res = engine
+            .channel_write_level(1100, 8, None, "test", 0.0)
+            .unwrap();
+        assert_eq!(res.effective_value, None);
+        let pa = engine.get_write_levels(1100).unwrap().unwrap();
+        assert!(pa.levels()[7].value.is_none());
+    }
+
+    #[test]
+    fn write_level_on_an_analog_output_still_stores_the_level() {
+        // Pinned on purpose: the hardware path answers WriteNotSupported for
+        // the Analog type, but the level of an output-direction channel stays.
+        let mut engine = make_engine();
+        let mut ch = analog_channel(1200);
+        ch.direction = ChannelDirection::Out;
+        engine.channels.add(ch).unwrap();
+
+        let err = engine
+            .channel_write_level(1200, 8, Some(1.0), "test", 0.0)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::WriteNotSupported(1200)),
+            "{err:?}"
+        );
+        let pa = engine.get_write_levels(1200).unwrap().unwrap();
+        assert_eq!(pa.levels()[7].value, Some(1.0));
     }
 
     #[test]

@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **A refused write to an input channel stayed in the priority array** (S-113). A level write to an input channel was refused with `WriteNotSupported`, but the level was stored first and stayed, so `write-levels` showed a write that never applied. The write is now refused before the array is touched. A release on an input channel is still accepted, so a level left by an older version can be cleared. Output channels are unchanged, including the Analog output type, where a refused write still stores the level.
+
 ## [2.22.0] — 2026-12-13
 
 ### Fixed
