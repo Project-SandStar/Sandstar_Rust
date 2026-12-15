@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.23.0] — 2026-12-16
+
 ### Fixed
 - **An action that did nothing is no longer answered as done** (R-74, S-119). There are three ways to invoke a component action and each answered "done" in cases where nothing had run.
   - Sedona Workbench (binary SOX): `set` without its value, an action on a component or slot that does not exist, and `set` / `setNull` on a component with neither `out` nor `in` are now answered with an error.
