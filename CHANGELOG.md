@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### CI
+- **`cargo audit` runs in CI in warning mode** (R-72, S-116). A new job, `Audit (warning only)`, scans `Cargo.lock` on every push and pull request. An advisory that is not listed in `.cargo/audit.toml` gives a warning annotation and a job summary; the job stays green and is not a required check. The nine advisories that were already known and open (quick-xml 0.37.5; rustls 0.22.4 and rustls-webpki 0.102.8 through rumqttc 0.24) are listed in that file with the reason.
+
 ### Security
 - **Alert config, recipient list and driver `learn` need a credential** (R-76, S-114). `GET /api/alerts/config`, `GET /api/alerts/recipients` and `GET /api/drivers/{id}/learn` answered without a credential: the first two name the SMTP server, the account and the recipient addresses, and `learn` starts a discovery in the driver. With auth configured they now answer `401` without a bearer token or SCRAM session. `GET /api/alerts/active`, `/history`, `/api/drivers` and `/api/drivers/{id}/status` stay public. Nothing changes when no auth is configured. Affected clients: any script that read these three without a token.
 
