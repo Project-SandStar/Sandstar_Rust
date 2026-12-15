@@ -68,6 +68,11 @@ const WRITE_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/alerts/recipients", "{}"),
     ("DELETE", "/api/alerts/recipients/a%40b.c", ""),
     ("POST", "/api/alerts/test", "{}"),
+    // Reads that name a mail server, an account or e-mail addresses, and
+    // the driver discovery (R-76)
+    ("GET", "/api/alerts/config", ""),
+    ("GET", "/api/alerts/recipients", ""),
+    ("GET", "/api/drivers/bacnet-local/learn", ""),
     // Cluster
     ("POST", "/api/cluster/query", "{}"),
 ];
@@ -78,7 +83,8 @@ const READ_ROUTES: &[&str] = &[
     "/api/read?filter=point",
     "/api/drivers",
     "/api/tags",
-    "/api/alerts/config",
+    "/api/alerts/active",
+    "/api/alerts/history",
     "/api/cluster/status",
 ];
 

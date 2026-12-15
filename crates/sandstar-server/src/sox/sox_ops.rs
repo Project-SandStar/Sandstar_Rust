@@ -465,6 +465,33 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
     let slot_name = slot.name.clone();
     let mut written: Option<usize> = None;
     match slot_name.as_str() {
+        // Saved now, and a failure is said: answered as done with nothing
+        // written, the user would take the components for saved (S-119).
+        "save" | "hibernate" => {
+            return match tree.save_user_components() {
+                Ok(()) => SoxResponse::ok(serde_json::json!({ "ok": true })),
+                Err(e) => {
+                    tracing::error!(action = %slot_name, error = %e, "SOX: saving user components failed");
+                    SoxResponse::error("INTERNAL", "save failed")
+                }
+            };
+        }
+        // This operation carries no argument, so there is no value to set.
+        "set" => {
+            return SoxResponse::error("BAD_REQUEST", "set needs a value: write the slot instead");
+        }
+        "setNull" => {
+            let target = crate::sox::sox_handlers::action_target_index(&comp.slots);
+            match target.and_then(|index| comp.slots.get_mut(index)) {
+                Some(slot) => {
+                    slot.value = SlotValue::Null;
+                    written = target;
+                }
+                None => {
+                    return SoxResponse::error("BAD_REQUEST", "component has no slot to set");
+                }
+            }
+        }
         "setTrue" => {
             for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.type_id == SoxValueType::Bool as u8 && slot.flags & SLOT_FLAG_ACTION == 0 {
@@ -1759,5 +1786,100 @@ mod tests {
         ok(f("trio"));
         assert_eq!(err_code(f("xml")), "BAD_REQUEST");
         assert_eq!(err_code(f("")), "BAD_REQUEST");
+    }
+
+    // ── invoke: nothing is answered as done when nothing ran (S-119) ──
+
+    const C: u16 = 12;
+    const C_OUT: usize = 1;
+
+    /// Adds component C: `out` (float) at 1, then the action slots.
+    fn add_action_comp(state: &SoxState, actions: &[&str]) -> Vec<usize> {
+        let mut slots = vec![
+            slot(
+                "meta",
+                SoxValueType::Int,
+                SLOT_FLAG_CONFIG,
+                SlotValue::Int(1),
+            ),
+            slot("out", SoxValueType::Float, 0, SlotValue::Float(42.0)),
+        ];
+        let first = slots.len();
+        for name in actions {
+            slots.push(slot(
+                name,
+                SoxValueType::Void,
+                SLOT_FLAG_ACTION,
+                SlotValue::Null,
+            ));
+        }
+        let mut c = comp(C, ROOT, "compC");
+        c.slots = slots;
+        let mut tree = state.tree.write().unwrap();
+        tree.add(c);
+        tree.mark_user_added(C);
+        (first..first + actions.len()).collect()
+    }
+
+    fn invoke(state: &SoxState, slot_idx: usize) -> SoxResponse {
+        apply(
+            state,
+            SoxOp::Invoke {
+                comp_id: C,
+                slot_idx,
+            },
+        )
+    }
+
+    #[test]
+    fn invoke_set_is_refused_because_the_operation_carries_no_value() {
+        let state = make_state();
+        let idx = add_action_comp(&state, &["set"]);
+        assert_eq!(err_code(invoke(&state, idx[0])), "BAD_REQUEST");
+        assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn invoke_set_null_clears_out() {
+        let state = make_state();
+        let idx = add_action_comp(&state, &["setNull"]);
+        ok(invoke(&state, idx[0]));
+        assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Null);
+    }
+
+    #[test]
+    fn invoke_save_and_hibernate_write_the_file_at_once() {
+        for action in ["save", "hibernate"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sox_components.json");
+            let state = make_state();
+            state
+                .tree
+                .write()
+                .unwrap()
+                .set_persist_path(path.to_str().unwrap().to_string());
+            let idx = add_action_comp(&state, &[action]);
+            assert!(!path.exists());
+            ok(invoke(&state, idx[0]));
+            assert!(path.exists(), "{action}: nothing was written");
+        }
+    }
+
+    #[test]
+    fn invoke_save_that_fails_is_answered_with_an_error() {
+        // The file's parent is a file, so it cannot be written.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let state = make_state();
+        state.tree.write().unwrap().set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let idx = add_action_comp(&state, &["save"]);
+        assert_eq!(err_code(invoke(&state, idx[0])), "INTERNAL");
     }
 }

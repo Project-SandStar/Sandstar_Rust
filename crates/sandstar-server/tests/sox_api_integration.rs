@@ -457,3 +457,135 @@ async fn link_to_a_missing_component_is_rejected() {
     let (s, _) = post(json!({ "fromComp": src, "fromSlot": 0, "toComp": dst, "toSlot": 0 })).await;
     assert_eq!(s, 409, "duplicate keeps its old status");
 }
+
+// ── invoke: nothing is answered as done when nothing ran (S-119) ──
+
+use sandstar_server::sox::sox_handlers::{
+    SlotValue, VirtualComponent, VirtualSlot, NO_PARENT, SLOT_FLAG_ACTION,
+};
+
+const FLOAT: u8 = 6;
+
+/// Boots with one user component: `out` (float 42) at 1, then the actions
+/// `set`, `setNull` and `save`. Returns its id and the shared tree.
+async fn boot_with_actions(persist_path: Option<String>) -> (Ctx, u16, SoxApiState) {
+    let state = fresh_state();
+    let id = {
+        let mut tree = state.tree.write().unwrap();
+        if let Some(path) = persist_path {
+            tree.set_persist_path(path);
+        }
+        let id = tree.next_comp_id();
+        let slot = |name: &str, flags: u8, value: SlotValue| VirtualSlot {
+            name: name.into(),
+            type_id: FLOAT,
+            flags,
+            value,
+        };
+        tree.add(VirtualComponent {
+            comp_id: id,
+            parent_id: NO_PARENT,
+            name: "constF".into(),
+            type_name: "control::ConstFloat".into(),
+            kit_id: 5,
+            type_id: 1,
+            children: Vec::new(),
+            slots: vec![
+                slot("meta", 0, SlotValue::Float(0.0)),
+                slot("out", 0, SlotValue::Float(42.0)),
+                slot("set", SLOT_FLAG_ACTION, SlotValue::Null),
+                slot("setNull", SLOT_FLAG_ACTION, SlotValue::Null),
+                slot("save", SLOT_FLAG_ACTION, SlotValue::Null),
+            ],
+            links: Vec::new(),
+        });
+        tree.mark_user_added(id);
+        id
+    };
+    let (lst, port) = bind_ephemeral().await;
+    tokio::spawn(start(lst, state.clone()));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let ctx = Ctx {
+        host_port: format!("127.0.0.1:{port}"),
+    };
+    (ctx, id, state)
+}
+
+fn slot_of(state: &SoxApiState, id: u16, index: usize) -> SlotValue {
+    state.tree.read().unwrap().get(id).unwrap().slots[index]
+        .value
+        .clone()
+}
+
+#[tokio::test]
+async fn invoke_set_writes_the_value_to_out_and_not_to_the_action_slot() {
+    let (ctx, id, state) = boot_with_actions(None).await;
+    let path = format!("/api/sox/comp/{id}/invoke/set");
+    let (s, b) = http("POST", &ctx.host_port, &path, Some(json!({ "value": 7.5 }))).await;
+    assert_eq!(s, 204, "body={b}");
+    assert_eq!(slot_of(&state, id, 1), SlotValue::Float(7.5));
+    assert_eq!(slot_of(&state, id, 2), SlotValue::Null);
+}
+
+#[tokio::test]
+async fn invoke_set_without_a_usable_value_is_refused_and_sets_nothing() {
+    let (ctx, id, state) = boot_with_actions(None).await;
+    let path = format!("/api/sox/comp/{id}/invoke/set");
+    // No body, a value of the wrong type, a number too large for f32.
+    for body in [
+        None,
+        Some(json!({ "value": "x" })),
+        Some(json!({ "value": 1e300 })),
+    ] {
+        let (s, b) = http("POST", &ctx.host_port, &path, body.clone()).await;
+        assert_eq!(s, 400, "body {body:?}: status={s}, answer={b}");
+        assert_eq!(slot_of(&state, id, 1), SlotValue::Float(42.0), "{body:?}");
+    }
+}
+
+#[tokio::test]
+async fn invoke_set_null_clears_out() {
+    let (ctx, id, state) = boot_with_actions(None).await;
+    let path = format!("/api/sox/comp/{id}/invoke/setNull");
+    let (s, b) = http("POST", &ctx.host_port, &path, None).await;
+    assert_eq!(s, 204, "body={b}");
+    assert_eq!(slot_of(&state, id, 1), SlotValue::Null);
+}
+
+#[tokio::test]
+async fn invoke_save_writes_the_file_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sox_components.json");
+    let (ctx, id, _state) = boot_with_actions(Some(file.to_str().unwrap().to_string())).await;
+    let path = format!("/api/sox/comp/{id}/invoke/save");
+    let (s, b) = http("POST", &ctx.host_port, &path, None).await;
+    assert_eq!(s, 204, "body={b}");
+    assert!(file.exists(), "nothing was written");
+}
+
+#[tokio::test]
+async fn invoke_save_that_fails_is_answered_with_500() {
+    // The file's parent is a file, so it cannot be written.
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let file = blocker.join("sox_components.json");
+    let (ctx, id, _state) = boot_with_actions(Some(file.to_str().unwrap().to_string())).await;
+    let path = format!("/api/sox/comp/{id}/invoke/save");
+    let (s, b) = http("POST", &ctx.host_port, &path, None).await;
+    assert_eq!(s, 500, "body={b}");
+}
+
+#[tokio::test]
+async fn a_slot_named_save_that_is_not_an_action_does_not_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sox_components.json");
+    let (ctx, id, state) = boot_with_actions(Some(file.to_str().unwrap().to_string())).await;
+    state.tree.write().unwrap().get_mut(id).unwrap().slots[4].flags = 0;
+    let path = format!("/api/sox/comp/{id}/invoke/save");
+    let (s, b) = http("POST", &ctx.host_port, &path, Some(json!({ "value": 3.0 }))).await;
+    assert_eq!(s, 204, "body={b}");
+    // Treated as before: the value goes to that slot, nothing is saved now.
+    assert_eq!(slot_of(&state, id, 4), SlotValue::Float(3.0));
+    assert!(!file.exists());
+}

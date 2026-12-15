@@ -514,10 +514,12 @@ pub fn driver_router(
     let public = axum::Router::new()
         .route("/api/drivers", get(list_drivers_async))
         .route("/api/drivers/{id}/status", get(driver_status_async))
-        .route("/api/drivers/{id}/learn", get(driver_learn_async))
         .with_state(handle.clone());
 
     let protected = axum::Router::new()
+        // `learn` starts a discovery in the driver, so it is not a plain
+        // read and needs a credential (R-76).
+        .route("/api/drivers/{id}/learn", get(driver_learn_async))
         .route("/api/drivers", post(create_driver_async))
         .route("/api/drivers/{id}", delete(delete_driver_async))
         .route("/api/drivers/{id}/open", post(open_driver_async))

@@ -9,6 +9,27 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.23.0] — 2026-12-16
+
+### Fixed
+- **An action that did nothing is no longer answered as done** (R-74, S-119). There are three ways to invoke a component action and each answered "done" in cases where nothing had run.
+  - Sedona Workbench (binary SOX): `set` without its value, an action on a component or slot that does not exist, and `set` / `setNull` on a component with neither `out` nor `in` are now answered with an error.
+  - Editor and `/api/rows` (JSON `invoke`): `save` and `hibernate` now write the user components at once and report a failed write (`INTERNAL`); before, they did nothing and the 5 s periodic save was the only one. `setNull` now clears the component's `out` (or `in`). `set` is answered with `BAD_REQUEST`, because this message carries no reliable value; write the slot instead.
+  - REST `POST /api/sox/comp/{id}/invoke/{slot}`: `save` and `hibernate` write at once (500 when the write fails). `set` writes its value to `out` (or `in`); it used to write it into the action slot itself. `set` without a body is 400. `setNull` clears the target.
+  - Unchanged: actions with other names (`restart`, `reset`, …) are still answered as done without running.
+
+### Security
+- **The REST port closes a connection whose request headers do not arrive within 30 s** (R-72, S-118). A client that connected to port 8085 and never finished its request headers, or sent nothing at all, kept the socket open for ever. The listener now gives each request head 30 s. This closes that one variant only: a slow request body, a client that does not read its response and the number of connections are still not limited (open in R-72). The same limit closes a keep-alive connection that has been idle for 30 s; a client opens a new connection for its next request. An upgraded WebSocket (`/live`, `/api/ws`, `/api/rows`) is not affected. The TLS and cluster listeners are unchanged. Affected clients: any client that keeps an idle HTTP connection open for more than 30 s and does not reconnect by itself.
+
+### CI
+- **`cargo audit` runs in CI in warning mode** (R-72, S-116). A new job, `Audit (warning only)`, scans `Cargo.lock` on every push and pull request. An advisory that is not listed in `.cargo/audit.toml` gives a warning annotation and a job summary; the job stays green and is not a required check. The nine advisories that were already known and open (quick-xml 0.37.5; rustls 0.22.4 and rustls-webpki 0.102.8 through rumqttc 0.24) are listed in that file with the reason.
+
+### Security
+- **Alert config, recipient list and driver `learn` need a credential** (R-76, S-114). `GET /api/alerts/config`, `GET /api/alerts/recipients` and `GET /api/drivers/{id}/learn` answered without a credential: the first two name the SMTP server, the account and the recipient addresses, and `learn` starts a discovery in the driver. With auth configured they now answer `401` without a bearer token or SCRAM session. `GET /api/alerts/active`, `/history`, `/api/drivers` and `/api/drivers/{id}/status` stay public. Nothing changes when no auth is configured. Affected clients: any script that read these three without a token.
+
+### Fixed
+- **A refused write to an input channel stayed in the priority array** (S-113). A level write to an input channel was refused with `WriteNotSupported`, but the level was stored first and stayed, so `write-levels` showed a write that never applied. The write is now refused before the array is touched. A release on an input channel is still accepted, so a level left by an older version can be cleared. Output channels are unchanged, including the Analog output type, where a refused write still stores the level.
+
 ## [2.22.0] — 2026-12-13
 
 ### Fixed

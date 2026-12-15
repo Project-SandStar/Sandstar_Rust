@@ -633,9 +633,17 @@ async fn stress_malformed_requests() {
 // C. WebSocket Stress Tests
 // ══════════════════════════════════════════════════════════════
 
+/// The WebSocket connection counter is one atomic for the whole process
+/// (`metrics().ws_active`), and the tests of this file run in parallel in
+/// one process. `stress_ws_max_connections` fills every slot on purpose, so
+/// another test that connected in that window got `503` on the handshake.
+/// Every test that opens `/api/ws` holds this lock for its whole body.
+static WS_SLOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // C11. Rapid subscribe/unsubscribe — toggle 50 times in quick succession
 #[tokio::test]
 async fn stress_ws_rapid_subscribe_unsubscribe() {
+    let _ws_slots = WS_SLOTS.lock().await;
     let server = TestServer::start().await;
 
     let (ws, _) = connect_async(server.ws_url("/api/ws"))
@@ -697,14 +705,15 @@ async fn stress_ws_rapid_subscribe_unsubscribe() {
 // C12. Max WS connections — open connections until rejected, verify limit is enforced
 #[tokio::test]
 async fn stress_ws_max_connections() {
+    let _ws_slots = WS_SLOTS.lock().await;
     let server = TestServer::start().await;
 
     let mut connections = Vec::new();
 
     // Open WS connections until we hit the limit (32 is the MAX_WS_CONNECTIONS).
-    // The WS_ACTIVE counter is a global atomic shared across all tests in the
-    // process, so other concurrent tests may consume some slots. We therefore
-    // open connections until rejected, and just verify that:
+    // The counter is shared by the whole process; `WS_SLOTS` keeps the other
+    // WebSocket tests of this file out while the slots are full. The loop
+    // still opens connections until rejected, and verifies that:
     // (a) at least some connections succeed, and
     // (b) once the limit is hit, additional connections are rejected.
     let mut rejected = false;
@@ -748,6 +757,7 @@ async fn stress_ws_max_connections() {
 // C13. Large payload — subscribe to all channels, verify push works
 #[tokio::test]
 async fn stress_ws_large_payload() {
+    let _ws_slots = WS_SLOTS.lock().await;
     // Create an engine with 50 channels for a larger payload
     let hal = MockHal::new();
     for i in 0u32..50 {

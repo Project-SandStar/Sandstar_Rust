@@ -6,8 +6,8 @@ Sandstar is deployed as a single-binary `.deb` to embedded BeagleBone devices. S
 
 | Version | Supported |
 |---------|-----------|
-| 2.22.x  | ✅ Latest; all security fixes land here |
-| 2.0.x – 2.21.x | ❌ No backports; upgrade to 2.22.x (2.10.0 carries the auth, input-validation and secret-handling fixes; see `CHANGELOG.md`) |
+| 2.23.x  | ✅ Latest; all security fixes land here |
+| 2.0.x – 2.22.x | ❌ No backports; upgrade to 2.23.x (2.10.0 carries the auth, input-validation and secret-handling fixes; see `CHANGELOG.md`) |
 | 1.x     | ❌ End of life (pre-`csrc/` removal) |
 
 ## What counts as a security issue
@@ -59,5 +59,5 @@ See `README.md` §"Security" for the full list of middleware in force.
 ## What's not in scope
 
 - Physical security of the BeagleBone (local serial console, bootloader tampering).
-- Supply-chain security of the build host itself (`cargo audit` is run by hand before a release, not in CI; the last run and what it left open are in `CHANGELOG.md`).
+- Supply-chain security of the build host itself (`cargo audit` runs in CI in warning mode since S-116: an advisory that is not listed in `.cargo/audit.toml` gives a warning on the run and does not fail it; the accepted advisories and the reason for each are in that file and in `CHANGELOG.md`).
 - Denial-of-service via saturating the serial/I2C/GPIO hardware at the electrical layer.

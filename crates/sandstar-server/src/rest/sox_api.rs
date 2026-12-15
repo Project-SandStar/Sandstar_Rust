@@ -644,6 +644,24 @@ pub async fn invoke_action(
 ) -> Response {
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
 
+    // Saved now, and a failure is said: the periodic save would otherwise
+    // be the only one, and its failure never reaches the client (S-119).
+    if matches!(slot_name.as_str(), "save" | "hibernate")
+        && tree.get(id).is_some_and(|c| {
+            c.slots
+                .iter()
+                .any(|s| s.name == slot_name && s.flags & SLOT_FLAG_ACTION != 0)
+        })
+    {
+        return match tree.save_user_components() {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => {
+                tracing::error!(action = %slot_name, error = %e, "SOX: saving user components failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response()
+            }
+        };
+    }
+
     let comp = match tree.get_mut(id) {
         Some(c) => c,
         None => {
@@ -685,6 +703,44 @@ pub async fn invoke_action(
                     break;
                 }
             }
+        }
+        // The value goes to the slot the action sets (`out`, else `in`),
+        // not to the action slot itself; without a value nothing is set and
+        // that is said (S-119).
+        "set" | "setNull"
+            if comp
+                .slots
+                .get(slot_idx)
+                .is_some_and(|s| s.flags & SLOT_FLAG_ACTION != 0) =>
+        {
+            let target = crate::sox::sox_handlers::action_target_index(&comp.slots);
+            let Some(target_slot) = target.and_then(|index| comp.slots.get_mut(index)) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("component {id} has no slot to set"),
+                )
+                    .into_response();
+            };
+            let value = if slot_name == "setNull" {
+                SlotValue::Null
+            } else {
+                let Some(Json(req)) = body else {
+                    return (StatusCode::BAD_REQUEST, "set needs a value").into_response();
+                };
+                let type_id = target_slot.type_id;
+                match json_to_slot_value(&req.value, type_id) {
+                    Some(val) => val,
+                    None => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            format!("cannot coerce value to type_id {type_id}"),
+                        )
+                            .into_response()
+                    }
+                }
+            };
+            target_slot.value = value;
+            written = target;
         }
         _ => {
             // Generic action: if body provided, write value to the slot.

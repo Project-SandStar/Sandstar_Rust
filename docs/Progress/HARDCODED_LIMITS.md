@@ -67,6 +67,7 @@ Audited: 2026-03-10
 | Constant | Value | File | Line | Recommendation |
 |----------|-------|------|------|----------------|
 | `MAX_WS_CONNECTIONS` | 32 | `sandstar-server/src/rest/ws.rs` | 23 | **Consider** — may need tuning for multi-client deployments. |
+| `HEADER_READ_TIMEOUT` | 30 s | `sandstar-server/src/rest/http1.rs` | 38 | **Keep** — time a client has to send the head of a request on the REST port (R-72, S-118). It also closes a keep-alive connection that stays idle that long; clients reconnect for the next request. Upgraded WebSocket connections are not affected. The TLS and cluster listeners do not have it. |
 | `MIN_POLL_INTERVAL_MS` | 200ms | `sandstar-server/src/rest/ws.rs` | 24 | **Keep** — floor to prevent CPU overload. |
 | `MAX_POLL_INTERVAL_MS` | 60,000ms (1min) | `sandstar-server/src/rest/ws.rs` | 25 | **Keep** — ceiling to ensure eventual delivery. |
 | `DEFAULT_POLL_INTERVAL_MS` | 1,000ms | `sandstar-server/src/rest/ws.rs` | 26 | **Document** — sensible default for building automation. |
