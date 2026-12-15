@@ -9,6 +9,13 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **An action that did nothing is no longer answered as done** (R-74, S-119). There are three ways to invoke a component action and each answered "done" in cases where nothing had run.
+  - Sedona Workbench (binary SOX): `set` without its value, an action on a component or slot that does not exist, and `set` / `setNull` on a component with neither `out` nor `in` are now answered with an error.
+  - Editor and `/api/rows` (JSON `invoke`): `save` and `hibernate` now write the user components at once and report a failed write (`INTERNAL`); before, they did nothing and the 5 s periodic save was the only one. `setNull` now clears the component's `out` (or `in`). `set` is answered with `BAD_REQUEST`, because this message carries no reliable value; write the slot instead.
+  - REST `POST /api/sox/comp/{id}/invoke/{slot}`: `save` and `hibernate` write at once (500 when the write fails). `set` writes its value to `out` (or `in`); it used to write it into the action slot itself. `set` without a body is 400. `setNull` clears the target.
+  - Unchanged: actions with other names (`restart`, `reset`, …) are still answered as done without running.
+
 ### Security
 - **The REST port closes a connection whose request headers do not arrive within 30 s** (R-72, S-118). A client that connected to port 8085 and never finished its request headers, or sent nothing at all, kept the socket open for ever. The listener now gives each request head 30 s. This closes that one variant only: a slow request body, a client that does not read its response and the number of connections are still not limited (open in R-72). The same limit closes a keep-alive connection that has been idle for 30 s; a client opens a new connection for its next request. An upgraded WebSocket (`/live`, `/api/ws`, `/api/rows`) is not affected. The TLS and cluster listeners are unchanged. Affected clients: any client that keeps an idle HTTP connection open for more than 30 s and does not reconnect by itself.
 

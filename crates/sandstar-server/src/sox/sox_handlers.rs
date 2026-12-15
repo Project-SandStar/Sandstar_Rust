@@ -7866,6 +7866,18 @@ pub fn handle_reorder(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse
     }
 }
 
+/// Index of the slot a `set` / `setNull` action writes: the component's
+/// `out`, or its `in` when it has no `out` (the `Write*` types). Action
+/// slots are never a target.
+pub(crate) fn action_target_index(slots: &[VirtualSlot]) -> Option<usize> {
+    let named = |name: &str| {
+        slots
+            .iter()
+            .position(|s| s.name == name && s.flags & SLOT_FLAG_ACTION == 0)
+    };
+    named("out").or_else(|| named("in"))
+}
+
 /// invoke ('k') — invoke an action on a component.
 ///
 /// Request: u2 compId, u1 slotId, [argValue]
@@ -7881,43 +7893,49 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         return error_msg(req.cmd, req.req_id, "invoke: short request");
     };
 
-    // Look up the action slot name and the "out" (or "in") slot type
+    // Look up the action slot name and the "out" (or "in") slot type.
+    // A component or a slot that does not exist is refused: it used to be
+    // answered as done with nothing run (S-119).
     let (action_name, target_slot, target_type) = {
-        let comp = tree.get(comp_id);
-        let action = comp
-            .and_then(|c| c.slots.get(slot_id as usize))
-            .map(|s| s.name.clone());
+        let Some(comp) = tree.get(comp_id) else {
+            return error_msg(req.cmd, req.req_id, "invoke: component not found");
+        };
+        let Some(action) = comp.slots.get(slot_id as usize) else {
+            return error_msg(req.cmd, req.req_id, "invoke: slot not found");
+        };
         // Find the writable output: "out" for Const*, "in" for Write*
-        let target = comp.and_then(|c| {
-            c.slots
-                .iter()
-                .find(|s| s.name == "out" && s.flags & SLOT_FLAG_ACTION == 0)
-                .or_else(|| {
-                    c.slots
-                        .iter()
-                        .find(|s| s.name == "in" && s.flags & SLOT_FLAG_ACTION == 0)
-                })
-        });
+        let target = action_target_index(&comp.slots).and_then(|i| comp.slots.get(i));
         let tname = target.map(|s| s.name.clone()).unwrap_or_default();
         let ttype = target
             .map(|s| s.type_id)
             .unwrap_or(SoxValueType::Float as u8);
-        (action.unwrap_or_default(), tname, ttype)
+        (action.name.clone(), tname, ttype)
     };
 
     tracing::info!(comp_id, slot_id, action = %action_name, target = %target_slot, "SOX: invoke");
+
+    // Nothing to set on a component with neither `out` nor `in` (S-119).
+    if matches!(action_name.as_str(), "set" | "setNull") && target_slot.is_empty() {
+        return error_msg(req.cmd, req.req_id, "invoke: component has no slot to set");
+    }
 
     // Handle action based on name
     let new_value = match action_name.as_str() {
         "set" => {
             // Parse argument based on target type
-            if target_type == SoxValueType::Int as u8 {
+            let arg = if target_type == SoxValueType::Int as u8 {
                 reader.read_i32().map(SlotValue::Int)
             } else if target_type == SoxValueType::Bool as u8 {
                 reader.read_u8().map(|v| SlotValue::Bool(v != 0))
             } else {
                 reader.read_f32().map(SlotValue::Float)
+            };
+            // `set` without its value sets nothing; said to the client
+            // instead of being answered as done (S-119).
+            if arg.is_none() {
+                return error_msg(req.cmd, req.req_id, "invoke: set needs a value");
             }
+            arg
         }
         "setTrue" => Some(SlotValue::Bool(true)),
         "setFalse" => Some(SlotValue::Bool(false)),
@@ -17604,5 +17622,112 @@ mod tests {
         assert!(subs.get_watchers(300).is_none());
         assert_eq!(subs.get_watchers(301).map(|s| s.len()), Some(1));
         assert_eq!(subs.total_subscriptions(), 1);
+    }
+
+    // ── invoke: nothing is answered as done when nothing ran (S-119) ──
+
+    /// A user component with `out` (float) at 1 and the action `set` at 2.
+    fn tree_with_const_float() -> (ComponentTree, u16) {
+        let mut tree = ComponentTree::new();
+        let id = tree.next_comp_id();
+        tree.add(VirtualComponent {
+            comp_id: id,
+            parent_id: NO_PARENT,
+            name: "constF".into(),
+            type_name: "control::ConstFloat".into(),
+            kit_id: 5,
+            type_id: 1,
+            children: Vec::new(),
+            slots: vec![
+                VirtualSlot {
+                    name: "meta".into(),
+                    type_id: SoxValueType::Int as u8,
+                    flags: 0,
+                    value: SlotValue::Int(0),
+                },
+                VirtualSlot {
+                    name: "out".into(),
+                    type_id: SoxValueType::Float as u8,
+                    flags: 0,
+                    value: SlotValue::Float(42.0),
+                },
+                VirtualSlot {
+                    name: "set".into(),
+                    type_id: SoxValueType::Float as u8,
+                    flags: SLOT_FLAG_ACTION,
+                    value: SlotValue::Null,
+                },
+            ],
+            links: Vec::new(),
+        });
+        tree.mark_user_added(id);
+        (tree, id)
+    }
+
+    fn invoke_with(tree: &mut ComponentTree, payload: Vec<u8>) -> SoxResponse {
+        let req = SoxRequest {
+            cmd: SoxCmd::Invoke,
+            req_id: 7,
+            payload,
+        };
+        handle_invoke(&req, tree)
+    }
+
+    fn const_out(tree: &ComponentTree, id: u16) -> SlotValue {
+        tree.get(id).unwrap().slots[1].value.clone()
+    }
+
+    #[test]
+    fn invoke_set_without_a_value_is_refused_and_sets_nothing() {
+        let (mut tree, id) = tree_with_const_float();
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(2);
+        // No argument, then an argument cut short.
+        for extra in [&[][..], &[0x41, 0x20][..]] {
+            let mut p = payload.clone();
+            p.extend_from_slice(extra);
+            assert_eq!(invoke_with(&mut tree, p).cmd, b'!', "{extra:?}");
+            assert_eq!(const_out(&tree, id), SlotValue::Float(42.0), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn invoke_set_with_a_value_still_sets_out() {
+        let (mut tree, id) = tree_with_const_float();
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(2);
+        payload.extend_from_slice(&10.0f32.to_be_bytes());
+        assert_ne!(invoke_with(&mut tree, payload).cmd, b'!');
+        assert_eq!(const_out(&tree, id), SlotValue::Float(10.0));
+    }
+
+    #[test]
+    fn invoke_set_on_a_component_without_out_or_in_is_refused() {
+        let (mut tree, id) = tree_with_const_float();
+        tree.get_mut(id).unwrap().slots[1].name = "other".into();
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(2);
+        payload.extend_from_slice(&10.0f32.to_be_bytes());
+        assert_eq!(invoke_with(&mut tree, payload).cmd, b'!');
+        assert_eq!(const_out(&tree, id), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn invoke_on_a_missing_component_or_slot_is_refused() {
+        let (mut tree, id) = tree_with_const_float();
+        let mut missing_comp = 60_000u16.to_be_bytes().to_vec();
+        missing_comp.push(2);
+        missing_comp.extend_from_slice(&10.0f32.to_be_bytes());
+        assert_eq!(invoke_with(&mut tree, missing_comp).cmd, b'!');
+
+        let mut missing_slot = id.to_be_bytes().to_vec();
+        missing_slot.push(200);
+        missing_slot.extend_from_slice(&10.0f32.to_be_bytes());
+        assert_eq!(invoke_with(&mut tree, missing_slot).cmd, b'!');
+        assert_eq!(const_out(&tree, id), SlotValue::Float(42.0));
+
+        // Empty and one-byte requests (R-74) are still refused.
+        assert_eq!(invoke_with(&mut tree, Vec::new()).cmd, b'!');
+        assert_eq!(invoke_with(&mut tree, vec![0]).cmd, b'!');
     }
 }
