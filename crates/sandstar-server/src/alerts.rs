@@ -648,23 +648,26 @@ impl From<&ChannelInfo> for ChannelSnapshot {
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 
 /// Build the alert management router.
 ///
-/// Reads are public (the SMTP password is masked); config changes, recipient
-/// changes and the test e-mail sit behind the auth layer (R-2).
+/// The active alerts and the history are public reads. The SMTP config and
+/// the recipient list name a mail server, an account and e-mail addresses,
+/// so reading them needs a credential (R-76); config changes, recipient
+/// changes and the test e-mail sit behind the same auth layer (R-2).
 pub fn alert_router(manager: SharedAlertManager, auth_state: crate::auth::AuthState) -> Router {
     let read = Router::new()
-        .route("/api/alerts/config", get(get_config))
-        .route("/api/alerts/recipients", get(get_recipients))
         .route("/api/alerts/active", get(get_active))
         .route("/api/alerts/history", get(get_history))
         .with_state(manager.clone());
     let write = Router::new()
-        .route("/api/alerts/config", put(put_config))
-        .route("/api/alerts/recipients", post(add_recipient))
+        .route("/api/alerts/config", get(get_config).put(put_config))
+        .route(
+            "/api/alerts/recipients",
+            get(get_recipients).post(add_recipient),
+        )
         .route("/api/alerts/recipients/{email}", delete(remove_recipient))
         .route("/api/alerts/test", post(send_test))
         .with_state(manager);

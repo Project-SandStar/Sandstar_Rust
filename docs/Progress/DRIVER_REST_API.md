@@ -33,8 +33,8 @@ All endpoints below are mounted under the main HTTP listener (port **8085** by d
 
 | Endpoint type | Auth required? |
 |---|---|
-| `GET /api/drivers`, `GET /api/drivers/{id}/status`, `GET /api/drivers/{id}/learn` | **No** (public read) |
-| All `POST` and `DELETE` endpoints below | **Yes, when a bearer token or SCRAM auth is configured** (see below) |
+| `GET /api/drivers`, `GET /api/drivers/{id}/status` | **No** (public read) |
+| `GET /api/drivers/{id}/learn` and all `POST` and `DELETE` endpoints below | **Yes, when a bearer token or SCRAM auth is configured** (see below) |
 
 When the server is started without any auth configuration (dev mode), even the mutating endpoints are open. In production the `--auth-token <token>` flag (legacy) or a SCRAM store enables auth. Authenticated requests include one of:
 
@@ -109,10 +109,10 @@ For `localIo`, an engine that does not answer within 10 s marks the point `"Down
 
 ### `GET /api/drivers/{id}/learn`
 
-Ask the driver to discover its points. Returns a Haystack-style grid. Drivers that don't implement learn return `501 Not Implemented`; an unknown driver id returns `404 Not Found` (it returned 500 before S-100).
+Ask the driver to discover its points. Needs a credential when auth is configured, because it starts a discovery in the driver (R-76, S-114). Returns a Haystack-style grid. Drivers that don't implement learn return `501 Not Implemented`; an unknown driver id returns `404 Not Found` (it returned 500 before S-100).
 
 ```bash
-curl -s http://<device-ip>:8085/api/drivers/bacnet-local/learn | python3 -m json.tool
+curl -s -H "Authorization: Bearer $TOKEN" http://<device-ip>:8085/api/drivers/bacnet-local/learn | python3 -m json.tool
 ```
 
 ---
