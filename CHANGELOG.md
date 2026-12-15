@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Security
+- **The REST port closes a connection whose request headers do not arrive within 30 s** (R-72, S-118). A client that connected to port 8085 and never finished its request headers, or sent nothing at all, kept the socket open for ever. The listener now gives each request head 30 s. This closes that one variant only: a slow request body, a client that does not read its response and the number of connections are still not limited (open in R-72). The same limit closes a keep-alive connection that has been idle for 30 s; a client opens a new connection for its next request. An upgraded WebSocket (`/live`, `/api/ws`, `/api/rows`) is not affected. The TLS and cluster listeners are unchanged. Affected clients: any client that keeps an idle HTTP connection open for more than 30 s and does not reconnect by itself.
+
 ### CI
 - **`cargo audit` runs in CI in warning mode** (R-72, S-116). A new job, `Audit (warning only)`, scans `Cargo.lock` on every push and pull request. An advisory that is not listed in `.cargo/audit.toml` gives a warning annotation and a job summary; the job stays green and is not a required check. The nine advisories that were already known and open (quick-xml 0.37.5; rustls 0.22.4 and rustls-webpki 0.102.8 through rumqttc 0.24) are listed in that file with the reason.
 
