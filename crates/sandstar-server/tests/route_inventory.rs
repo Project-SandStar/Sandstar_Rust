@@ -91,7 +91,7 @@ const ROUTES: &[(&str, &str, Gate)] = &[
     // drivers/mod.rs
     ("GET", "/api/drivers", Public),
     ("GET", "/api/drivers/{id}/status", Public),
-    ("GET", "/api/drivers/{id}/learn", Public),
+    ("GET", "/api/drivers/{id}/learn", Bearer),
     ("POST", "/api/drivers", Bearer),
     ("DELETE", "/api/drivers/{id}", Bearer),
     ("POST", "/api/drivers/{id}/open", Bearer),
@@ -129,8 +129,8 @@ const ROUTES: &[(&str, &str, Gate)] = &[
     ("PUT", "/api/tags/{comp_id}", Bearer),
     ("DELETE", "/api/tags/{comp_id}/{key}", Bearer),
     // alerts.rs
-    ("GET", "/api/alerts/config", Public),
-    ("GET", "/api/alerts/recipients", Public),
+    ("GET", "/api/alerts/config", Bearer),
+    ("GET", "/api/alerts/recipients", Bearer),
     ("GET", "/api/alerts/active", Public),
     ("GET", "/api/alerts/history", Public),
     ("PUT", "/api/alerts/config", Bearer),

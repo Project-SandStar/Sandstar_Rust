@@ -194,6 +194,7 @@ Expect:
 ### Discovered devices
 
 ```bash
+# With auth configured, add: -H "Authorization: Bearer $TOKEN" (S-114)
 curl -s http://localhost:8085/api/drivers/bacnet-local/learn | jq .
 ```
 
