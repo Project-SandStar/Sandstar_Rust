@@ -4,7 +4,7 @@
 >
 > **Verdict:** a Cargo-based ARM cross-build with cargo-deb packaging exists, but it uses Zig instead of GCC or `cross`, has no C/FFI step, and has a different CI. About 55% implemented.
 > - **Implemented:** target `armv7-unknown-linux-gnueabihf` with `-static-libgcc` (`.cargo/config.toml`); size-optimised release profile with `panic = "abort"`; aliases `arm-build`, `arm-build-svm`, `arm-check`, `arm-deb`, `lint`, `sim-run`; cargo-deb metadata (`crates/sandstar-server/Cargo.toml` `[package.metadata.deb]`); `tools/build-rust.sh`; `Cross.toml`; CI with fmt, clippy `-D warnings` and tests (`.github/workflows/ci.yml`).
-> - **Done differently:** the linker is a machine-local Zig wrapper targeting glibc 2.24. Local builds also need `CC`/`AR` from the machine-local `arm-env` script (see `CLAUDE.md`). CI uses `cargo zigbuild`, not `cross`. The toolchain is pinned to 1.99.1 (`rust-toolchain.toml`, CI) with MSRV 1.82. Quality gates: `bash tools/gates.sh`.
+> - **Done differently:** the linker is a machine-local Zig wrapper targeting glibc 2.24. Local builds also need `CC`/`AR` from the machine-local `arm-env` script (see `CLAUDE.md`). CI uses `cargo zigbuild`, not `cross`. CI also runs `cargo audit` in a warning-only job (`Audit (warning only)`, accepted advisories in `.cargo/audit.toml`; S-116). The toolchain is pinned to 1.99.1 (`rust-toolchain.toml`, CI) with MSRV 1.82. Quality gates: `bash tools/gates.sh`.
 > - **Not done / open:** QEMU runner; `arm-debug`/`arm-test` aliases; `clippy.toml`; `+neon`. CI does not build the `svm` feature or a `.deb`.
 > - **Not needed:** `cc`/FFI linking of a C Sedona VM; the SVM is pure Rust.
 >
