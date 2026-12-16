@@ -462,6 +462,13 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
     if slot.flags & SLOT_FLAG_ACTION == 0 {
         return SoxResponse::error("BAD_REQUEST", "slot is not an action slot");
     }
+    // An action without a handler is not answered as done (S-123).
+    if !crate::sox::sox_handlers::is_supported_action(&slot.name) {
+        return SoxResponse::error(
+            "BAD_REQUEST",
+            format!("action '{}' is not supported", slot.name),
+        );
+    }
     let slot_name = slot.name.clone();
     let mut written: Option<usize> = None;
     match slot_name.as_str() {
@@ -510,16 +517,22 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
                 }
             }
         }
-        _ => {
-            // Generic invoke — no-op for now (side effects happen server-side)
-        }
+        // Refused above.
+        _ => {}
+    }
+    // Without a bool slot nothing was set, and that is said (S-123).
+    if written.is_none() && matches!(slot_name.as_str(), "setTrue" | "setFalse") {
+        return SoxResponse::error("BAD_REQUEST", "component has no bool slot to set");
     }
     // A write by the user ends the wait of a slot that kept a value from
     // an unfed input (R-69).
     if let Some(slot) = written.and_then(|index| u8::try_from(index).ok()) {
         tree.note_user_write(comp_id, slot);
     }
-    tree.mark_dirty();
+    // Nothing written, nothing to save.
+    if written.is_some() {
+        tree.mark_dirty();
+    }
     SoxResponse::ok(serde_json::json!({ "ok": true }))
 }
 
@@ -1836,6 +1849,26 @@ mod tests {
         let state = make_state();
         let idx = add_action_comp(&state, &["set"]);
         assert_eq!(err_code(invoke(&state, idx[0])), "BAD_REQUEST");
+        assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn invoke_of_an_action_without_a_handler_is_refused() {
+        let state = make_state();
+        let idx = add_action_comp(&state, &["restart", "reboot", "quit", "reset"]);
+        for i in idx {
+            assert_eq!(err_code(invoke(&state, i)), "BAD_REQUEST", "slot {i}");
+        }
+        assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn invoke_set_true_without_a_bool_slot_is_refused() {
+        let state = make_state();
+        let idx = add_action_comp(&state, &["setTrue", "setFalse"]);
+        for i in idx {
+            assert_eq!(err_code(invoke(&state, i)), "BAD_REQUEST", "slot {i}");
+        }
         assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Float(42.0));
     }
 

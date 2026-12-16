@@ -381,21 +381,26 @@ async fn add_with_invalid_name_is_rejected() {
     assert_eq!(s, 400, "empty name should be 400, got {s} body={body}");
 }
 
-/// A value the slot cannot hold is refused, not skipped and reported as
-/// done (S-54).
+/// A property is not invoked: with a value that fits, one that does not,
+/// or none, the call is refused (S-54, S-123).
 #[tokio::test]
-async fn invoke_with_a_value_that_does_not_fit_the_slot_is_rejected() {
+async fn invoke_of_a_property_is_rejected_whatever_the_value() {
     let ctx = boot().await;
     let id = add(&ctx, 0, "inv1").await;
     let path = format!("/api/sox/comp/{id}/invoke/meta");
 
-    for bad in [json!(3_000_000_000u64), json!("5"), json!(1.5)] {
-        let (s, b) = http("POST", &ctx.host_port, &path, Some(json!({ "value": bad }))).await;
-        assert_eq!(s, 400, "value {bad}: status={s}, body={b}");
+    for value in [json!(3_000_000_000u64), json!("5"), json!(1.5), json!(5)] {
+        let (s, b) = http(
+            "POST",
+            &ctx.host_port,
+            &path,
+            Some(json!({ "value": value })),
+        )
+        .await;
+        assert_eq!(s, 400, "value {value}: status={s}, body={b}");
     }
-
-    let (s, b) = http("POST", &ctx.host_port, &path, Some(json!({ "value": 5 }))).await;
-    assert_eq!(s, 204, "status={s}, body={b}");
+    let (s, b) = http("POST", &ctx.host_port, &path, None).await;
+    assert_eq!(s, 400, "status={s}, body={b}");
 }
 
 /// Deleting a parent takes its children with it (R-61, S-55).
@@ -584,8 +589,52 @@ async fn a_slot_named_save_that_is_not_an_action_does_not_save() {
     state.tree.write().unwrap().get_mut(id).unwrap().slots[4].flags = 0;
     let path = format!("/api/sox/comp/{id}/invoke/save");
     let (s, b) = http("POST", &ctx.host_port, &path, Some(json!({ "value": 3.0 }))).await;
-    assert_eq!(s, 204, "body={b}");
-    // Treated as before: the value goes to that slot, nothing is saved now.
-    assert_eq!(slot_of(&state, id, 4), SlotValue::Float(3.0));
+    assert_eq!(s, 400, "body={b}");
+    // A property is not invoked: nothing is written and nothing is saved.
+    assert_eq!(slot_of(&state, id, 4), SlotValue::Null);
     assert!(!file.exists());
+}
+
+/// An action without a handler is refused, with or without a value; the
+/// value used to be written to the action slot itself (S-123).
+#[tokio::test]
+async fn invoke_of_an_action_without_a_handler_is_refused() {
+    let (ctx, id, state) = boot_with_actions(None).await;
+    for name in ["restart", "reboot", "quit", "reset"] {
+        {
+            let mut tree = state.tree.write().unwrap();
+            let comp = tree.get_mut(id).unwrap();
+            let mut action = comp.slots[4].clone();
+            action.name = name.into();
+            comp.slots.push(action);
+        }
+        let index = state.tree.read().unwrap().get(id).unwrap().slots.len() - 1;
+        let path = format!("/api/sox/comp/{id}/invoke/{name}");
+        for body in [None, Some(json!({ "value": 3.0 }))] {
+            let (s, b) = http("POST", &ctx.host_port, &path, body.clone()).await;
+            assert_eq!(s, 400, "{name} {body:?}: answer={b}");
+            assert_eq!(slot_of(&state, id, index), SlotValue::Null, "{name}");
+            assert_eq!(slot_of(&state, id, 1), SlotValue::Float(42.0), "{name}");
+        }
+    }
+}
+
+/// `setTrue` and `setFalse` on a component without a bool slot set
+/// nothing, and that is said (S-123).
+#[tokio::test]
+async fn invoke_set_true_without_a_bool_slot_is_refused() {
+    let (ctx, id, state) = boot_with_actions(None).await;
+    for name in ["setTrue", "setFalse"] {
+        {
+            let mut tree = state.tree.write().unwrap();
+            let comp = tree.get_mut(id).unwrap();
+            let mut action = comp.slots[4].clone();
+            action.name = name.into();
+            comp.slots.push(action);
+        }
+        let path = format!("/api/sox/comp/{id}/invoke/{name}");
+        let (s, b) = http("POST", &ctx.host_port, &path, None).await;
+        assert_eq!(s, 400, "{name}: answer={b}");
+        assert_eq!(slot_of(&state, id, 1), SlotValue::Float(42.0), "{name}");
+    }
 }
