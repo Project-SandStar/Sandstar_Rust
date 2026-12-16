@@ -285,10 +285,17 @@ pub(crate) fn json_to_slot_value(json: &serde_json::Value, type_id: u8) -> Optio
             .map(SlotValue::Float),
         t if t == SoxValueType::Double as u8 => json.as_f64().map(SlotValue::Double),
         t if t == SoxValueType::Buf as u8 => json.as_str().map(|s| SlotValue::Str(s.to_string())),
-        // Byte / Short treated as Int
-        t if t == SoxValueType::Byte as u8 || t == SoxValueType::Short as u8 => {
-            json_i32(json).map(SlotValue::Int)
-        }
+        // Byte and short are unsigned and kept as Int. A value outside the
+        // slot's range is refused, not cut: on the wire it would be cut to
+        // the slot's width and read differently there than here (S-124).
+        t if t == SoxValueType::Byte as u8 => json
+            .as_i64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(|v| SlotValue::Int(i32::from(v))),
+        t if t == SoxValueType::Short as u8 => json
+            .as_i64()
+            .and_then(|v| u16::try_from(v).ok())
+            .map(|v| SlotValue::Int(i32::from(v))),
         _ => None,
     }
 }
@@ -682,6 +689,28 @@ pub async fn invoke_action(
         }
     };
 
+    // A property is not invoked, and an action without a handler is not
+    // answered as done (S-123). A value sent with such a call used to be
+    // written to the action slot itself.
+    if comp
+        .slots
+        .get(slot_idx)
+        .is_none_or(|s| s.flags & SLOT_FLAG_ACTION == 0)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("slot '{slot_name}' on component {id} is not an action"),
+        )
+            .into_response();
+    }
+    if !crate::sox::sox_handlers::is_supported_action(&slot_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("action '{slot_name}' is not supported"),
+        )
+            .into_response();
+    }
+
     // Apply action.
     let mut written: Option<usize> = None;
     match slot_name.as_str() {
@@ -742,26 +771,16 @@ pub async fn invoke_action(
             target_slot.value = value;
             written = target;
         }
-        _ => {
-            // Generic action: if body provided, write value to the slot.
-            if let Some(Json(req)) = body {
-                let type_id = comp.slots[slot_idx].type_id;
-                match json_to_slot_value(&req.value, type_id) {
-                    Some(val) => {
-                        comp.slots[slot_idx].value = val;
-                        written = Some(slot_idx);
-                    }
-                    // A value that was not written is not reported as done.
-                    None => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            format!("cannot coerce value to type_id {type_id}"),
-                        )
-                            .into_response()
-                    }
-                }
-            }
-        }
+        // Refused above.
+        _ => {}
+    }
+    // Without a bool slot nothing was set, and that is said (S-123).
+    if written.is_none() && matches!(slot_name.as_str(), "setTrue" | "setFalse") {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("component {id} has no bool slot to set"),
+        )
+            .into_response();
     }
     // A write by the user ends the wait of a slot that kept a value from
     // an unfed input (R-69).
@@ -769,7 +788,10 @@ pub async fn invoke_action(
         tree.note_user_write(id, slot);
     }
 
-    tree.mark_dirty();
+    // Nothing written, nothing to save.
+    if written.is_some() {
+        tree.mark_dirty();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
