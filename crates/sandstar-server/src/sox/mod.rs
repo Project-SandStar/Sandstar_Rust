@@ -701,7 +701,7 @@ async fn run_sox_server(
                                         for slot in &comp.slots {
                                             if slot.flags & sox_handlers::SLOT_FLAG_ACTION != 0 { continue; }
                                             if slot.flags & sox_handlers::SLOT_FLAG_CONFIG != 0 { continue; }
-                                            sox_handlers::encode_slot_value_raw(&mut evt, &slot.value);
+                                            sox_handlers::encode_slot_raw(&mut evt, slot);
                                         }
                                         for sid in &watchers {
                                             let _ = transport.send_to_session(*sid, &evt);
