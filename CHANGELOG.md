@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.24.0] — 2026-12-16
+
 ### Fixed
 - **The values of the system components now match their kit types** (R-83, S-121). The app, the service, io and control folders and the sox, users and plat services were built with a short hand-written slot list (the app had `appName` only). A client decodes a component's values in the order of the kit manifest, so the editor ran off the end of the app's 11-byte config event on every connect ("eof"). These components now take the full slot list of their type from the manifest, with its defaults, and keep the values the server sets (`appName`, `port`, `platformId`). Without a manifest for the type the short list is kept.
   - Side effect: the actions of `sys::App` and `sys::PlatformService` are now slots of those components. `save` and `hibernate` on the app save the user components (S-119). `quit`, `restart` and `reboot` are answered as done and do nothing, like every action without a handler.
