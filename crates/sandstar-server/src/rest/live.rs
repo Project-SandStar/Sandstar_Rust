@@ -31,7 +31,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info};
 
 use crate::sox::sox_handlers::{
-    encode_slot_value_raw, VirtualComponent, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
+    encode_slot_raw, VirtualComponent, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
 };
 use crate::sox::sox_ops::{apply_op, SessionState, SoxOp, SoxResponse, SoxState};
 use crate::sox::SharedComponentTree;
@@ -736,7 +736,7 @@ fn encode_slots_for_what(comp: &VirtualComponent, what: char) -> Vec<u8> {
         if !include {
             continue;
         }
-        encode_slot_value_raw(&mut payload, &slot.value);
+        encode_slot_raw(&mut payload, slot);
     }
     payload
 }
@@ -876,6 +876,125 @@ mod tests {
 
     use super::*;
     use crate::sox::sox_handlers::{ComponentTree, ManifestDb, SlotValue};
+
+    // ── System components carry their manifest slot list (R-83, S-121) ──
+
+    fn repo_manifests() -> std::sync::Arc<ManifestDb> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../SedonaRepo/2026-03-11_21-56-18/manifests"
+        );
+        assert!(std::path::Path::new(dir).exists(), "repo manifests missing");
+        std::sync::Arc::new(ManifestDb::load(dir))
+    }
+
+    /// Decode `payload` the way a client does: one value per property slot
+    /// of the manifest type, in manifest order. `None` when the payload is
+    /// too short or has bytes left over.
+    fn decode_like_a_client(
+        db: &ManifestDb,
+        comp: &VirtualComponent,
+        what: char,
+        payload: &[u8],
+    ) -> Option<Vec<(String, SlotValue)>> {
+        use crate::sox::sox_handlers::decode_slot_value;
+        use crate::sox::sox_protocol::SoxReader;
+        let manifest = db.get_slots(comp.kit_id, comp.type_id)?;
+        let mut reader = SoxReader::new(payload);
+        let mut values = Vec::new();
+        for slot in manifest {
+            let is_action = slot.flags & SLOT_FLAG_ACTION != 0;
+            let is_config = slot.flags & SLOT_FLAG_CONFIG != 0;
+            if is_action || is_config != (what == 'c') {
+                continue;
+            }
+            values.push((
+                slot.name.clone(),
+                decode_slot_value(&mut reader, slot.type_id)?,
+            ));
+        }
+        (reader.remaining() == 0).then_some(values)
+    }
+
+    #[test]
+    fn system_components_encode_what_their_manifest_type_declares() {
+        let db = repo_manifests();
+        let tree = ComponentTree::from_channels_with_manifest(&[], db.clone());
+        for comp_id in 0..=6u16 {
+            let comp = tree.get(comp_id).unwrap();
+            for what in ['c', 'r'] {
+                let payload = encode_slots_for_what(comp, what);
+                assert!(
+                    decode_like_a_client(&db, comp, what, &payload).is_some(),
+                    "comp {comp_id} ({}) what={what}: {} bytes do not match the manifest",
+                    comp.type_name,
+                    payload.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_root_component_config_holds_every_app_slot_and_keeps_its_name() {
+        let db = repo_manifests();
+        let tree = ComponentTree::from_channels_with_manifest(&[], db.clone());
+        let root = tree.get(0).unwrap();
+        let payload = encode_slots_for_what(root, 'c');
+        let values = decode_like_a_client(&db, root, 'c', &payload).expect("decodes");
+        let names: Vec<&str> = values.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "meta",
+                "deviceName",
+                "appName",
+                "scanPeriod",
+                "guardTime",
+                "timeToSteadyState",
+                "hibernationResetsSteadyState"
+            ]
+        );
+        // A client reads a string slot as its bytes with the terminator.
+        assert_eq!(values[2].1, SlotValue::Buf(b"sandstar\0".to_vec()));
+        // The actions of sys::App are slots too, though never in a payload.
+        for action in ["save", "hibernate", "restart"] {
+            assert!(
+                root.slots
+                    .iter()
+                    .any(|s| s.name == action && s.flags & SLOT_FLAG_ACTION != 0),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sox_and_platform_services_keep_the_values_the_server_sets() {
+        let db = repo_manifests();
+        let tree = ComponentTree::from_channels_with_manifest(&[], db.clone());
+        let value_of = |comp_id: u16, what: char, name: &str| {
+            let comp = tree.get(comp_id).unwrap();
+            let payload = encode_slots_for_what(comp, what);
+            decode_like_a_client(&db, comp, what, &payload)
+                .expect("decodes")
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v)
+        };
+        // `port` is a short: two bytes on the wire, read back as 1876.
+        assert_eq!(value_of(2, 'c', "port"), Some(SlotValue::Int(1876)));
+        assert_eq!(
+            value_of(4, 'r', "platformId"),
+            Some(SlotValue::Buf(b"sandstar-rust\0".to_vec()))
+        );
+    }
+
+    #[test]
+    fn without_a_manifest_the_system_components_keep_their_short_lists() {
+        let tree = ComponentTree::from_channels(&[]);
+        let root = tree.get(0).unwrap();
+        assert_eq!(root.slots.len(), 1);
+        assert_eq!(root.slots[0].name, "appName");
+    }
     use std::sync::Arc;
 
     fn make_test_state() -> LiveState {

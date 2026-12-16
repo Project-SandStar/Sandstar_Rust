@@ -1012,6 +1012,27 @@ impl ComponentTree {
         Self::from_channels_with_manifest(channels, Arc::new(ManifestDb::new()))
     }
 
+    /// Replace a component's slots with the slot list its type has in the
+    /// kit manifest, keeping the value of every slot it already had (by
+    /// name). Nothing changes when the manifest does not know the type.
+    fn adopt_manifest_slots(&mut self, comp_id: u16) {
+        let Some(comp) = self.components.get(&comp_id) else {
+            return;
+        };
+        let Some(manifest_slots) = self.manifest_db.get_slots(comp.kit_id, comp.type_id) else {
+            return;
+        };
+        let mut slots = ManifestDb::slots_to_virtual(manifest_slots);
+        for known in &comp.slots {
+            if let Some(slot) = slots.iter_mut().find(|s| s.name == known.name) {
+                slot.value = known.value.clone();
+            }
+        }
+        if let Some(comp) = self.components.get_mut(&comp_id) {
+            comp.slots = slots;
+        }
+    }
+
     /// Build a virtual component tree with a manifest database.
     pub fn from_channels_with_manifest(
         channels: &[ChannelInfo],
@@ -1124,6 +1145,14 @@ impl ComponentTree {
             slots: Vec::new(),
             links: Vec::new(),
         });
+
+        // The system components above name only the slots this server has
+        // a value for. A client decodes a component's values in the order of
+        // the kit manifest, so each one takes the manifest's full slot list
+        // and keeps the values set above (R-83).
+        for comp_id in 0..=6 {
+            tree.adopt_manifest_slots(comp_id);
+        }
 
         // Map each channel to a component under io (compId = 100 + index).
         // The list is put in channel id order first: the engine's order is
@@ -3775,6 +3804,55 @@ pub fn int_to_status(code: i32) -> &'static str {
     }
 }
 
+// ---- Encode a slot in the width its type has on the wire ----
+
+/// The bytes of a `byte` or `short` slot; `None` for every other slot.
+///
+/// Their values are kept as `SlotValue::Int`, which would be written as
+/// four bytes: a client decodes by the slot's type and would read every
+/// later slot from the wrong place (R-83). The width is that of the slot's
+/// type whatever the value is: a link can leave a float or a null in such a
+/// slot, and that too must take exactly one or two bytes. A value with no
+/// number in it is written as 0; a number out of range is cut to the width.
+fn narrow_int_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
+    let is_byte = slot.type_id == SoxValueType::Byte as u8;
+    if !is_byte && slot.type_id != SoxValueType::Short as u8 {
+        return None;
+    }
+    let number: i64 = match &slot.value {
+        SlotValue::Int(v) => i64::from(*v),
+        SlotValue::Long(v) => *v,
+        SlotValue::Bool(v) => i64::from(*v),
+        // `as` saturates and maps NaN to 0.
+        SlotValue::Float(v) => *v as i64,
+        SlotValue::Double(v) => *v as i64,
+        SlotValue::Str(_) | SlotValue::Buf(_) | SlotValue::Null => 0,
+    };
+    Some(if is_byte {
+        vec![number as u8]
+    } else {
+        (number as u16).to_be_bytes().to_vec()
+    })
+}
+
+/// Encode a slot's value into the response payload, by the slot's type.
+pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
+    match narrow_int_bytes(slot) {
+        Some(bytes) => {
+            resp.write_bytes(&bytes);
+        }
+        None => encode_slot_value(resp, &slot.value),
+    }
+}
+
+/// Encode a slot's value into a raw byte vector, by the slot's type.
+pub fn encode_slot_raw(buf: &mut Vec<u8>, slot: &VirtualSlot) {
+    match narrow_int_bytes(slot) {
+        Some(bytes) => buf.extend_from_slice(&bytes),
+        None => encode_slot_value_raw(buf, &slot.value),
+    }
+}
+
 // ---- Encode slot value into a SoxResponse ----
 
 /// Encode a slot value into the response payload.
@@ -6042,7 +6120,7 @@ impl SubscriptionManager {
                 if slot.flags & SLOT_FLAG_CONFIG != 0 {
                     continue; // skip config slots — this is a runtime event
                 }
-                encode_slot_value_raw(&mut payload, &slot.value);
+                encode_slot_raw(&mut payload, slot);
             }
 
             for &session_id in watchers {
@@ -6081,7 +6159,7 @@ impl SubscriptionManager {
             if slot.flags & SLOT_FLAG_CONFIG == 0 {
                 continue;
             }
-            encode_slot_value_raw(&mut payload, &slot.value);
+            encode_slot_raw(&mut payload, slot);
         }
 
         for &session_id in watchers {
@@ -7066,7 +7144,7 @@ fn handle_read_comp(
                 if slot.flags & SLOT_FLAG_CONFIG == 0 {
                     continue;
                 } // skip non-config
-                encode_slot_value(&mut resp, &slot.value);
+                encode_slot(&mut resp, slot);
             }
         }
         b'r' => {
@@ -7078,7 +7156,7 @@ fn handle_read_comp(
                 if slot.flags & SLOT_FLAG_CONFIG != 0 {
                     continue;
                 } // skip config
-                encode_slot_value(&mut resp, &slot.value);
+                encode_slot(&mut resp, slot);
             }
         }
         b'l' => {
@@ -7206,7 +7284,7 @@ fn handle_read_prop(req: &SoxRequest, tree: &ComponentTree) -> SoxResponse {
     resp.write_u16(comp_id);
     resp.write_u8(slot_id);
     resp.write_u8(slot.type_id);
-    encode_slot_value(&mut resp, &slot.value);
+    encode_slot(&mut resp, slot);
     resp
 }
 
@@ -7273,7 +7351,7 @@ fn handle_subscribe(
                         if slot.flags & SLOT_FLAG_CONFIG == 0 {
                             continue;
                         }
-                        encode_slot_value(&mut resp, &slot.value);
+                        encode_slot(&mut resp, slot);
                     }
                 }
                 b'r' => {
@@ -7284,7 +7362,7 @@ fn handle_subscribe(
                         if slot.flags & SLOT_FLAG_CONFIG != 0 {
                             continue;
                         }
-                        encode_slot_value(&mut resp, &slot.value);
+                        encode_slot(&mut resp, slot);
                     }
                 }
                 b'l' => {
@@ -17729,5 +17807,95 @@ mod tests {
         // Empty and one-byte requests (R-74) are still refused.
         assert_eq!(invoke_with(&mut tree, Vec::new()).cmd, b'!');
         assert_eq!(invoke_with(&mut tree, vec![0]).cmd, b'!');
+    }
+
+    // ── byte and short slots take their own width on the wire (R-83) ──
+
+    fn typed(ty: SoxValueType, value: SlotValue) -> VirtualSlot {
+        VirtualSlot {
+            name: "x".into(),
+            type_id: ty as u8,
+            flags: SLOT_FLAG_CONFIG,
+            value,
+        }
+    }
+
+    fn raw_bytes(slot: &VirtualSlot) -> Vec<u8> {
+        let mut raw = Vec::new();
+        encode_slot_raw(&mut raw, slot);
+        let mut resp = SoxResponse::success(SoxCmd::ReadProp, 1);
+        let before = resp.payload.len();
+        encode_slot(&mut resp, slot);
+        assert_eq!(&resp.payload[before..], &raw[..], "the two encoders differ");
+        raw
+    }
+
+    #[test]
+    fn byte_and_short_slots_are_written_in_one_and_two_bytes() {
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Byte, SlotValue::Int(8))),
+            [8]
+        );
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Short, SlotValue::Int(1876))),
+            1876u16.to_be_bytes()
+        );
+        // Cut to the width, never more bytes.
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Byte, SlotValue::Int(300))),
+            [44]
+        );
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Short, SlotValue::Int(-1))),
+            [0xFF, 0xFF]
+        );
+    }
+
+    #[test]
+    fn a_byte_or_short_slot_keeps_its_width_whatever_value_it_holds() {
+        let values = [
+            SlotValue::Null,
+            SlotValue::Bool(true),
+            SlotValue::Float(3.7),
+            SlotValue::Float(f32::NAN),
+            SlotValue::Float(f32::INFINITY),
+            SlotValue::Double(1e300),
+            SlotValue::Long(i64::MAX),
+            SlotValue::Str("x".into()),
+            SlotValue::Buf(vec![1, 2, 3]),
+        ];
+        for value in values {
+            assert_eq!(
+                raw_bytes(&typed(SoxValueType::Byte, value.clone())).len(),
+                1,
+                "{value:?}"
+            );
+            assert_eq!(
+                raw_bytes(&typed(SoxValueType::Short, value.clone())).len(),
+                2,
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Byte, SlotValue::Float(3.7))),
+            [3]
+        );
+        assert_eq!(raw_bytes(&typed(SoxValueType::Byte, SlotValue::Null)), [0]);
+    }
+
+    #[test]
+    fn other_slot_types_are_encoded_as_before() {
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Int, SlotValue::Int(1876))),
+            1876i32.to_be_bytes()
+        );
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Float, SlotValue::Float(1.5))),
+            1.5f32.to_be_bytes()
+        );
+        assert_eq!(
+            raw_bytes(&typed(SoxValueType::Bool, SlotValue::Bool(true))),
+            [1]
+        );
     }
 }
