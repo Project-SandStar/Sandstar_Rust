@@ -638,3 +638,25 @@ async fn invoke_set_true_without_a_bool_slot_is_refused() {
         assert_eq!(slot_of(&state, id, 1), SlotValue::Float(42.0), "{name}");
     }
 }
+
+/// A byte slot takes 0 to 255 over REST; a value outside is refused and
+/// the slot keeps what it had (S-124).
+#[tokio::test]
+async fn write_slot_refuses_a_byte_out_of_range() {
+    let (ctx, id, state) = boot_with_actions(None).await;
+    {
+        let mut tree = state.tree.write().unwrap();
+        let slot = &mut tree.get_mut(id).unwrap().slots[1];
+        slot.type_id = sandstar_server::sox::SoxValueType::Byte as u8;
+        slot.value = SlotValue::Int(8);
+    }
+    let path = format!("/api/sox/comp/{id}/slot/1");
+    for bad in [json!(-1), json!(256), json!(300), json!(1.5)] {
+        let (s, b) = http("PUT", &ctx.host_port, &path, Some(json!({ "value": bad }))).await;
+        assert_eq!(s, 400, "value {bad}: answer={b}");
+        assert_eq!(slot_of(&state, id, 1), SlotValue::Int(8), "value {bad}");
+    }
+    let (s, b) = http("PUT", &ctx.host_port, &path, Some(json!({ "value": 255 }))).await;
+    assert_eq!(s, 204, "answer={b}");
+    assert_eq!(slot_of(&state, id, 1), SlotValue::Int(255));
+}
