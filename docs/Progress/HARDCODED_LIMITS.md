@@ -36,6 +36,7 @@
 > - `/live` `LOG_PREVIEW_BYTES` = 240 (`rest/live.rs:57`, R-6/S-24): RX/TX log preview, cut back to a UTF-8 character boundary.
 > - GPIO60 retry every 20 watchdog kicks, at most 30 retries (`watchdog.rs`).
 > - systemd unit: `WatchdogSec=10`, `MemoryLimit=128M`.
+> - Sedona `byte` slot 0 to 255, `short` slot 0 to 65535 (both unsigned; `rest/sox_api.rs` `json_to_slot_value`, S-124): a JSON or REST write outside the range is refused, not cut.
 
 Comprehensive list of all hardcoded limits and constants across the Sandstar Rust codebase.
 Audited: 2026-03-10

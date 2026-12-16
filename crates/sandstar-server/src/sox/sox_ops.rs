@@ -1155,6 +1155,85 @@ mod tests {
         assert_eq!(slot_value(&state, A, S_INT), SlotValue::Int(0));
     }
 
+    // ── byte and short slots take only what fits their width (S-124) ──
+
+    #[test]
+    fn a_byte_or_short_value_outside_its_range_is_not_a_value() {
+        let byte = SoxValueType::Byte as u8;
+        let short = SoxValueType::Short as u8;
+        for (ty, good, bad) in [
+            (byte, [0i64, 8, 255], [-1i64, 256, 300, i64::MAX]),
+            (short, [0, 1876, 65_535], [-1, 65_536, 70_000, i64::MIN]),
+        ] {
+            for v in good {
+                assert_eq!(
+                    json_to_slot_value(&json!(v), ty),
+                    Some(SlotValue::Int(v as i32)),
+                    "type {ty} value {v}"
+                );
+            }
+            for v in bad {
+                assert_eq!(
+                    json_to_slot_value(&json!(v), ty),
+                    None,
+                    "type {ty} value {v}"
+                );
+            }
+            for other in [json!(1.5), json!("8"), json!(true), json!(null)] {
+                assert_eq!(
+                    json_to_slot_value(&other, ty),
+                    None,
+                    "type {ty} value {other}"
+                );
+            }
+        }
+        // An int slot keeps the whole i32 range.
+        assert_eq!(
+            json_to_slot_value(&json!(-70_000), SoxValueType::Int as u8),
+            Some(SlotValue::Int(-70_000))
+        );
+    }
+
+    #[test]
+    fn write_slot_refuses_a_byte_or_short_out_of_range_and_keeps_the_value() {
+        for (ty, bad, edge, bytes) in [
+            (SoxValueType::Byte, [-1i64, 256, 300], 255i64, vec![0xFFu8]),
+            (
+                SoxValueType::Short,
+                [-1, 65_536, 70_000],
+                65_535,
+                vec![0xFF, 0xFF],
+            ),
+        ] {
+            let state = make_state();
+            {
+                let mut tree = state.tree.write().unwrap();
+                let slot = &mut tree.get_mut(A).unwrap().slots[S_INT];
+                slot.type_id = ty as u8;
+                slot.value = SlotValue::Int(8);
+            }
+            for v in bad {
+                assert_eq!(
+                    err_code(apply(&state, write(A, S_INT, json!(v)))),
+                    "BAD_REQUEST",
+                    "{ty:?} {v} accepted"
+                );
+                assert_eq!(
+                    slot_value(&state, A, S_INT),
+                    SlotValue::Int(8),
+                    "{ty:?} {v}"
+                );
+            }
+            ok(apply(&state, write(A, S_INT, json!(edge))));
+            assert_eq!(slot_value(&state, A, S_INT), SlotValue::Int(edge as i32));
+            // What a client reads on the wire is what was written.
+            let tree = state.tree.read().unwrap();
+            let mut raw = Vec::new();
+            crate::sox::sox_handlers::encode_slot_raw(&mut raw, &tree.get(A).unwrap().slots[S_INT]);
+            assert_eq!(raw, bytes, "{ty:?}");
+        }
+    }
+
     // ── add / delete / rename ──────────────────────
 
     fn add(parent_id: u16, name: &str) -> SoxOp {

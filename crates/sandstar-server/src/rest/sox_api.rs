@@ -285,10 +285,17 @@ pub(crate) fn json_to_slot_value(json: &serde_json::Value, type_id: u8) -> Optio
             .map(SlotValue::Float),
         t if t == SoxValueType::Double as u8 => json.as_f64().map(SlotValue::Double),
         t if t == SoxValueType::Buf as u8 => json.as_str().map(|s| SlotValue::Str(s.to_string())),
-        // Byte / Short treated as Int
-        t if t == SoxValueType::Byte as u8 || t == SoxValueType::Short as u8 => {
-            json_i32(json).map(SlotValue::Int)
-        }
+        // Byte and short are unsigned and kept as Int. A value outside the
+        // slot's range is refused, not cut: on the wire it would be cut to
+        // the slot's width and read differently there than here (S-124).
+        t if t == SoxValueType::Byte as u8 => json
+            .as_i64()
+            .and_then(|v| u8::try_from(v).ok())
+            .map(|v| SlotValue::Int(i32::from(v))),
+        t if t == SoxValueType::Short as u8 => json
+            .as_i64()
+            .and_then(|v| u16::try_from(v).ok())
+            .map(|v| SlotValue::Int(i32::from(v))),
         _ => None,
     }
 }
