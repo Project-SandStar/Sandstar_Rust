@@ -1309,8 +1309,12 @@ impl ComponentTree {
     /// Channel-mapped and system components are excluded.
     pub fn save_user_components(&self) -> Result<(), String> {
         let path = self.resolve_persist_path();
-        let user_comps: Vec<&VirtualComponent> = self
-            .user_added_ids
+        // In id order: the set has no order of its own, and a file whose
+        // order changed on every save could not be compared with its last
+        // copy (S-126).
+        let mut user_ids: Vec<u16> = self.user_added_ids.iter().copied().collect();
+        user_ids.sort_unstable();
+        let user_comps: Vec<&VirtualComponent> = user_ids
             .iter()
             .filter_map(|id| self.components.get(id))
             .collect();
@@ -1351,7 +1355,7 @@ impl ComponentTree {
 
         let data = PersistData {
             components: user_comps.into_iter().cloned().collect(),
-            user_added_ids: self.user_added_ids.iter().copied().collect(),
+            user_added_ids: user_ids,
             next_comp_id: self.next_id,
             name_table: name_entries,
             channel_comps: Some(channel_comps),
@@ -13277,6 +13281,51 @@ mod tests {
             .load_user_components()
             .expect("load should succeed even with no file");
         assert_eq!(loaded, 0);
+    }
+
+    #[test]
+    fn the_saved_file_lists_components_in_id_order_and_does_not_change_between_saves() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let persist_str = persist_path.to_str().unwrap().to_string();
+
+        let build = || {
+            let mut tree = ComponentTree::from_channels(&[]);
+            tree.set_persist_path(persist_str.clone());
+            let mut ids = Vec::new();
+            for n in 0..40 {
+                let id = tree.next_comp_id();
+                tree.add(VirtualComponent {
+                    comp_id: id,
+                    parent_id: 6,
+                    name: format!("c{n}"),
+                    type_name: "test::Thing".into(),
+                    kit_id: 99,
+                    type_id: 1,
+                    children: Vec::new(),
+                    slots: Vec::new(),
+                    links: Vec::new(),
+                });
+                tree.mark_user_added(id);
+                ids.push(id);
+            }
+            (tree, ids)
+        };
+
+        // Two trees with the same content: each set has its own hash seed,
+        // so an order taken from the set differs between them.
+        let (first, ids) = build();
+        first.save_user_components().expect("save");
+        let one = std::fs::read_to_string(&persist_path).expect("read");
+        let (second, _) = build();
+        second.save_user_components().expect("save");
+        let two = std::fs::read_to_string(&persist_path).expect("read");
+        assert_eq!(one, two, "the same content must give the same file");
+
+        let data: PersistData = serde_json::from_str(&one).expect("parse");
+        let saved: Vec<u16> = data.components.iter().map(|c| c.comp_id).collect();
+        assert_eq!(saved, ids, "components are in id order");
+        assert_eq!(data.user_added_ids, ids, "ids are in order");
     }
 
     #[test]

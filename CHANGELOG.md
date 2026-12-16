@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **The saved component file keeps the same order between saves** (S-126). `sox_components.json` listed the user components and `user_added_ids` in the order of a hash set, which changed on every start and often on every save, so two copies with the same content could not be compared by checksum. Both are now written in component id order. The file loads as before; an existing file is rewritten in the new order at the next save.
+
 ## [2.25.0] — 2026-12-16
 
 ### Fixed
