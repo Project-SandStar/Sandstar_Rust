@@ -7947,6 +7947,17 @@ pub fn handle_reorder(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse
 /// Index of the slot a `set` / `setNull` action writes: the component's
 /// `out`, or its `in` when it has no `out` (the `Write*` types). Action
 /// slots are never a target.
+/// The actions this server carries out. Every other action a kit declares
+/// (`restart`, `reboot`, `quit`, `reset`, `query` …) has no handler here:
+/// invoking one is refused on every path instead of being answered as done
+/// with nothing run (R-74, S-123).
+pub(crate) fn is_supported_action(name: &str) -> bool {
+    matches!(
+        name,
+        "set" | "setNull" | "setTrue" | "setFalse" | "save" | "hibernate"
+    )
+}
+
 pub(crate) fn action_target_index(slots: &[VirtualSlot]) -> Option<usize> {
     let named = |name: &str| {
         slots
@@ -7954,6 +7965,15 @@ pub(crate) fn action_target_index(slots: &[VirtualSlot]) -> Option<usize> {
             .position(|s| s.name == name && s.flags & SLOT_FLAG_ACTION == 0)
     };
     named("out").or_else(|| named("in"))
+}
+
+/// The slot `setTrue` and `setFalse` write: the first bool property. The
+/// same on every path, so a component without one is refused instead of
+/// getting a bool stored in a slot of another type (S-123).
+pub(crate) fn bool_target_index(slots: &[VirtualSlot]) -> Option<usize> {
+    slots
+        .iter()
+        .position(|s| s.type_id == SoxValueType::Bool as u8 && s.flags & SLOT_FLAG_ACTION == 0)
 }
 
 /// invoke ('k') — invoke an action on a component.
@@ -7981,8 +8001,21 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         let Some(action) = comp.slots.get(slot_id as usize) else {
             return error_msg(req.cmd, req.req_id, "invoke: slot not found");
         };
+        // A property is not invoked, and an action without a handler is
+        // not answered as done (S-123).
+        if action.flags & SLOT_FLAG_ACTION == 0 {
+            return error_msg(req.cmd, req.req_id, "invoke: not an action");
+        }
+        if !is_supported_action(&action.name) {
+            return error_msg(req.cmd, req.req_id, "invoke: action not supported");
+        }
         // Find the writable output: "out" for Const*, "in" for Write*
-        let target = action_target_index(&comp.slots).and_then(|i| comp.slots.get(i));
+        let target_index = if matches!(action.name.as_str(), "setTrue" | "setFalse") {
+            bool_target_index(&comp.slots)
+        } else {
+            action_target_index(&comp.slots)
+        };
+        let target = target_index.and_then(|i| comp.slots.get(i));
         let tname = target.map(|s| s.name.clone()).unwrap_or_default();
         let ttype = target
             .map(|s| s.type_id)
@@ -7993,7 +8026,11 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     tracing::info!(comp_id, slot_id, action = %action_name, target = %target_slot, "SOX: invoke");
 
     // Nothing to set on a component with neither `out` nor `in` (S-119).
-    if matches!(action_name.as_str(), "set" | "setNull") && target_slot.is_empty() {
+    if matches!(
+        action_name.as_str(),
+        "set" | "setNull" | "setTrue" | "setFalse"
+    ) && target_slot.is_empty()
+    {
         return error_msg(req.cmd, req.req_id, "invoke: component has no slot to set");
     }
 
@@ -8029,10 +8066,9 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
             }
             None // no slot value change
         }
-        _ => {
-            // Unknown action — try parsing as float
-            reader.read_f32().map(SlotValue::Float)
-        }
+        // Refused above; an unknown action used to write its argument to
+        // the output as a float (S-123).
+        _ => None,
     };
 
     if let Some(val) = new_value {
@@ -17788,6 +17824,136 @@ mod tests {
         payload.extend_from_slice(&10.0f32.to_be_bytes());
         assert_eq!(invoke_with(&mut tree, payload).cmd, b'!');
         assert_eq!(const_out(&tree, id), SlotValue::Float(42.0));
+    }
+
+    // ── invoke: an action without a handler is refused (S-123) ──
+
+    #[test]
+    fn only_the_six_handled_actions_are_supported() {
+        for name in ["set", "setNull", "setTrue", "setFalse", "save", "hibernate"] {
+            assert!(is_supported_action(name), "{name}");
+        }
+        for name in [
+            "restart", "reboot", "quit", "reset", "query", "", "Set", "sét",
+        ] {
+            assert!(!is_supported_action(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn invoke_of_an_action_without_a_handler_is_refused_and_writes_nothing() {
+        for name in ["restart", "reboot", "quit", "reset"] {
+            let (mut tree, id) = tree_with_const_float();
+            tree.get_mut(id).unwrap().slots.push(VirtualSlot {
+                name: name.into(),
+                type_id: SoxValueType::Void as u8,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            });
+            // Without an argument, with a float (it used to go to `out`),
+            // and with an argument cut short.
+            for extra in [&[][..], &10.0f32.to_be_bytes()[..], &[0x41][..]] {
+                let mut payload = id.to_be_bytes().to_vec();
+                payload.push(3);
+                payload.extend_from_slice(extra);
+                assert_eq!(
+                    invoke_with(&mut tree, payload).cmd,
+                    b'!',
+                    "{name} {extra:?}"
+                );
+                assert_eq!(const_out(&tree, id), SlotValue::Float(42.0), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn invoke_of_a_slot_that_is_not_an_action_is_refused() {
+        let (mut tree, id) = tree_with_const_float();
+        // Slot 1 is `out`, a property.
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(1);
+        payload.extend_from_slice(&10.0f32.to_be_bytes());
+        assert_eq!(invoke_with(&mut tree, payload).cmd, b'!');
+        assert_eq!(const_out(&tree, id), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn invoke_set_true_without_a_bool_slot_is_refused_and_writes_nothing() {
+        for name in ["setTrue", "setFalse"] {
+            let (mut tree, id) = tree_with_const_float();
+            tree.get_mut(id).unwrap().slots.push(VirtualSlot {
+                name: name.into(),
+                type_id: SoxValueType::Void as u8,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            });
+            let mut payload = id.to_be_bytes().to_vec();
+            payload.push(3);
+            assert_eq!(invoke_with(&mut tree, payload).cmd, b'!', "{name}");
+            // `out` is a float: it does not get a bool.
+            assert_eq!(const_out(&tree, id), SlotValue::Float(42.0), "{name}");
+        }
+    }
+
+    #[test]
+    fn invoke_set_true_writes_the_bool_slot_whatever_its_name() {
+        let (mut tree, id) = tree_with_const_float();
+        {
+            let comp = tree.get_mut(id).unwrap();
+            comp.slots.push(VirtualSlot {
+                name: "state".into(),
+                type_id: SoxValueType::Bool as u8,
+                flags: 0,
+                value: SlotValue::Bool(false),
+            });
+            comp.slots.push(VirtualSlot {
+                name: "setTrue".into(),
+                type_id: SoxValueType::Void as u8,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            });
+        }
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(4);
+        assert_ne!(invoke_with(&mut tree, payload).cmd, b'!');
+        assert_eq!(tree.get(id).unwrap().slots[3].value, SlotValue::Bool(true));
+        assert_eq!(const_out(&tree, id), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn the_app_and_platform_actions_without_a_handler_are_refused() {
+        let db = std::sync::Arc::new(ManifestDb::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../SedonaRepo/2026-03-11_21-56-18/manifests"
+        )));
+        let mut tree = ComponentTree::from_channels_with_manifest(&[], db);
+        let mut refused = 0;
+        for comp_id in [0u16, 4] {
+            let actions: Vec<(usize, String)> = tree
+                .get(comp_id)
+                .unwrap()
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.flags & SLOT_FLAG_ACTION != 0)
+                .map(|(i, s)| (i, s.name.clone()))
+                .collect();
+            for (index, name) in actions {
+                if is_supported_action(&name) {
+                    continue;
+                }
+                let mut payload = comp_id.to_be_bytes().to_vec();
+                payload.push(index as u8);
+                assert_eq!(
+                    invoke_with(&mut tree, payload).cmd,
+                    b'!',
+                    "{comp_id} {name}"
+                );
+                refused += 1;
+            }
+        }
+        // quit, restart, reboot on the app; restart, reboot on plat.
+        assert_eq!(refused, 5);
     }
 
     #[test]

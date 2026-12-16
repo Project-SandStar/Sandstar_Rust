@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **An action the server does not carry out is refused instead of being answered as done** (R-74, S-123). Only `set`, `setNull`, `setTrue`, `setFalse`, `save` and `hibernate` have a handler. Any other action a kit declares (`restart`, `reboot`, `quit` on the app and the platform service since 2.24.0, `reset`, `query` and the like on other types) was answered as done with nothing run. On binary SOX an unknown action that came with four bytes wrote them as a float to the component's `out` or `in`; on REST a value sent with one was written to the action slot itself. All three paths (binary SOX, `/live` and `/api/rows`, REST `invoke`) now answer with an error and change nothing; invoking a slot that is not an action is refused the same way. `setTrue` and `setFalse` write the first bool property on every path (binary SOX wrote `out` or `in` whatever its type) and are refused on a component that has none. Affected clients: the editor, Sedona Workbench, REST callers. The editor's kit install and uninstall call `restart` on the app and report the failure, as they did before 2.24.0.
+
 ## [2.24.0] — 2026-12-16
 
 ### Fixed
