@@ -549,12 +549,13 @@ async fn invoke_set_without_a_usable_value_is_refused_and_sets_nothing() {
 }
 
 #[tokio::test]
-async fn invoke_set_null_clears_out() {
+async fn invoke_set_null_puts_the_null_float_in_out() {
     let (ctx, id, state) = boot_with_actions(None).await;
     let path = format!("/api/sox/comp/{id}/invoke/setNull");
     let (s, b) = http("POST", &ctx.host_port, &path, None).await;
     assert_eq!(s, 204, "body={b}");
-    assert_eq!(slot_of(&state, id, 1), SlotValue::Null);
+    // `out` is a float: its null is NaN (S-129).
+    assert!(matches!(slot_of(&state, id, 1), SlotValue::Float(v) if v.is_nan()));
 }
 
 #[tokio::test]

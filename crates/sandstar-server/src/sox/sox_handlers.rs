@@ -40,11 +40,35 @@ pub enum SlotValue {
     Bool(bool),
     Int(i32),
     Long(i64),
-    Float(f32),
-    Double(f64),
+    /// A float that is not a number is Sedona's null float. JSON has no
+    /// such number and writes it as `null`; read back, that is NaN again.
+    /// Without this a saved file holding one could not be loaded at all
+    /// (S-129).
+    Float(#[serde(deserialize_with = "f32_or_nan")] f32),
+    Double(#[serde(deserialize_with = "f64_or_nan")] f64),
     Str(String),
     Buf(Vec<u8>),
     Null,
+}
+
+fn f32_or_nan<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(f32::NAN))
+}
+
+fn f64_or_nan<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::NAN))
+}
+
+/// The null value of a slot type, as Sedona has it: NaN for `float` and
+/// `double`, a null `bool` (2 on the wire); the integer types and `Buf`
+/// have none (S-129).
+pub fn null_for_type(type_id: u8) -> Option<SlotValue> {
+    match SoxValueType::from_byte(type_id)? {
+        SoxValueType::Float => Some(SlotValue::Float(f32::NAN)),
+        SoxValueType::Double => Some(SlotValue::Double(f64::NAN)),
+        SoxValueType::Bool | SoxValueType::Void => Some(SlotValue::Null),
+        _ => None,
+    }
 }
 
 impl SlotValue {
@@ -1419,8 +1443,42 @@ impl ComponentTree {
         let json =
             std::fs::read_to_string(&path).map_err(|e| format!("read error ({path}): {e}"))?;
 
-        let mut data: PersistData =
-            serde_json::from_str(&json).map_err(|e| format!("deserialize error ({path}): {e}"))?;
+        let mut data: PersistData = match serde_json::from_str(&json) {
+            Ok(data) => data,
+            Err(e) => {
+                // The tree starts without the user's components, and the
+                // next save writes this file anew: keep what could not be
+                // read beside it, so that it can be repaired (S-129). An
+                // earlier copy is not replaced.
+                let kept = format!("{path}.unreadable");
+                if Path::new(&kept).exists() {
+                    tracing::error!(path, kept, "SOX: saved components cannot be read; an earlier unreadable copy is already kept and is left as it is");
+                } else {
+                    match std::fs::copy(&path, &kept) {
+                        Ok(_) => tracing::error!(
+                            path,
+                            kept,
+                            "SOX: saved components cannot be read; a copy is kept"
+                        ),
+                        Err(copy_err) => {
+                            tracing::error!(path, kept, error = %copy_err, "SOX: saved components cannot be read and no copy could be kept")
+                        }
+                    }
+                }
+                return Err(format!("deserialize error ({path}): {e}"));
+            }
+        };
+        // A file from before S-129 can hold `Null` in a float slot (from
+        // `setNull`); it is that type's null now.
+        for slot in data.components.iter_mut().flat_map(|c| c.slots.iter_mut()) {
+            let is_real = slot.type_id == SoxValueType::Float as u8
+                || slot.type_id == SoxValueType::Double as u8;
+            if is_real && slot.value == SlotValue::Null {
+                if let Some(null) = null_for_type(slot.type_id) {
+                    slot.value = null;
+                }
+            }
+        }
 
         let records_channels = data.channel_comps.is_some();
         let Reconciled {
@@ -2080,7 +2138,7 @@ impl ComponentTree {
                 if let Some(comp) = self.components.get_mut(&cf_id) {
                     if let Some(out_slot) = comp.slots.get_mut(1) {
                         // slot 1 = "out" for ConstFloat
-                        if out_slot.value != value {
+                        if !same_value(&out_slot.value, &value) {
                             // The bridge held a value that never went to
                             // the channel component (a stall, an unfed
                             // input): the engine's newer value wins, and
@@ -2357,7 +2415,9 @@ impl ComponentTree {
         for (value, to_comp, to_slot) in transfers {
             if let Some(comp) = self.components.get_mut(&to_comp) {
                 if let Some(slot) = comp.slots.get_mut(to_slot as usize) {
-                    if slot.value != value {
+                    // NaN is a float's null and equal to itself here: a
+                    // slot that keeps holding it has not changed (S-129).
+                    if !same_value(&slot.value, &value) {
                         slot.value = value;
                         changed_set.insert(to_comp);
                     }
@@ -3002,7 +3062,7 @@ impl ComponentTree {
                 let mut comp_changed = false;
                 for (slot_idx, new_value) in slot_updates {
                     if let Some(slot) = comp.slots.get_mut(slot_idx) {
-                        if slot.value != new_value {
+                        if !same_value(&slot.value, &new_value) {
                             slot.value = new_value;
                             comp_changed = true;
                         }
@@ -3086,7 +3146,7 @@ impl ComponentTree {
 
             if let Some(comp) = self.components.get_mut(&comp_id) {
                 if let Some(out_slot) = comp.slots.get_mut(out_slot_idx) {
-                    if out_slot.value != value {
+                    if !same_value(&out_slot.value, &value) {
                         out_slot.value = value;
                         changed.push(comp_id);
                     }
@@ -3153,7 +3213,7 @@ impl ComponentTree {
                     }
                     if let Some(comp) = self.components.get_mut(&cid) {
                         if let Some(out_slot) = comp.slots.get_mut(6) {
-                            if out_slot.value != value {
+                            if !same_value(&out_slot.value, &value) {
                                 out_slot.value = value;
                                 changed.push(cid);
                             }
@@ -3760,7 +3820,9 @@ fn link_value_fits(type_id: u8, value: &SlotValue) -> bool {
         return true;
     };
     match (slot_type, value) {
-        (SoxValueType::Void, _) | (_, SlotValue::Null) => true,
+        // A null `bool` goes into a `bool` slot. The null of a `float` is
+        // NaN and goes as a float; the integer types have no null.
+        (SoxValueType::Void, _) | (SoxValueType::Bool, SlotValue::Null) => true,
         (SoxValueType::Bool, SlotValue::Bool(_)) => true,
         (SoxValueType::Byte, SlotValue::Int(v)) => u8::try_from(*v).is_ok(),
         (SoxValueType::Short, SlotValue::Int(v)) => u16::try_from(*v).is_ok(),
@@ -3927,9 +3989,34 @@ fn narrow_int_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
     })
 }
 
+/// The bytes of a slot that holds `Null`; `None` when the slot holds a
+/// value, or is of a type with nothing on the wire (`void`, unknown).
+///
+/// A null written as no bytes at all made a client, which decodes by the
+/// slot's type, read every later slot from the wrong place (S-129). A null
+/// `bool` is 2 and a null `float` or `double` is NaN, as in Sedona. The
+/// other types have no null: a slot of one that still holds `Null` is
+/// written as zero in its own width, so that the frame stays whole.
+fn null_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
+    if slot.value != SlotValue::Null {
+        return None;
+    }
+    match SoxValueType::from_byte(slot.type_id)? {
+        SoxValueType::Bool => Some(vec![2]),
+        SoxValueType::Float => Some(f32::NAN.to_be_bytes().to_vec()),
+        SoxValueType::Double => Some(f64::NAN.to_be_bytes().to_vec()),
+        SoxValueType::Int => Some(vec![0; 4]),
+        SoxValueType::Long => Some(vec![0; 8]),
+        // An empty Buf: its two-byte length.
+        SoxValueType::Buf => Some(vec![0; 2]),
+        // Byte and Short are written by `narrow_int_bytes`.
+        SoxValueType::Byte | SoxValueType::Short | SoxValueType::Void => None,
+    }
+}
+
 /// Encode a slot's value into the response payload, by the slot's type.
 pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
-    match narrow_int_bytes(slot) {
+    match narrow_int_bytes(slot).or_else(|| null_bytes(slot)) {
         Some(bytes) => {
             resp.write_bytes(&bytes);
         }
@@ -3939,7 +4026,7 @@ pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
 
 /// Encode a slot's value into a raw byte vector, by the slot's type.
 pub fn encode_slot_raw(buf: &mut Vec<u8>, slot: &VirtualSlot) {
-    match narrow_int_bytes(slot) {
+    match narrow_int_bytes(slot).or_else(|| null_bytes(slot)) {
         Some(bytes) => buf.extend_from_slice(&bytes),
         None => encode_slot_value_raw(buf, &slot.value),
     }
@@ -4011,7 +4098,11 @@ pub fn encode_slot_value_raw(buf: &mut Vec<u8>, value: &SlotValue) {
 /// Decode a slot value from a SoxReader given a type ID.
 pub fn decode_slot_value(reader: &mut SoxReader<'_>, type_id: u8) -> Option<SlotValue> {
     match type_id {
-        t if t == SoxValueType::Bool as u8 => reader.read_u8().map(|v| SlotValue::Bool(v != 0)),
+        // 2 is Sedona's null bool; it was read as `true` (S-129).
+        t if t == SoxValueType::Bool as u8 => reader.read_u8().map(|v| match v {
+            2 => SlotValue::Null,
+            v => SlotValue::Bool(v != 0),
+        }),
         t if t == SoxValueType::Int as u8 => reader.read_i32().map(SlotValue::Int),
         t if t == SoxValueType::Long as u8 => {
             // Read 8 bytes for i64
@@ -8133,7 +8224,8 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
             let arg = if target_type == SoxValueType::Int as u8 {
                 reader.read_i32().map(SlotValue::Int)
             } else if target_type == SoxValueType::Bool as u8 {
-                reader.read_u8().map(|v| SlotValue::Bool(v != 0))
+                // Read as a write is: 2 is the null bool (S-129).
+                decode_slot_value(&mut reader, target_type)
             } else {
                 reader.read_f32().map(SlotValue::Float)
             };
@@ -8146,7 +8238,14 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         }
         "setTrue" => Some(SlotValue::Bool(true)),
         "setFalse" => Some(SlotValue::Bool(false)),
-        "setNull" => Some(SlotValue::Null),
+        // The null of the slot's own type; a type without one is refused
+        // instead of being left holding a value it cannot hold (S-129).
+        "setNull" => match null_for_type(target_type) {
+            Some(null) => Some(null),
+            None => {
+                return error_msg(req.cmd, req.req_id, "invoke: this slot's type has no null");
+            }
+        },
         "save" | "hibernate" => {
             // Save/Hibernate: explicitly persist all user components to disk
             tracing::info!(action = %action_name, "SOX: saving user components");
@@ -13417,6 +13516,42 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_file_with_a_float_that_is_not_a_number_loads_again() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let persist_str = persist_path.to_str().unwrap().to_string();
+
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_str.clone());
+        let id = tree.next_comp_id();
+        let mut comp = typed_comp(id, SoxValueType::Float, SlotValue::Float(f32::NAN));
+        comp.parent_id = 6;
+        tree.add(comp);
+        tree.mark_user_added(id);
+        let other = tree.next_comp_id();
+        let mut comp = typed_comp(other, SoxValueType::Float, SlotValue::Float(2.5));
+        comp.parent_id = 6;
+        tree.add(comp);
+        tree.mark_user_added(other);
+        tree.save_user_components().expect("save");
+
+        let mut again = ComponentTree::from_channels(&[]);
+        again.set_persist_path(persist_str);
+        let loaded = again.load_user_components();
+        assert_eq!(
+            loaded,
+            Ok(2),
+            "file: {}",
+            std::fs::read_to_string(&persist_path).unwrap()
+        );
+        assert_eq!(
+            again.get(other).unwrap().slots[1].value,
+            SlotValue::Float(2.5)
+        );
+        assert!(matches!(again.get(id).unwrap().slots[1].value, SlotValue::Float(v) if v.is_nan()));
+    }
+
+    #[test]
     fn persist_delete_removes_from_user_added_ids() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let persist_path = dir.path().join("sox_components.json");
@@ -14520,11 +14655,8 @@ mod tests {
                 (T::Buf, SlotValue::Buf(vec![1, 2])),
                 (T::Buf, SlotValue::Buf(Vec::new())),
             ),
-            // Null goes anywhere, as before.
-            (
-                (T::Float, SlotValue::Null),
-                (T::Float, SlotValue::Float(1.0)),
-            ),
+            // A null bool goes into a bool slot.
+            ((T::Bool, SlotValue::Null), (T::Bool, SlotValue::Bool(true))),
             (
                 (T::Float, SlotValue::Null),
                 (T::Bool, SlotValue::Bool(true)),
@@ -14666,6 +14798,216 @@ mod tests {
             SlotValue::Float(72.5)
         );
         assert!(!tree.unfed_now.contains(&201));
+    }
+
+    #[test]
+    fn a_null_is_carried_as_the_null_of_its_own_type_only() {
+        use SoxValueType as T;
+        // A null float is NaN and goes as a float.
+        let got = carried(
+            (T::Float, SlotValue::Float(f32::NAN)),
+            (T::Float, SlotValue::Float(1.0)),
+        );
+        assert!(matches!(got, SlotValue::Float(v) if v.is_nan()));
+        // A null bool does not go into a slot of a type with no null, nor
+        // into a float.
+        for (target_type, kept) in [
+            (T::Int, SlotValue::Int(7)),
+            (T::Byte, SlotValue::Int(7)),
+            (T::Long, SlotValue::Long(7)),
+            (T::Float, SlotValue::Float(7.0)),
+            (T::Buf, SlotValue::Str("x".into())),
+        ] {
+            let got = carried((T::Bool, SlotValue::Null), (target_type, kept.clone()));
+            assert_eq!(got, kept, "{target_type:?}");
+        }
+    }
+
+    #[test]
+    fn the_null_of_a_type_is_what_sedona_has() {
+        use SoxValueType as T;
+        assert!(matches!(null_for_type(T::Float as u8), Some(SlotValue::Float(v)) if v.is_nan()));
+        assert!(matches!(null_for_type(T::Double as u8), Some(SlotValue::Double(v)) if v.is_nan()));
+        assert_eq!(null_for_type(T::Bool as u8), Some(SlotValue::Null));
+        for none in [T::Byte, T::Short, T::Int, T::Long, T::Buf] {
+            assert_eq!(null_for_type(none as u8), None, "{none:?}");
+        }
+        assert_eq!(null_for_type(200), None);
+    }
+
+    #[test]
+    fn a_slot_holding_null_takes_the_width_of_its_type_on_the_wire() {
+        use SoxValueType as T;
+        let cases: [(T, Vec<u8>); 9] = [
+            (T::Bool, vec![2]),
+            (T::Byte, vec![0]),
+            (T::Short, vec![0, 0]),
+            (T::Int, vec![0; 4]),
+            (T::Long, vec![0; 8]),
+            (T::Float, vec![0x7f, 0xc0, 0, 0]),
+            (T::Double, vec![0x7f, 0xf8, 0, 0, 0, 0, 0, 0]),
+            (T::Buf, vec![0, 0]),
+            (T::Void, vec![]),
+        ];
+        for (slot_type, bytes) in cases {
+            let slot = VirtualSlot {
+                name: "v".into(),
+                type_id: slot_type as u8,
+                flags: 0,
+                value: SlotValue::Null,
+            };
+            let mut raw = Vec::new();
+            encode_slot_raw(&mut raw, &slot);
+            assert_eq!(raw, bytes, "raw {slot_type:?}");
+            let mut resp = SoxResponse::success(SoxCmd::ReadProp, 1);
+            let before = resp.payload.len();
+            encode_slot(&mut resp, &slot);
+            assert_eq!(
+                &resp.payload[before..],
+                &bytes[..],
+                "response {slot_type:?}"
+            );
+        }
+        // A slot that holds a value is written as before.
+        let slot = VirtualSlot {
+            name: "v".into(),
+            type_id: T::Float as u8,
+            flags: 0,
+            value: SlotValue::Float(1.5),
+        };
+        let mut raw = Vec::new();
+        encode_slot_raw(&mut raw, &slot);
+        assert_eq!(raw, 1.5f32.to_be_bytes());
+    }
+
+    #[test]
+    fn a_bool_of_2_from_the_wire_is_the_null_bool() {
+        let decode = |bytes: &[u8]| {
+            let mut reader = SoxReader::new(bytes);
+            decode_slot_value(&mut reader, SoxValueType::Bool as u8)
+        };
+        assert_eq!(decode(&[0]), Some(SlotValue::Bool(false)));
+        assert_eq!(decode(&[1]), Some(SlotValue::Bool(true)));
+        assert_eq!(decode(&[2]), Some(SlotValue::Null));
+        assert_eq!(decode(&[3]), Some(SlotValue::Bool(true)));
+        assert_eq!(decode(&[]), None);
+    }
+
+    #[test]
+    fn a_saved_file_with_null_in_a_float_slot_loads_as_the_null_float() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let persist_str = persist_path.to_str().unwrap().to_string();
+
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_str.clone());
+        let float_id = tree.next_comp_id();
+        let mut comp = typed_comp(float_id, SoxValueType::Float, SlotValue::Null);
+        comp.parent_id = 6;
+        tree.add(comp);
+        tree.mark_user_added(float_id);
+        let bool_id = tree.next_comp_id();
+        let mut comp = typed_comp(bool_id, SoxValueType::Bool, SlotValue::Null);
+        comp.parent_id = 6;
+        tree.add(comp);
+        tree.mark_user_added(bool_id);
+        tree.save_user_components().expect("save");
+
+        let mut again = ComponentTree::from_channels(&[]);
+        again.set_persist_path(persist_str);
+        assert_eq!(again.load_user_components(), Ok(2));
+        assert!(matches!(
+            again.get(float_id).unwrap().slots[1].value,
+            SlotValue::Float(v) if v.is_nan()
+        ));
+        assert_eq!(again.get(bool_id).unwrap().slots[1].value, SlotValue::Null);
+    }
+
+    #[test]
+    fn a_slot_that_keeps_holding_the_null_float_does_not_count_as_changed() {
+        // A constant set to null feeds an adder: both stay NaN.
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(
+            300,
+            SoxValueType::Float,
+            SlotValue::Float(f32::NAN),
+        ));
+        tree.add(make_math_comp(201, NO_PARENT, "add", 2, 3));
+        assert!(tree.add_link(300, 1, 201, 2));
+
+        // The first passes carry the NaN in and compute the NaN out.
+        tree.execute_links();
+        tree.execute_components();
+        let held = |tree: &ComponentTree, slot: usize| matches!(tree.get(201).unwrap().slots[slot].value, SlotValue::Float(v) if v.is_nan());
+        assert!(held(&tree, 2), "the input took the null");
+        assert!(held(&tree, 1), "the sum of a null is a null, not 0");
+
+        // After that nothing changes, pass after pass.
+        for pass in 0..3 {
+            assert_eq!(
+                tree.execute_links(),
+                Vec::<u16>::new(),
+                "links, pass {pass}"
+            );
+            assert_eq!(
+                tree.execute_components(),
+                Vec::<u16>::new(),
+                "logic, pass {pass}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_file_that_cannot_be_read_is_kept_beside_itself() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let persist_str = persist_path.to_str().unwrap().to_string();
+        let kept = dir.path().join("sox_components.json.unreadable");
+        std::fs::write(&persist_path, "{ not json").unwrap();
+
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_str.clone());
+        assert!(tree.load_user_components().is_err());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
+
+        // A later save replaces the file; the copy stays.
+        tree.save_user_components().expect("save");
+        assert_ne!(
+            std::fs::read_to_string(&persist_path).unwrap(),
+            "{ not json"
+        );
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
+
+        // A second unreadable file does not replace the first copy.
+        std::fs::write(&persist_path, "[ other").unwrap();
+        let mut again = ComponentTree::from_channels(&[]);
+        again.set_persist_path(persist_str);
+        assert!(again.load_user_components().is_err());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_saved_double_that_is_not_a_number_loads_again() {
+        let json = serde_json::to_string(&SlotValue::Double(f64::NAN)).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SlotValue>(&json),
+            Ok(SlotValue::Double(v)) if v.is_nan()
+        ));
+        // An infinity is written the same way and comes back as NaN.
+        let json = serde_json::to_string(&SlotValue::Float(f32::INFINITY)).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<SlotValue>(&json),
+            Ok(SlotValue::Float(v)) if v.is_nan()
+        ));
+        // Numbers are read as before.
+        assert_eq!(
+            serde_json::from_str::<SlotValue>(r#"{"Float":2.5}"#).unwrap(),
+            SlotValue::Float(2.5)
+        );
+        assert_eq!(
+            serde_json::from_str::<SlotValue>(r#"{"Double":-1}"#).unwrap(),
+            SlotValue::Double(-1.0)
+        );
     }
 
     #[test]
@@ -18342,6 +18684,100 @@ mod tests {
         assert_ne!(invoke_with(&mut tree, payload).cmd, b'!');
         assert_eq!(tree.get(id).unwrap().slots[3].value, SlotValue::Bool(true));
         assert_eq!(const_out(&tree, id), SlotValue::Float(42.0));
+    }
+
+    #[test]
+    fn invoke_set_null_puts_the_null_of_the_slot_s_type_or_is_refused() {
+        use SoxValueType as T;
+        // (type of `out`, what it holds, what it holds after `setNull`;
+        // `None`: refused, nothing written)
+        let cases = [
+            (T::Float, SlotValue::Float(42.0), Some("nan")),
+            (T::Double, SlotValue::Double(42.0), Some("nan")),
+            (T::Bool, SlotValue::Bool(true), Some("null")),
+            (T::Int, SlotValue::Int(42), None),
+            (T::Byte, SlotValue::Int(42), None),
+            (T::Short, SlotValue::Int(42), None),
+            (T::Long, SlotValue::Long(42), None),
+            (T::Buf, SlotValue::Str("x".into()), None),
+        ];
+        for (slot_type, value, expected) in cases {
+            let (mut tree, id) = tree_with_const_float();
+            let action = {
+                let comp = tree.get_mut(id).unwrap();
+                comp.slots[1].type_id = slot_type as u8;
+                comp.slots[1].value = value.clone();
+                comp.slots.push(VirtualSlot {
+                    name: "setNull".into(),
+                    type_id: T::Void as u8,
+                    flags: SLOT_FLAG_ACTION,
+                    value: SlotValue::Null,
+                });
+                comp.slots.len() - 1
+            };
+            let mut payload = id.to_be_bytes().to_vec();
+            payload.push(action as u8);
+            let answer = invoke_with(&mut tree, payload);
+            let out = const_out(&tree, id);
+            match expected {
+                Some("nan") => {
+                    assert_ne!(answer.cmd, b'!', "{slot_type:?}");
+                    let is_nan = match out {
+                        SlotValue::Float(v) => v.is_nan(),
+                        SlotValue::Double(v) => v.is_nan(),
+                        _ => false,
+                    };
+                    assert!(is_nan, "{slot_type:?}: {out:?}");
+                }
+                Some(_) => {
+                    assert_ne!(answer.cmd, b'!', "{slot_type:?}");
+                    assert_eq!(out, SlotValue::Null, "{slot_type:?}");
+                }
+                None => {
+                    assert_eq!(answer.cmd, b'!', "{slot_type:?}");
+                    assert_eq!(out, value, "{slot_type:?}");
+                }
+            }
+            // Whatever it holds, the slot keeps the width of its type.
+            let mut raw = Vec::new();
+            encode_slot_raw(&mut raw, &tree.get(id).unwrap().slots[1]);
+            let width = match slot_type {
+                T::Bool | T::Byte => 1,
+                T::Short => 2,
+                T::Int | T::Float => 4,
+                T::Long | T::Double => 8,
+                _ => raw.len(),
+            };
+            assert_eq!(raw.len(), width, "{slot_type:?}");
+        }
+    }
+
+    #[test]
+    fn invoke_set_on_a_bool_takes_2_as_the_null_bool() {
+        for (arg, expected) in [
+            (0u8, SlotValue::Bool(false)),
+            (1, SlotValue::Bool(true)),
+            (2, SlotValue::Null),
+        ] {
+            let (mut tree, id) = tree_with_const_float();
+            let action = {
+                let comp = tree.get_mut(id).unwrap();
+                comp.slots[1].type_id = SoxValueType::Bool as u8;
+                comp.slots[1].value = SlotValue::Bool(true);
+                comp.slots.push(VirtualSlot {
+                    name: "set".into(),
+                    type_id: SoxValueType::Bool as u8,
+                    flags: SLOT_FLAG_ACTION,
+                    value: SlotValue::Null,
+                });
+                comp.slots.len() - 1
+            };
+            let mut payload = id.to_be_bytes().to_vec();
+            payload.push(action as u8);
+            payload.push(arg);
+            assert_ne!(invoke_with(&mut tree, payload).cmd, b'!', "arg {arg}");
+            assert_eq!(const_out(&tree, id), expected, "arg {arg}");
+        }
     }
 
     #[test]
