@@ -9,6 +9,11 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **A saved component file that holds a float that is not a number loads again** (S-129). JSON has no NaN or infinity, so such a float was saved as `null`, and the whole file was then refused at the next start: every user component and link was missing until the file was repaired by hand, and the next save wrote the file without them. `null` in a `float` or `double` slot is now read back as NaN (an infinity is not kept apart from it).
+- **A slot that holds no value keeps its width on the wire** (S-129). `setNull` left a typeless null in the slot, which was sent as no bytes at all, so a client read every later slot of that component from the wrong place. `setNull` now puts the null of the slot's own type there, as Sedona has it: NaN in a `float` or `double`, the null `bool` (2 on the wire). On a slot of a type with no null (`byte`, `short`, `int`, `long`, `Buf`) it is refused on all three invoke paths. A `bool` written or `set` as 2 is taken as null, not as `true`. A link carries a null `bool` only into a `bool` slot. A slot that keeps holding the null float does not count as changed at every pass. Logic still reads a null `bool` as `false`; what a component does with a null input is not changed here beyond a null float now being NaN where it was read as 0.
+- **A saved component file that cannot be read is kept** (S-129). The server then starts without the user's components and the next save writes the file anew, which lost the saved program for good. The unreadable file is now copied to `sox_components.json.unreadable` beside it first (an earlier copy is not replaced), with a `SOX: saved components cannot be read; a copy is kept` error in the log.
+
 ## [2.26.0] — 2026-12-17
 
 ### Fixed

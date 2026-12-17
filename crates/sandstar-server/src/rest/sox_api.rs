@@ -751,7 +751,14 @@ pub async fn invoke_action(
                     .into_response();
             };
             let value = if slot_name == "setNull" {
-                SlotValue::Null
+                // The null of the slot's own type (S-129).
+                match crate::sox::sox_handlers::null_for_type(target_slot.type_id) {
+                    Some(null) => null,
+                    None => {
+                        return (StatusCode::BAD_REQUEST, "this slot's type has no null")
+                            .into_response()
+                    }
+                }
             } else {
                 let Some(Json(req)) = body else {
                     return (StatusCode::BAD_REQUEST, "set needs a value").into_response();
