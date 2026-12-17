@@ -2,7 +2,7 @@
 
 Embedded IoT control engine for BeagleBone, replacing a C/C++ system.
 
-**Version:** 2.26.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.25.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,446 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
+**Version:** 2.27.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.26.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,446 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
 
 ## Overview
 
@@ -264,7 +264,7 @@ cargo test -p sandstar-server
 cargo test -- --ignored
 ```
 
-3,509 tests across the workspace in 2.26.0 (3,499 in 2.25.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
+3,521 tests across the workspace in 2.27.0 (3,509 in 2.26.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
 
 ## Development
 

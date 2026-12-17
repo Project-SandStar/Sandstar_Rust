@@ -490,10 +490,16 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
         "setNull" => {
             let target = crate::sox::sox_handlers::action_target_index(&comp.slots);
             match target.and_then(|index| comp.slots.get_mut(index)) {
-                Some(slot) => {
-                    slot.value = SlotValue::Null;
-                    written = target;
-                }
+                // The null of the slot's own type (S-129).
+                Some(slot) => match crate::sox::sox_handlers::null_for_type(slot.type_id) {
+                    Some(null) => {
+                        slot.value = null;
+                        written = target;
+                    }
+                    None => {
+                        return SoxResponse::error("BAD_REQUEST", "this slot's type has no null");
+                    }
+                },
                 None => {
                     return SoxResponse::error("BAD_REQUEST", "component has no slot to set");
                 }
@@ -1952,11 +1958,26 @@ mod tests {
     }
 
     #[test]
-    fn invoke_set_null_clears_out() {
+    fn invoke_set_null_puts_the_null_of_the_slot_s_type_in_out() {
         let state = make_state();
         let idx = add_action_comp(&state, &["setNull"]);
         ok(invoke(&state, idx[0]));
-        assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Null);
+        // `out` is a float: its null is NaN, not a value of another kind.
+        assert!(matches!(slot_value(&state, C, C_OUT), SlotValue::Float(v) if v.is_nan()));
+    }
+
+    #[test]
+    fn invoke_set_null_is_refused_on_a_type_without_a_null() {
+        let state = make_state();
+        let idx = add_action_comp(&state, &["setNull"]);
+        {
+            let mut tree = state.tree.write().unwrap();
+            let out = &mut tree.get_mut(C).unwrap().slots[C_OUT];
+            out.type_id = SoxValueType::Int as u8;
+            out.value = SlotValue::Int(7);
+        }
+        assert_eq!(err_code(invoke(&state, idx[0])), "BAD_REQUEST");
+        assert_eq!(slot_value(&state, C, C_OUT), SlotValue::Int(7));
     }
 
     #[test]
