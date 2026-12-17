@@ -276,6 +276,14 @@ pub struct ComponentTree {
     /// value that is not a number. Kept only to log each once (R-69).
     refused_links: HashSet<LinkKey>,
     refused_bridges: HashSet<(u16, u16)>,
+    /// Links between two components whose source value is, at the last
+    /// pass, not one the target slot's type can hold. They carry nothing;
+    /// the target keeps its value (S-127).
+    mismatched_links: HashSet<LinkKey>,
+    /// Links that were warned about for the above. A link stays here for
+    /// as long as it exists, so a value that moves in and out of a
+    /// `byte` range every pass is logged once, not every pass.
+    mismatch_warned: HashSet<LinkKey>,
     /// Components that keep state and were not evaluated at the last pass
     /// because an input they rest on has had no reading yet. Kept only to
     /// log each once (R-65).
@@ -488,6 +496,8 @@ impl ComponentTree {
             withheld_bridges: HashMap::new(),
             tainted_slots: HashMap::new(),
             refused_links: HashSet::new(),
+            mismatched_links: HashSet::new(),
+            mismatch_warned: HashSet::new(),
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
             nonfinite_comps: HashSet::new(),
@@ -525,6 +535,8 @@ impl ComponentTree {
             withheld_bridges: HashMap::new(),
             tainted_slots: HashMap::new(),
             refused_links: HashSet::new(),
+            mismatched_links: HashSet::new(),
+            mismatch_warned: HashSet::new(),
             refused_bridges: HashSet::new(),
             frozen_comps: HashSet::new(),
             nonfinite_comps: HashSet::new(),
@@ -2107,6 +2119,9 @@ impl ComponentTree {
         let mut settle_marks: Vec<((u16, u8), u16)> = Vec::new();
         let mut withheld_now: HashSet<(u16, u16)> = HashSet::new();
         let mut refused: Vec<(LinkKey, &'static str)> = Vec::new();
+        let mut mismatched: Vec<(LinkKey, u8, u8)> = Vec::new();
+        // Every link between two components that has both ends this pass.
+        let mut present: HashSet<LinkKey> = HashSet::new();
         // Links from a channel's `out` slot: carrying a value / held, this call.
         let mut carrying: HashSet<(u16, u16, u8)> = HashSet::new();
         let mut held: Vec<((u16, u16, u8), String)> = Vec::new();
@@ -2120,6 +2135,36 @@ impl ComponentTree {
                 // Read source slot value. A link whose source is gone feeds
                 // nothing, so it does not keep its target waiting either.
                 if let Some(src_comp) = self.components.get(&link.from_comp) {
+                    // A value the target slot's type cannot hold is not
+                    // copied into it (S-127): the link carries nothing this
+                    // pass and the target keeps its value. Nothing below
+                    // counts it as a link that fed its target, so a link
+                    // from a channel's `out` that never fits leaves its
+                    // target unfed (R-65) and what rests on it away from
+                    // channels. Links into a channel have their own rule
+                    // below.
+                    if !to_channel {
+                        present.insert((
+                            link.from_comp,
+                            link.from_slot,
+                            link.to_comp,
+                            link.to_slot,
+                        ));
+                        let ends = src_comp
+                            .slots
+                            .get(link.from_slot as usize)
+                            .zip(comp.slots.get(link.to_slot as usize));
+                        if let Some((src, dst)) = ends {
+                            if !link_value_fits(dst.type_id, &src.value) {
+                                mismatched.push((
+                                    (link.from_comp, link.from_slot, link.to_comp, link.to_slot),
+                                    src.value.type_id(),
+                                    dst.type_id,
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     if !to_channel {
                         linked.insert((link.to_comp, link.to_slot));
                     } else if link.to_slot != 6 {
@@ -2220,6 +2265,24 @@ impl ComponentTree {
             );
         }
         self.held_links = held_now;
+
+        let mut mismatched_now: HashSet<LinkKey> = HashSet::new();
+        for (key, value_type, slot_type) in mismatched {
+            if self.mismatch_warned.insert(key) {
+                tracing::warn!(
+                    from_comp = key.0,
+                    from_slot = key.1,
+                    to_comp = key.2,
+                    to_slot = key.3,
+                    value_type,
+                    slot_type,
+                    "SOX: link carries nothing: the value is not one the target slot's type can hold; the target keeps its value"
+                );
+            }
+            mismatched_now.insert(key);
+        }
+        self.mismatched_links = mismatched_now;
+        self.mismatch_warned.retain(|key| present.contains(key));
 
         // A link counts as fed from the pass after it first carried: what
         // was computed before that is still on its way through the links.
@@ -3681,6 +3744,31 @@ fn is_channel_number(value: &SlotValue) -> bool {
         SlotValue::Float(v) => v.is_finite(),
         SlotValue::Double(v) => v.is_finite(),
         SlotValue::Int(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a link may copy `value` into a slot of SOX type `type_id`.
+///
+/// The value has to be of the slot's own type; nothing is converted. A
+/// `byte` or `short` slot holds an integer and takes one only inside its
+/// range (0 to 255, 0 to 65535; both are unsigned). `Null` goes anywhere,
+/// as it did before. A slot whose type id is not a SOX value type is not
+/// checked.
+fn link_value_fits(type_id: u8, value: &SlotValue) -> bool {
+    let Some(slot_type) = SoxValueType::from_byte(type_id) else {
+        return true;
+    };
+    match (slot_type, value) {
+        (SoxValueType::Void, _) | (_, SlotValue::Null) => true,
+        (SoxValueType::Bool, SlotValue::Bool(_)) => true,
+        (SoxValueType::Byte, SlotValue::Int(v)) => u8::try_from(*v).is_ok(),
+        (SoxValueType::Short, SlotValue::Int(v)) => u16::try_from(*v).is_ok(),
+        (SoxValueType::Int, SlotValue::Int(_)) => true,
+        (SoxValueType::Long, SlotValue::Long(_)) => true,
+        (SoxValueType::Float, SlotValue::Float(_)) => true,
+        (SoxValueType::Double, SlotValue::Double(_)) => true,
+        (SoxValueType::Buf, SlotValue::Str(_) | SlotValue::Buf(_)) => true,
         _ => false,
     }
 }
@@ -9780,19 +9868,19 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "in1".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "in2".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
@@ -9825,7 +9913,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(out_value),
                 },
@@ -10103,7 +10191,7 @@ mod tests {
             },
             VirtualSlot {
                 name: "out".into(),
-                type_id: 4,
+                type_id: 6,
                 flags: 0,
                 value: SlotValue::Float(0.0),
             },
@@ -10111,7 +10199,7 @@ mod tests {
         for i in 0..num_inputs {
             slots.push(VirtualSlot {
                 name: format!("in{}", i + 1),
-                type_id: 4,
+                type_id: 6,
                 flags: 0,
                 value: SlotValue::Float(0.0),
             });
@@ -10484,13 +10572,13 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "x".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(10.0),
                 },
                 VirtualSlot {
                     name: "y".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(5.0),
                 },
@@ -10543,13 +10631,13 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "x".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(7.0),
                 },
                 VirtualSlot {
                     name: "y".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(7.0),
                 },
@@ -10602,7 +10690,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(42.7),
                 },
@@ -10634,7 +10722,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
@@ -10677,7 +10765,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
@@ -10689,13 +10777,13 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in1".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(10.0),
                 },
                 VirtualSlot {
                     name: "in2".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(20.0),
                 },
@@ -10730,7 +10818,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
@@ -10742,13 +10830,13 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in1".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(10.0),
                 },
                 VirtualSlot {
                     name: "in2".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(20.0),
                 },
@@ -10891,19 +10979,19 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(75.0),
                 },
                 VirtualSlot {
                     name: "rising".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(72.0),
                 },
                 VirtualSlot {
                     name: "falling".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(68.0),
                 },
@@ -10942,19 +11030,19 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(70.0),
                 },
                 VirtualSlot {
                     name: "rising".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(72.0),
                 },
                 VirtualSlot {
                     name: "falling".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(68.0),
                 },
@@ -10993,19 +11081,19 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(65.0),
                 },
                 VirtualSlot {
                     name: "rising".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(72.0),
                 },
                 VirtualSlot {
                     name: "falling".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(68.0),
                 },
@@ -11133,37 +11221,37 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(50.0),
                 },
                 VirtualSlot {
                     name: "inLow".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "inHigh".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(100.0),
                 },
                 VirtualSlot {
                     name: "outLow".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(55.0),
                 },
                 VirtualSlot {
                     name: "outHigh".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(85.0),
                 },
@@ -11199,13 +11287,13 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(42.5),
                 },
@@ -11284,7 +11372,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "in".into(),
-                    type_id: 2,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.6),
                 },
@@ -11342,7 +11430,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "delay".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(delay),
                 },
@@ -11382,7 +11470,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "delay".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(delay),
                 },
@@ -11450,25 +11538,25 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(min),
                 },
                 VirtualSlot {
                     name: "min".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(min),
                 },
                 VirtualSlot {
                     name: "max".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(max),
                 },
                 VirtualSlot {
                     name: "step".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(step),
                 },
@@ -11497,7 +11585,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "diff".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(diff),
                 },
@@ -11509,13 +11597,13 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "sp".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(sp),
                 },
                 VirtualSlot {
                     name: "cv".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(cv),
                 },
@@ -11569,7 +11657,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(out),
                 },
@@ -11587,19 +11675,19 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "step".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(step),
                 },
                 VirtualSlot {
                     name: "min".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(min),
                 },
                 VirtualSlot {
                     name: "max".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_CONFIG,
                     value: SlotValue::Float(max),
                 },
@@ -13405,7 +13493,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "f".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(3.14),
                 },
@@ -13652,7 +13740,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_RUNTIME,
                     value: SlotValue::Float(out_value),
                 },
@@ -13972,7 +14060,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 5,
+                    type_id: 6,
                     flags: SLOT_FLAG_RUNTIME,
                     value: SlotValue::Float(1.0),
                 },
@@ -14133,7 +14221,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: SLOT_FLAG_RUNTIME,
                     value: SlotValue::Float(0.0),
                 },
@@ -14306,13 +14394,300 @@ mod tests {
     fn a_link_from_the_status_slot_of_a_broken_channel_still_carries() {
         // Only `out` is a measurement; the status itself is always valid.
         let mut tree = linked_tree(0.0, "Down");
-        tree.add(make_source_comp(202, NO_PARENT, "sink", 0.0));
+        // The sink is a text slot: a link copies a value only into a slot
+        // of its own type (S-127).
+        tree.add(typed_comp(
+            202,
+            SoxValueType::Buf,
+            SlotValue::Str(String::new()),
+        ));
         assert!(tree.add_link(CHANNEL_COMP_BASE, 7, 202, 1));
         tree.execute_links();
         assert_eq!(
             tree.get(202).unwrap().slots[1].value,
             SlotValue::Str("Down".into())
         );
+    }
+
+    // ---- A link copies a value only into a slot of its type (S-127) ----
+
+    /// A component with one slot (index 1) of the given type and value.
+    fn typed_comp(comp_id: u16, slot_type: SoxValueType, value: SlotValue) -> VirtualComponent {
+        VirtualComponent {
+            comp_id,
+            parent_id: NO_PARENT,
+            name: format!("c{comp_id}"),
+            type_name: "test::Typed".into(),
+            kit_id: 2,
+            type_id: 255,
+            children: Vec::new(),
+            slots: vec![
+                VirtualSlot {
+                    name: "meta".into(),
+                    type_id: SoxValueType::Int as u8,
+                    flags: 0,
+                    value: SlotValue::Int(0),
+                },
+                VirtualSlot {
+                    name: "v".into(),
+                    type_id: slot_type as u8,
+                    flags: 0,
+                    value,
+                },
+            ],
+            links: Vec::new(),
+        }
+    }
+
+    /// Link 300.v to 301.v, run the links once, and give 301.v back.
+    fn carried(source: (SoxValueType, SlotValue), target: (SoxValueType, SlotValue)) -> SlotValue {
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(300, source.0, source.1));
+        tree.add(typed_comp(301, target.0, target.1));
+        assert!(tree.add_link(300, 1, 301, 1));
+        tree.execute_links();
+        tree.get(301).unwrap().slots[1].value.clone()
+    }
+
+    #[test]
+    fn a_link_does_not_copy_a_value_of_another_type() {
+        use SoxValueType as T;
+        // (source, target as it is, what the target holds afterwards)
+        let cases = [
+            (
+                (T::Bool, SlotValue::Bool(true)),
+                (T::Float, SlotValue::Float(1.5)),
+            ),
+            (
+                (T::Float, SlotValue::Float(2.5)),
+                (T::Bool, SlotValue::Bool(false)),
+            ),
+            (
+                (T::Int, SlotValue::Int(7)),
+                (T::Float, SlotValue::Float(1.5)),
+            ),
+            (
+                (T::Float, SlotValue::Float(2.5)),
+                (T::Int, SlotValue::Int(3)),
+            ),
+            (
+                (T::Float, SlotValue::Float(2.5)),
+                (T::Double, SlotValue::Double(4.0)),
+            ),
+            ((T::Int, SlotValue::Int(7)), (T::Long, SlotValue::Long(9))),
+            (
+                (T::Buf, SlotValue::Str("x".into())),
+                (T::Float, SlotValue::Float(1.5)),
+            ),
+            (
+                (T::Float, SlotValue::Float(2.5)),
+                (T::Buf, SlotValue::Str("kept".into())),
+            ),
+        ];
+        for (source, target) in cases {
+            let kept = target.1.clone();
+            let what = format!("{:?} -> {:?}", source, target);
+            assert_eq!(carried(source, target), kept, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_link_copies_a_value_of_the_slot_s_own_type() {
+        use SoxValueType as T;
+        let cases = [
+            (
+                (T::Bool, SlotValue::Bool(true)),
+                (T::Bool, SlotValue::Bool(false)),
+            ),
+            ((T::Int, SlotValue::Int(-7)), (T::Int, SlotValue::Int(0))),
+            (
+                (T::Long, SlotValue::Long(1 << 40)),
+                (T::Long, SlotValue::Long(0)),
+            ),
+            (
+                (T::Float, SlotValue::Float(2.5)),
+                (T::Float, SlotValue::Float(0.0)),
+            ),
+            (
+                (T::Double, SlotValue::Double(2.5)),
+                (T::Double, SlotValue::Double(0.0)),
+            ),
+            (
+                (T::Buf, SlotValue::Str("x".into())),
+                (T::Buf, SlotValue::Str(String::new())),
+            ),
+            (
+                (T::Buf, SlotValue::Buf(vec![1, 2])),
+                (T::Buf, SlotValue::Buf(Vec::new())),
+            ),
+            // Null goes anywhere, as before.
+            (
+                (T::Float, SlotValue::Null),
+                (T::Float, SlotValue::Float(1.0)),
+            ),
+            (
+                (T::Float, SlotValue::Null),
+                (T::Bool, SlotValue::Bool(true)),
+            ),
+        ];
+        for (source, target) in cases {
+            let sent = source.1.clone();
+            let what = format!("{:?} -> {:?}", source, target);
+            assert_eq!(carried(source, target), sent, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_link_into_a_byte_or_short_slot_carries_only_a_value_in_its_range() {
+        use SoxValueType as T;
+        let byte = |v: i32| carried((T::Int, SlotValue::Int(v)), (T::Byte, SlotValue::Int(1)));
+        assert_eq!(byte(0), SlotValue::Int(0));
+        assert_eq!(byte(255), SlotValue::Int(255));
+        assert_eq!(byte(256), SlotValue::Int(1), "kept");
+        assert_eq!(byte(-1), SlotValue::Int(1), "kept");
+
+        let short = |v: i32| carried((T::Int, SlotValue::Int(v)), (T::Short, SlotValue::Int(1)));
+        assert_eq!(short(65_535), SlotValue::Int(65_535));
+        assert_eq!(short(65_536), SlotValue::Int(1), "kept");
+        assert_eq!(short(-1), SlotValue::Int(1), "kept");
+
+        // What the client reads is what the slot holds.
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(300, T::Int, SlotValue::Int(300)));
+        tree.add(typed_comp(301, T::Byte, SlotValue::Int(9)));
+        assert!(tree.add_link(300, 1, 301, 1));
+        tree.execute_links();
+        let slot = &tree.get(301).unwrap().slots[1];
+        let mut raw = Vec::new();
+        encode_slot_raw(&mut raw, slot);
+        assert_eq!(raw, vec![9]);
+    }
+
+    #[test]
+    fn a_link_that_does_not_fit_is_recorded_once_and_forgotten_when_it_fits_or_goes() {
+        use SoxValueType as T;
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(300, T::Int, SlotValue::Int(300)));
+        tree.add(typed_comp(301, T::Byte, SlotValue::Int(9)));
+        assert!(tree.add_link(300, 1, 301, 1));
+
+        let changed = tree.execute_links();
+        assert!(!changed.contains(&301), "nothing changed on the target");
+        assert_eq!(tree.mismatched_links.len(), 1);
+        assert!(tree.mismatched_links.contains(&(300, 1, 301, 1)));
+        tree.execute_links();
+        assert_eq!(tree.mismatched_links.len(), 1, "still the same one");
+
+        // The source comes into range: the link carries, the record goes.
+        tree.get_mut(300).unwrap().slots[1].value = SlotValue::Int(200);
+        let changed = tree.execute_links();
+        assert!(changed.contains(&301));
+        assert_eq!(tree.get(301).unwrap().slots[1].value, SlotValue::Int(200));
+        assert!(tree.mismatched_links.is_empty());
+
+        // Out of range again, then the source goes: nothing is kept.
+        tree.get_mut(300).unwrap().slots[1].value = SlotValue::Int(999);
+        tree.execute_links();
+        assert_eq!(tree.mismatched_links.len(), 1);
+        assert_eq!(tree.get(301).unwrap().slots[1].value, SlotValue::Int(200));
+        tree.remove(300);
+        tree.execute_links();
+        assert!(tree.mismatched_links.is_empty());
+    }
+
+    #[test]
+    fn a_link_whose_value_moves_in_and_out_of_range_is_warned_about_once() {
+        use SoxValueType as T;
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(300, T::Int, SlotValue::Int(300)));
+        tree.add(typed_comp(301, T::Byte, SlotValue::Int(9)));
+        assert!(tree.add_link(300, 1, 301, 1));
+        let key = (300, 1, 301, 1);
+
+        for value in [300, 200, 300, 200, 300] {
+            tree.get_mut(300).unwrap().slots[1].value = SlotValue::Int(value);
+            tree.execute_links();
+            // Warned at the first pass; the record stays while the link
+            // does, so no later pass warns again.
+            assert!(tree.mismatch_warned.contains(&key), "at {value}");
+            assert_eq!(
+                tree.mismatched_links.contains(&key),
+                value == 300,
+                "at {value}"
+            );
+        }
+
+        // The link goes: both records go, and a new link is warned about.
+        assert!(tree.remove_link(300, 1, 301, 1));
+        tree.execute_links();
+        assert!(tree.mismatch_warned.is_empty());
+        assert!(tree.mismatched_links.is_empty());
+    }
+
+    #[test]
+    fn the_records_of_a_link_that_does_not_fit_go_with_its_target() {
+        use SoxValueType as T;
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(300, T::Bool, SlotValue::Bool(true)));
+        tree.add(typed_comp(301, T::Byte, SlotValue::Int(9)));
+        assert!(tree.add_link(300, 1, 301, 1));
+        tree.execute_links();
+        assert_eq!(tree.get(301).unwrap().slots[1].value, SlotValue::Int(9));
+        assert_eq!(tree.mismatched_links.len(), 1);
+        tree.remove(301);
+        tree.execute_links();
+        assert!(tree.mismatched_links.is_empty());
+        assert!(tree.mismatch_warned.is_empty());
+    }
+
+    #[test]
+    fn a_channel_link_that_does_not_fit_leaves_its_target_unfed() {
+        // The channel reads 72.5 and is ok; its `out` is a float.
+        let mut tree = linked_tree(72.5, "ok");
+        tree.add(typed_comp(300, SoxValueType::Int, SlotValue::Int(5)));
+        assert!(tree.add_link(CHANNEL_COMP_BASE, 6, 300, 1));
+        tree.execute_links();
+        tree.execute_links();
+
+        // Nothing was copied, and the link never counts as having fed.
+        assert_eq!(tree.get(300).unwrap().slots[1].value, SlotValue::Int(5));
+        assert!(tree
+            .mismatched_links
+            .contains(&(CHANNEL_COMP_BASE, 6, 300, 1)));
+        assert!(!tree.fed_links.contains(&(CHANNEL_COMP_BASE, 300, 1)));
+        assert!(tree.held_links.is_empty(), "not a held channel link either");
+        assert!(
+            tree.unfed_now.contains(&300),
+            "it rests on an input that never read"
+        );
+        // The fitting link beside it is not affected.
+        assert_eq!(
+            tree.get(201).unwrap().slots[2].value,
+            SlotValue::Float(72.5)
+        );
+        assert!(!tree.unfed_now.contains(&201));
+    }
+
+    #[test]
+    fn a_link_into_a_void_slot_is_not_checked() {
+        let carried_value = carried(
+            (SoxValueType::Float, SlotValue::Float(2.5)),
+            (SoxValueType::Void, SlotValue::Null),
+        );
+        assert_eq!(carried_value, SlotValue::Float(2.5));
+    }
+
+    #[test]
+    fn a_link_into_a_slot_of_no_known_type_is_not_checked() {
+        let mut tree = ComponentTree::new();
+        tree.add(typed_comp(300, SoxValueType::Bool, SlotValue::Bool(true)));
+        let mut odd = typed_comp(301, SoxValueType::Float, SlotValue::Float(0.0));
+        odd.slots[1].type_id = 200;
+        tree.add(odd);
+        assert!(tree.add_link(300, 1, 301, 1));
+        tree.execute_links();
+        assert_eq!(tree.get(301).unwrap().slots[1].value, SlotValue::Bool(true));
+        assert!(tree.mismatched_links.is_empty());
     }
 
     #[test]
@@ -16597,7 +16972,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(42.0),
                 },
@@ -16663,7 +17038,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(10.0),
                 },
@@ -16864,7 +17239,7 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(55.5),
                 },
@@ -16892,19 +17267,19 @@ mod tests {
                 },
                 VirtualSlot {
                     name: "out".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "in1".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
                 VirtualSlot {
                     name: "in2".into(),
-                    type_id: 4,
+                    type_id: 6,
                     flags: 0,
                     value: SlotValue::Float(0.0),
                 },
