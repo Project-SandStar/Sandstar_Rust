@@ -1,8 +1,8 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.27.0` (`Cargo.toml`, 2026-12-17); `CHANGELOG.md` covers 2.9.0 to 2.27.0. Latest tag `v2.26.0` (2026-12-17) is on `master`. Earlier tags: `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.26.0+39ab31f` (2026-12-17; version + git hash, readable from `/api/about` `buildInfo`).
+**Current version:** workspace `2.27.0` (`Cargo.toml`, 2026-12-17); `CHANGELOG.md` covers 2.9.0 to 2.27.0. Latest tag `v2.27.0` (2026-12-17) is on `master`. Earlier tags: `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.27.0+0307a84` (2026-12-17; version + git hash, readable from `/api/about` `buildInfo`).
 **Workspace:** 7 crates. Tests: 3521 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
