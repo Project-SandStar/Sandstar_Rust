@@ -3,7 +3,7 @@
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
 **Current version:** workspace `2.27.0` (`Cargo.toml`, 2026-12-17); `CHANGELOG.md` covers 2.9.0 to 2.27.0. Latest tag `v2.27.0` (2026-12-17) is on `master`. Earlier tags: `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
 **Deployed:** one field BeagleBone runs `2.27.0+0307a84` (2026-12-17; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3562 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Workspace:** 7 crates. Tests: 3573 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -90,7 +90,7 @@ Key implementation facts (from [ROADMAP_v2.md](ROADMAP_v2.md)):
 - Null-terminated strings (Sedona wire format)
 - Sedona Str encoding: `u2(size_including_null) + chars + 0x00`
 - DASP ACK piggybacking on response datagrams
-- `sox_components.json` auto-save every 5s
+- `sox_components.json` auto-save every 5s, and once more at shutdown (S-133)
 - Channel-to-logic bridge via "chXXXX" naming (e.g. rename a `ConstFloat` to `ch1713` to proxy live sensor data; the value is copied only while the channel is `ok`, otherwise the component keeps its last value (from 2.14.0))
 - 200-message COV burst on subscribe, 50/tick normal rate limit
 
