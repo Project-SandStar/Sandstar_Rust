@@ -264,3 +264,141 @@ async fn rows_websocket_still_answers_after_sox_ops_refactor() {
     assert_eq!(json["op"], "pong");
     assert_eq!(json["id"], "ping-1");
 }
+
+// ── save over the sockets (S-132) ───────────────────
+//
+// A `save` is written off the runtime thread and answered when the write
+// has ended. These go through the session loops, which the unit tests of
+// the handlers do not reach.
+
+/// Adds component 300 with the actions `save` (1) and `hibernate` (2) to
+/// the server's tree, and makes the tree save to `path`.
+fn add_saver(srv: &EditorTestServer, path: &std::path::Path) {
+    use sandstar_server::sox::sox_handlers::{
+        SlotValue, VirtualComponent, VirtualSlot, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
+    };
+    let action = |name: &str| VirtualSlot {
+        name: name.into(),
+        type_id: 0,
+        flags: SLOT_FLAG_ACTION,
+        value: SlotValue::Null,
+    };
+    let mut tree = srv._tree.write().unwrap();
+    tree.set_persist_path(path.to_str().unwrap().to_string());
+    tree.add(VirtualComponent {
+        comp_id: 300,
+        parent_id: 0,
+        name: "saver".into(),
+        type_name: "test::Saver".into(),
+        kit_id: 99,
+        type_id: 1,
+        children: Vec::new(),
+        slots: vec![
+            VirtualSlot {
+                name: "meta".into(),
+                type_id: 4,
+                flags: SLOT_FLAG_CONFIG,
+                value: SlotValue::Int(1),
+            },
+            action("save"),
+            action("hibernate"),
+        ],
+        links: Vec::new(),
+    });
+    tree.mark_user_added(300);
+}
+
+/// A path that cannot be written: its parent is a file.
+fn unwritable_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    blocker.join("sox_components.json")
+}
+
+/// Sends one text frame and returns the first text frame that comes back.
+async fn ask(url: String, text: &str) -> JsonValue {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    ws.send(Message::text(text.to_string())).await.unwrap();
+    let reply = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => break t,
+            Ok(Some(Ok(_))) => continue,
+            Ok(other) => panic!("no text reply: {other:?}"),
+            Err(_) => panic!("no reply in 10 s"),
+        }
+    };
+    let _ = ws.close(None).await;
+    serde_json::from_str(&reply).unwrap()
+}
+
+#[tokio::test]
+async fn live_websocket_save_is_answered_once_the_file_is_written() {
+    for (action, slot) in [("save", 1), ("hibernate", 2)] {
+        let srv = EditorTestServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sox_components.json");
+        add_saver(&srv, &path);
+        let msg = format!(r#"{{"msgType":"i","replyNum":4,"compId":300,"slotId":{slot}}}"#);
+        let json = ask(srv.ws_url("/live"), &msg).await;
+        assert_eq!(json["msgType"], "I", "{action}: {json}");
+        assert_eq!(json["replyNum"], 4);
+        // The reply is sent after the write: the file is there to read.
+        let saved: JsonValue =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["components"][0]["name"], "saver", "{action}");
+        // The tree is free again.
+        assert!(srv._tree.try_write().is_ok(), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn live_websocket_save_that_fails_is_answered_with_the_error() {
+    let srv = EditorTestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    add_saver(&srv, &unwritable_path(&dir));
+    let json = ask(
+        srv.ws_url("/live"),
+        r#"{"msgType":"i","replyNum":4,"compId":300,"slotId":1}"#,
+    )
+    .await;
+    assert_eq!(json["msgType"], "!", "{json}");
+    assert_eq!(json["replyNum"], 4);
+    assert_eq!(json["cause"], "save failed");
+}
+
+#[tokio::test]
+async fn rows_websocket_save_is_answered_once_the_file_is_written() {
+    let srv = EditorTestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sox_components.json");
+    add_saver(&srv, &path);
+    let json = ask(
+        srv.ws_url("/api/rows"),
+        r#"{"op":"invoke","id":"s1","compId":300,"slotIdx":1}"#,
+    )
+    .await;
+    assert_eq!(json["op"], "result", "{json}");
+    assert_eq!(json["id"], "s1");
+    assert_eq!(json["data"]["ok"], true);
+    let saved: JsonValue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["components"][0]["name"], "saver");
+}
+
+#[tokio::test]
+async fn rows_websocket_save_that_fails_is_answered_with_the_error() {
+    let srv = EditorTestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    add_saver(&srv, &unwritable_path(&dir));
+    let json = ask(
+        srv.ws_url("/api/rows"),
+        r#"{"op":"invoke","id":"s1","compId":300,"slotIdx":1}"#,
+    )
+    .await;
+    assert_eq!(json["op"], "error", "{json}");
+    assert_eq!(json["id"], "s1");
+    assert_eq!(json["code"], "INTERNAL");
+    assert_eq!(json["message"], "save failed");
+}

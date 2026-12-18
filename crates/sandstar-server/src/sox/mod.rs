@@ -297,11 +297,8 @@ async fn run_sox_server(
     // a snapshot taken under the lock: written here, under the lock, a slow
     // disk stopped REST, SOX, the drivers and the poll loop with it (S-132).
     // At most one write of each is in flight.
-    let mut tree_save: crate::rest::engine_round::EngineRound<
-        Result<sox_handlers::SaveOutcome, String>,
-    > = crate::rest::engine_round::EngineRound::new();
-    let mut dyn_save: crate::rest::engine_round::EngineRound<Result<(), String>> =
-        crate::rest::engine_round::EngineRound::new();
+    let mut tree_save: PeriodicSave<sox_handlers::SaveOutcome> = PeriodicSave::new();
+    let mut dyn_save: PeriodicSave<()> = PeriodicSave::new();
 
     let mut force_full_cov = false;
     let mut first_cov_burst = false; // true on the tick immediately after subscribe
@@ -313,6 +310,9 @@ async fn run_sox_server(
         //    Acquire the tree write lock for the entire packet processing section
         //    (no .await points here, so holding std::sync::RwLock is safe).
         let mut packets_this_round = 0;
+        // A `save` a client asked for in this round. It ends the round: the
+        // file is written below, once the tree's lock is let go (S-132).
+        let mut save_asked: Option<(u16, sox_handlers::SaveInvoke)> = None;
         {
             let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
             while packets_this_round < 16 {
@@ -354,6 +354,13 @@ async fn run_sox_server(
                                     "SOX request"
                                 );
                             }
+                            // A save is not written under the lock: its
+                            // snapshot is taken here and the round ends.
+                            if let Some(asked) = sox_handlers::save_invoke(&request, &tree) {
+                                save_asked = Some((session_id, asked));
+                                break;
+                            }
+
                             // Handle write commands: forward to engine via EngineHandle.
                             if request.cmd == sox_protocol::SoxCmd::Write {
                                 if let Some(write_req) = parse_write_request(&request, &tree) {
@@ -573,6 +580,16 @@ async fn run_sox_server(
             }
         } // drop tree write lock before await points
 
+        // A client's `save`: written on a blocking thread, and answered when
+        // the file is on disk or with the error. The packets left in the
+        // socket are taken in the next round.
+        if let Some((session_id, asked)) = save_asked {
+            let response = asked.answer().await;
+            if let Err(e) = transport.send_to_session(session_id, &response.to_bytes()) {
+                debug!(session = session_id, "SOX: failed to send response: {e}");
+            }
+        }
+
         // 2. Wait for timers (or a small sleep if no timers fire).
         tokio::select! {
             _ = cleanup_interval.tick() => {
@@ -780,50 +797,28 @@ async fn run_sox_server(
                 // Save user-added components to disk if dirty. While a
                 // write is in flight the flag is left alone: what changed
                 // since is taken at the pass after it.
-                if !tree_save.is_running() {
-                    let snapshot = {
-                        let mut tree =
-                            crate::lock::write_or_recover(&shared_tree, "SOX component tree");
-                        tree.take_dirty().then(|| tree.save_snapshot())
-                    };
-                    if let Some(snapshot) = snapshot {
-                        tree_save.start(sox_handlers::write_snapshot(snapshot));
-                    }
+                let now = tokio::time::Instant::now();
+                if let Some(lasted) = tree_save.pass(now, || {
+                    tree_snapshot_if_dirty(&shared_tree).map(sox_handlers::write_snapshot)
+                }) {
+                    warn!(
+                        secs = lasted.as_secs(),
+                        "SOX: a save of user components has not ended; nothing more is saved until it does"
+                    );
                 }
                 // Save dynamic slot store to disk if dirty.
-                if !dyn_save.is_running() {
-                    let snapshot = match dyn_store_handle.write() {
-                        Ok(mut ds) => ds.take_dirty().then(|| ds.save_snapshot()),
-                        Err(_) => None,
-                    };
-                    if let Some(snapshot) = snapshot {
-                        let path = dyn_persist_path.clone();
-                        dyn_save.start(async move {
-                            match tokio::task::spawn_blocking(move || snapshot.write(&path)).await {
-                                Ok(result) => result,
-                                Err(e) => Err(format!("the save task ended early: {e}")),
-                            }
-                        });
-                    }
+                if let Some(lasted) = dyn_save.pass(now, || {
+                    dyn_snapshot_if_dirty(&dyn_store_handle)
+                        .map(|snapshot| write_dyn_snapshot(snapshot, dyn_persist_path.clone()))
+                }) {
+                    warn!(
+                        secs = lasted.as_secs(),
+                        "dyn_slots: a save has not ended; nothing more is saved until it does"
+                    );
                 }
             }
-            result = tree_save.next() => {
-                if let Err(e) = result {
-                    // Not on disk: try again at the next pass, as the
-                    // dynamic slot store below does (R-74).
-                    crate::lock::write_or_recover(&shared_tree, "SOX component tree").mark_dirty();
-                    warn!("SOX: failed to save user components, will try again: {e}");
-                }
-            }
-            result = dyn_save.next() => {
-                if let Err(e) = result {
-                    // Not on disk: try again at the next pass.
-                    if let Ok(mut ds) = dyn_store_handle.write() {
-                        ds.mark_dirty();
-                    }
-                    warn!("dyn_slots: failed to save, will try again: {e}");
-                }
-            }
+            result = tree_save.next() => tree_save_ended(&shared_tree, result),
+            result = dyn_save.next() => dyn_save_ended(&dyn_store_handle, result),
             _ = tokio::time::sleep(Duration::from_millis(10)) => {
                 // Small yield to avoid busy-spinning when no timers fire.
             }
@@ -831,9 +826,290 @@ async fn run_sox_server(
     }
 }
 
+/// The periodic save of one file: at most one write in flight, and a word
+/// for the log when a write does not end.
+struct PeriodicSave<T> {
+    round: crate::rest::engine_round::EngineRound<Result<T, String>>,
+    /// When the write in flight was started.
+    since: Option<tokio::time::Instant>,
+    /// The write in flight has been reported as not ending.
+    reported: bool,
+}
+
+impl<T> PeriodicSave<T> {
+    fn new() -> Self {
+        Self {
+            round: crate::rest::engine_round::EngineRound::new(),
+            since: None,
+            reported: false,
+        }
+    }
+
+    /// One pass of the save timer.
+    ///
+    /// With no write in flight, `start` is asked for one: it takes the
+    /// snapshot and starts its write, or gives `None` when nothing changed.
+    /// While a write is in flight `start` is not called, so the dirty flag
+    /// is left alone and what changed since is taken at the pass after it.
+    ///
+    /// Returns how long the write in flight has lasted, once, when that is
+    /// [`SAVE_WAIT`](sox_handlers::SAVE_WAIT) or more: nothing more is
+    /// saved until it ends, and the log has to say so.
+    fn pass<F, Fut>(&mut self, now: tokio::time::Instant, start: F) -> Option<Duration>
+    where
+        F: FnOnce() -> Option<Fut>,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    {
+        if self.round.is_running() {
+            let lasted = now.saturating_duration_since(self.since?);
+            if self.reported || lasted < sox_handlers::SAVE_WAIT {
+                return None;
+            }
+            self.reported = true;
+            return Some(lasted);
+        }
+        if let Some(write) = start() {
+            self.round.start(write);
+            self.since = Some(now);
+            self.reported = false;
+        }
+        None
+    }
+
+    /// The result of the write in flight; pending while there is none.
+    /// Cancel-safe, as `EngineRound::next` is: nothing is changed before
+    /// the result is there.
+    async fn next(&mut self) -> Result<T, String> {
+        let result = self.round.next().await;
+        self.since = None;
+        self.reported = false;
+        result
+    }
+}
+
+/// What the periodic save of the tree writes: a snapshot, if the tree
+/// changed since the last one. The flag is cleared here; a write that fails
+/// sets it again ([`tree_save_ended`]).
+fn tree_snapshot_if_dirty(tree: &SharedComponentTree) -> Option<sox_handlers::SaveSnapshot> {
+    let mut tree = crate::lock::write_or_recover(tree, "SOX component tree");
+    tree.take_dirty().then(|| tree.save_snapshot())
+}
+
+/// A periodic save of the tree that did not reach the disk is owed again
+/// at the next pass (R-74).
+fn tree_save_ended(tree: &SharedComponentTree, result: Result<sox_handlers::SaveOutcome, String>) {
+    if let Err(e) = result {
+        crate::lock::write_or_recover(tree, "SOX component tree").mark_dirty();
+        warn!("SOX: failed to save user components, will try again: {e}");
+    }
+}
+
+/// What the periodic save of the dynamic slot store writes: a snapshot, if
+/// the store changed since the last one.
+fn dyn_snapshot_if_dirty(store: &DynSlotStoreHandle) -> Option<dyn_slots::DynSaveSnapshot> {
+    let mut store = crate::lock::write_or_recover(store, "dynamic slot store");
+    store.take_dirty().then(|| store.save_snapshot())
+}
+
+/// Start writing a snapshot of the dynamic slot store on a blocking thread;
+/// the future gives the result. As with [`sox_handlers::write_snapshot`],
+/// the write is started by this call and goes on if the future is dropped.
+fn write_dyn_snapshot(
+    snapshot: dyn_slots::DynSaveSnapshot,
+    path: String,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+    let task = tokio::task::spawn_blocking(move || snapshot.write(&path));
+    async move {
+        match task.await {
+            Ok(result) => result,
+            Err(e) => Err(format!("the save task ended early: {e}")),
+        }
+    }
+}
+
+/// A periodic save of the dynamic slot store that did not reach the disk
+/// is owed again at the next pass.
+fn dyn_save_ended(store: &DynSlotStoreHandle, result: Result<(), String>) {
+    if let Err(e) = result {
+        crate::lock::write_or_recover(store, "dynamic slot store").mark_dirty();
+        warn!("dyn_slots: failed to save, will try again: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path that cannot be written: its parent is a file.
+    fn unwritable(dir: &tempfile::TempDir, name: &str) -> String {
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        blocker.join(name).to_str().unwrap().to_string()
+    }
+
+    /// A tree that saves to `path` and holds one component of the user's.
+    fn tree_saving_to(path: &str) -> SharedComponentTree {
+        use sox_handlers::{SlotValue, VirtualComponent, VirtualSlot};
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(path.to_string());
+        let id = tree.next_comp_id();
+        tree.add(VirtualComponent {
+            comp_id: id,
+            parent_id: 6,
+            name: "userComp".into(),
+            type_name: "test::Thing".into(),
+            kit_id: 99,
+            type_id: 1,
+            children: Vec::new(),
+            slots: vec![VirtualSlot {
+                name: "val".into(),
+                type_id: SoxValueType::Int as u8,
+                flags: 0,
+                value: SlotValue::Int(1),
+            }],
+            links: Vec::new(),
+        });
+        tree.mark_user_added(id);
+        Arc::new(std::sync::RwLock::new(tree))
+    }
+
+    #[tokio::test]
+    async fn a_periodic_save_of_the_tree_is_taken_once_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sox_components.json");
+        let tree = tree_saving_to(path.to_str().unwrap());
+        let snapshot = tree_snapshot_if_dirty(&tree).expect("the tree changed");
+        // Taken: nothing more is owed, and nothing is written yet.
+        assert!(tree_snapshot_if_dirty(&tree).is_none());
+        assert!(!path.exists());
+
+        tree_save_ended(&tree, sox_handlers::write_snapshot(snapshot).await);
+        assert!(path.exists());
+        assert!(tree_snapshot_if_dirty(&tree).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_periodic_save_of_the_tree_that_fails_is_owed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = tree_saving_to(&unwritable(&dir, "sox_components.json"));
+        let snapshot = tree_snapshot_if_dirty(&tree).expect("the tree changed");
+        let result = sox_handlers::write_snapshot(snapshot).await;
+        assert!(result.is_err(), "{result:?}");
+
+        tree_save_ended(&tree, result);
+        assert!(tree_snapshot_if_dirty(&tree).is_some());
+    }
+
+    type Write = tokio::sync::oneshot::Receiver<Result<u8, String>>;
+
+    /// A write that ends when its sender is used.
+    async fn until(write: Write) -> Result<u8, String> {
+        write.await.unwrap_or_else(|_| Err("dropped".into()))
+    }
+
+    /// A pass that finds nothing to save, and says whether it was asked.
+    fn nothing(asked: &mut bool) -> Option<std::future::Ready<Result<u8, String>>> {
+        *asked = true;
+        None
+    }
+
+    #[tokio::test]
+    async fn no_second_periodic_write_starts_while_one_is_in_flight() {
+        let start = tokio::time::Instant::now();
+        let mut save: PeriodicSave<u8> = PeriodicSave::new();
+        let (done, write) = tokio::sync::oneshot::channel();
+        assert_eq!(save.pass(start, || Some(until(write))), None);
+
+        // In flight: the snapshot is not asked for, so the dirty flag is
+        // left for the pass after the write.
+        let mut asked = false;
+        assert_eq!(save.pass(at(start, 5_000), || nothing(&mut asked)), None);
+        assert!(!asked, "a second write was asked for");
+
+        done.send(Ok(7)).unwrap();
+        assert_eq!(save.next().await, Ok(7));
+        assert_eq!(save.pass(at(start, 10_000), || nothing(&mut asked)), None);
+        assert!(asked, "nothing was asked for after the write ended");
+    }
+
+    #[tokio::test]
+    async fn a_periodic_write_that_does_not_end_is_said_once() {
+        let wait = sox_handlers::SAVE_WAIT;
+        let start = tokio::time::Instant::now();
+        let mut save: PeriodicSave<u8> = PeriodicSave::new();
+        let (done, write) = tokio::sync::oneshot::channel();
+        save.pass(start, || Some(until(write)));
+
+        let mut asked = false;
+        let just_before = start + wait - Duration::from_millis(1);
+        assert_eq!(save.pass(just_before, || nothing(&mut asked)), None);
+        assert_eq!(save.pass(start + wait, || nothing(&mut asked)), Some(wait));
+        assert_eq!(save.pass(start + 2 * wait, || nothing(&mut asked)), None);
+        assert!(!asked);
+
+        // It ends at last, and a later write that does not end is said again.
+        done.send(Err("late".into())).unwrap();
+        assert_eq!(save.next().await, Err("late".to_string()));
+        let again = start + 3 * wait;
+        let (_kept, write) = tokio::sync::oneshot::channel();
+        save.pass(again, || Some(until(write)));
+        assert_eq!(save.pass(again + wait, || nothing(&mut asked)), Some(wait));
+    }
+
+    #[tokio::test]
+    async fn a_periodic_write_is_started_by_the_pass_not_by_the_wait_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sox_components.json");
+        let tree = tree_saving_to(path.to_str().unwrap());
+        let mut save: PeriodicSave<sox_handlers::SaveOutcome> = PeriodicSave::new();
+        save.pass(tokio::time::Instant::now(), || {
+            tree_snapshot_if_dirty(&tree).map(sox_handlers::write_snapshot)
+        });
+        // `next` is not called: the file is written all the same.
+        for _ in 0..1000 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(path.exists(), "the write waited for the loop to poll it");
+        assert_eq!(save.next().await, Ok(sox_handlers::SaveOutcome::Written));
+    }
+
+    fn store_with_a_tag() -> DynSlotStoreHandle {
+        let mut store = DynSlotStore::with_defaults();
+        store
+            .set(300, "note".into(), dyn_slots::DynValue::Str("mine".into()))
+            .unwrap();
+        Arc::new(std::sync::RwLock::new(store))
+    }
+
+    #[tokio::test]
+    async fn a_periodic_save_of_the_tags_is_taken_once_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dyn_slots.json");
+        let store = store_with_a_tag();
+        let snapshot = dyn_snapshot_if_dirty(&store).expect("the store changed");
+        assert!(dyn_snapshot_if_dirty(&store).is_none());
+        assert!(!path.exists());
+
+        let result = write_dyn_snapshot(snapshot, path.to_str().unwrap().to_string()).await;
+        dyn_save_ended(&store, result);
+        assert!(path.exists());
+        assert!(dyn_snapshot_if_dirty(&store).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_periodic_save_of_the_tags_that_fails_is_owed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_a_tag();
+        let snapshot = dyn_snapshot_if_dirty(&store).expect("the store changed");
+        let result = write_dyn_snapshot(snapshot, unwritable(&dir, "dyn_slots.json")).await;
+        assert!(result.is_err(), "{result:?}");
+
+        dyn_save_ended(&store, result);
+        assert!(dyn_snapshot_if_dirty(&store).is_some());
+    }
 
     fn at(start: tokio::time::Instant, millis: u64) -> tokio::time::Instant {
         start + Duration::from_millis(millis)

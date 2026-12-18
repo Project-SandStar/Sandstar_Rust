@@ -572,14 +572,99 @@ impl SaveSnapshot {
     }
 }
 
-/// Write a snapshot on a blocking thread and wait for the result.
+/// How long a save is waited for. After it a client is told that its save
+/// failed, and the log says that a periodic save has not ended. Writing
+/// the file takes milliseconds; this is for a disk that does not answer.
+pub const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Start writing a snapshot on a blocking thread; the future gives the
+/// result.
 ///
 /// The runtime has one thread: file I/O on it stops REST, SOX, the drivers
-/// and the poll loop together. Call this with no lock held.
-pub async fn write_snapshot(snapshot: SaveSnapshot) -> Result<SaveOutcome, String> {
-    match tokio::task::spawn_blocking(move || snapshot.write()).await {
-        Ok(result) => result,
-        Err(e) => Err(format!("the save task ended early: {e}")),
+/// and the poll loop together. The write is started by this call, not by
+/// the first poll of the future, and it goes on if the future is dropped:
+/// a snapshot that took the dirty flag with it is on its way to the disk
+/// from here on. Call it inside the runtime, with no lock held.
+pub fn write_snapshot(
+    snapshot: SaveSnapshot,
+) -> impl std::future::Future<Output = Result<SaveOutcome, String>> + Send + 'static {
+    let task = tokio::task::spawn_blocking(move || snapshot.write());
+    async move {
+        match task.await {
+            Ok(result) => result,
+            Err(e) => Err(format!("the save task ended early: {e}")),
+        }
+    }
+}
+
+/// A save a client asked for: the snapshot is taken, the file is not
+/// written yet.
+///
+/// A client is told how its save ended (R-74, S-119), so the one who takes
+/// this waits for the write: with the tree's lock let go, and off the
+/// runtime thread ([`ClientSave::written`], S-132).
+pub struct ClientSave {
+    /// Boxed: the outcome of an op carries this beside a plain response.
+    snapshot: Box<SaveSnapshot>,
+    /// `save` or `hibernate`, for the log.
+    action: String,
+}
+
+impl ClientSave {
+    /// Take the snapshot. The caller holds the tree's lock.
+    pub fn new(tree: &ComponentTree, action: &str) -> Self {
+        Self {
+            snapshot: Box::new(tree.save_snapshot()),
+            action: action.to_string(),
+        }
+    }
+
+    /// Write the file on a blocking thread and say whether the components
+    /// are on disk. Call with no lock held.
+    ///
+    /// The wait ends after [`SAVE_WAIT`]: the client is then told that its
+    /// save failed. The write itself is not stopped by that and may still
+    /// reach the disk.
+    pub async fn written(self) -> bool {
+        self.written_within(SAVE_WAIT).await
+    }
+
+    async fn written_within(self, wait: std::time::Duration) -> bool {
+        let Self { snapshot, action } = self;
+        let in_task = action.clone();
+        // A write that fails is logged where it happens, on its own
+        // thread: it is in the log even when the one who waits has gone.
+        let task = tokio::task::spawn_blocking(move || Self::said(&in_task, snapshot.write()));
+        match tokio::time::timeout(wait, task).await {
+            Ok(Ok(written)) => written,
+            Ok(Err(e)) => Self::said(&action, Err(format!("the save task ended early: {e}"))),
+            Err(_) => Self::said(
+                &action,
+                Err(format!(
+                    "the write has not ended in {} s and is not waited for any longer",
+                    wait.as_secs()
+                )),
+            ),
+        }
+    }
+
+    /// The same on the calling thread: for tests, and for a caller that is
+    /// not on the runtime thread.
+    pub fn written_now(self) -> bool {
+        let Self { snapshot, action } = self;
+        Self::said(&action, snapshot.write())
+    }
+
+    /// A failure goes to the log here; the caller tells the client.
+    fn said(action: &str, result: Result<SaveOutcome, String>) -> bool {
+        match result {
+            // On disk: this snapshot, or one taken after it.
+            Ok(SaveOutcome::Written | SaveOutcome::Superseded) => true,
+            Err(e) => {
+                tracing::error!(action = %action, error = %e, "SOX: saving user components failed");
+                false
+            }
+        }
     }
 }
 
@@ -8336,6 +8421,68 @@ pub(crate) fn bool_target_index(slots: &[VirtualSlot]) -> Option<usize> {
         .position(|s| s.type_id == SoxValueType::Bool as u8 && s.flags & SLOT_FLAG_ACTION == 0)
 }
 
+/// A binary SOX `save` / `hibernate` invoke, taken out of the packet
+/// round before its handler runs (S-132).
+pub struct SaveInvoke {
+    /// The request the answer goes to.
+    req_id: u8,
+    save: ClientSave,
+}
+
+impl SaveInvoke {
+    /// Write the file and build the answer. The write is on a blocking
+    /// thread; call with the tree's lock let go.
+    pub async fn answer(self) -> SoxResponse {
+        save_invoke_response(self.req_id, self.save.written().await)
+    }
+}
+
+/// The save a binary SOX request asks for, with its snapshot taken; `None`
+/// for any other request, which its handler answers as before (a `save`
+/// that cannot be run included: the handler refuses it).
+///
+/// The loop that owns the socket calls this under the tree's lock, ends its
+/// packet round, lets the lock go and waits for [`SaveInvoke::answer`]: the
+/// file is written neither under the lock nor on the runtime thread.
+pub fn save_invoke(req: &SoxRequest, tree: &ComponentTree) -> Option<SaveInvoke> {
+    if req.cmd != SoxCmd::Invoke {
+        return None;
+    }
+    let mut reader = SoxReader::new(&req.payload);
+    let (Some(comp_id), Some(slot_id)) = (reader.read_u16(), reader.read_u8()) else {
+        return None;
+    };
+    let comp = tree.get(comp_id)?;
+    let action = comp.slots.get(usize::from(slot_id))?;
+    if action.flags & SLOT_FLAG_ACTION == 0
+        || !is_supported_action(&action.name)
+        || !matches!(action.name.as_str(), "save" | "hibernate")
+    {
+        return None;
+    }
+    let target = action_target_index(&comp.slots)
+        .and_then(|i| comp.slots.get(i))
+        .map(|s| s.name.as_str())
+        .unwrap_or_default();
+    tracing::info!(comp_id, slot_id, action = %action.name, target = %target, "SOX: invoke");
+    tracing::info!(action = %action.name, "SOX: saving user components");
+    Some(SaveInvoke {
+        req_id: req.req_id,
+        save: ClientSave::new(tree, &action.name),
+    })
+}
+
+/// The answer to a binary SOX `save` / `hibernate` invoke. A save that
+/// fails is said to the client: the user would otherwise take the
+/// components for saved (R-74).
+fn save_invoke_response(req_id: u8, written: bool) -> SoxResponse {
+    if written {
+        SoxResponse::success(SoxCmd::Invoke, req_id)
+    } else {
+        error_msg(SoxCmd::Invoke, req_id, "save failed")
+    }
+}
+
 /// invoke ('k') — invoke an action on a component.
 ///
 /// Request: u2 compId, u1 slotId, [argValue]
@@ -8426,15 +8573,16 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
             }
         },
         "save" | "hibernate" => {
-            // Save/Hibernate: explicitly persist all user components to disk
+            // Save/Hibernate: explicitly persist all user components to disk.
+            // The loop that owns the socket takes a save before this
+            // handler ([`save_invoke`]) and writes it with the tree's lock
+            // let go (S-132). For any other caller it is written here, on
+            // the calling thread.
             tracing::info!(action = %action_name, "SOX: saving user components");
-            // A save that fails is said to the client and the log: the
-            // user would otherwise take the components for saved (R-74).
-            if let Err(e) = tree.save_user_components() {
-                tracing::error!(action = %action_name, error = %e, "SOX: saving user components failed");
-                return error_msg(req.cmd, req.req_id, "save failed");
-            }
-            None // no slot value change
+            return save_invoke_response(
+                req.req_id,
+                ClientSave::new(tree, &action_name).written_now(),
+            );
         }
         // Refused above; an unknown action used to write its argument to
         // the output as a float (S-123).
@@ -13776,6 +13924,56 @@ mod tests {
         assert_eq!(value_on_disk(&path), SlotValue::Int(5));
     }
 
+    /// Waits until `path` is there; panics after ten seconds.
+    async fn wait_for_file(path: &str) {
+        for _ in 0..1000 {
+            if std::path::Path::new(path).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{path} was not written");
+    }
+
+    #[tokio::test]
+    async fn write_snapshot_starts_the_write_when_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 3);
+        // The future is kept and not polled: the file is written all the same.
+        let write = write_snapshot(tree.save_snapshot());
+        wait_for_file(&path).await;
+        assert_eq!(value_on_disk(&path), SlotValue::Int(3));
+        assert_eq!(write.await, Ok(SaveOutcome::Written));
+    }
+
+    // The gate is held across the await on purpose: holding it is what
+    // keeps the write from ending.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_client_is_told_its_save_failed_when_the_write_does_not_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 9);
+        let gate = tree.save_gate.clone();
+        let save = ClientSave::new(&tree, "save");
+
+        let held = gate.written.lock().unwrap();
+        let written = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            save.written_within(std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("the wait for the write has no end");
+        assert!(!written, "answered as saved while the write could not end");
+        assert!(!std::path::Path::new(&path).exists());
+
+        // The write was not stopped: it reaches the disk once it can.
+        drop(held);
+        wait_for_file(&path).await;
+        assert_eq!(value_on_disk(&path), SlotValue::Int(9));
+    }
+
+    // As above: the gate is held on purpose.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn write_snapshot_does_not_write_on_the_runtime_thread() {
         let dir = tempfile::tempdir().unwrap();
@@ -13811,6 +14009,114 @@ mod tests {
         );
         let result = write_snapshot(tree.save_snapshot()).await;
         assert!(result.is_err(), "{result:?}");
+    }
+
+    /// The tree of `tree_saving_to` with more slots on its component: the
+    /// actions `save` (1), `hibernate` (2) and `set` (3), and a property
+    /// that is only named `save` (4).
+    fn tree_with_save_actions(dir: &tempfile::TempDir) -> (ComponentTree, u16, String) {
+        let (mut tree, id, path) = tree_saving_to(dir, 42);
+        let comp = tree.get_mut(id).unwrap();
+        for name in ["save", "hibernate", "set"] {
+            comp.slots.push(VirtualSlot {
+                name: name.into(),
+                type_id: SoxValueType::Void as u8,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            });
+        }
+        comp.slots.push(VirtualSlot {
+            name: "save".into(),
+            type_id: SoxValueType::Int as u8,
+            flags: SLOT_FLAG_CONFIG,
+            value: SlotValue::Int(0),
+        });
+        (tree, id, path)
+    }
+
+    fn invoke_request(comp_id: u16, slot_id: u8) -> SoxRequest {
+        let mut payload = comp_id.to_be_bytes().to_vec();
+        payload.push(slot_id);
+        SoxRequest {
+            cmd: SoxCmd::Invoke,
+            req_id: 9,
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_save_is_taken_before_its_handler_and_answered_after_the_write() {
+        for slot in [1u8, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (tree, id, path) = tree_with_save_actions(&dir);
+            let asked = save_invoke(&invoke_request(id, slot), &tree).expect("a save");
+            // Taking it writes nothing.
+            assert!(!std::path::Path::new(&path).exists(), "slot {slot}");
+            let answer = asked.answer().await;
+            assert_eq!(
+                answer.to_bytes(),
+                SoxResponse::success(SoxCmd::Invoke, 9).to_bytes(),
+                "slot {slot}"
+            );
+            assert_eq!(value_on_disk(&path), SlotValue::Int(42), "slot {slot}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_save_that_fails_is_answered_with_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, id, _path) = tree_with_save_actions(&dir);
+        // The file's parent is a file, so it cannot be written.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let asked = save_invoke(&invoke_request(id, 1), &tree).expect("a save");
+        let answer = asked.answer().await.to_bytes();
+        assert_eq!(answer.first(), Some(&b'!'));
+        assert_eq!(
+            answer,
+            error_msg(SoxCmd::Invoke, 9, "save failed").to_bytes()
+        );
+        // The handler, for a caller that did not take the save first,
+        // gives the same answer.
+        assert_eq!(
+            handle_invoke(&invoke_request(id, 1), &mut tree).to_bytes(),
+            answer
+        );
+    }
+
+    #[test]
+    fn only_a_save_action_is_taken_out_of_the_packet_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, id, path) = tree_with_save_actions(&dir);
+        // Another action, a property named like the action, a property, a
+        // slot that is not there and a component that is not there.
+        for (comp, slot) in [(id, 3u8), (id, 4), (id, 0), (id, 99), (9999, 1)] {
+            assert!(
+                save_invoke(&invoke_request(comp, slot), &tree).is_none(),
+                "{comp}/{slot}"
+            );
+        }
+        // A request too short to name a component and a slot.
+        for payload in [Vec::new(), vec![0], id.to_be_bytes().to_vec()] {
+            let req = SoxRequest {
+                cmd: SoxCmd::Invoke,
+                req_id: 9,
+                payload,
+            };
+            assert!(save_invoke(&req, &tree).is_none());
+        }
+        // The same bytes under another command.
+        let mut req = invoke_request(id, 1);
+        req.cmd = SoxCmd::Write;
+        assert!(save_invoke(&req, &tree).is_none());
+        assert!(!std::path::Path::new(&path).exists());
     }
 
     #[test]

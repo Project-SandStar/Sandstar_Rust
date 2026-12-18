@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::sox::sox_handlers::{
-    ComponentTree, ManifestDb, SlotValue, VirtualComponent, VirtualSlot, DEFAULT_KITS,
+    ClientSave, ComponentTree, ManifestDb, SlotValue, VirtualComponent, VirtualSlot, DEFAULT_KITS,
     SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
 };
 use crate::sox::sox_protocol::SoxValueType;
@@ -649,25 +649,31 @@ pub async fn invoke_action(
     Path((id, slot_name)): Path<(u16, String)>,
     body: Option<Json<SlotWriteRequest>>,
 ) -> Response {
-    let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
-
     // Saved now, and a failure is said: the periodic save would otherwise
     // be the only one, and its failure never reaches the client (S-119).
-    if matches!(slot_name.as_str(), "save" | "hibernate")
-        && tree.get(id).is_some_and(|c| {
-            c.slots
-                .iter()
-                .any(|s| s.name == slot_name && s.flags & SLOT_FLAG_ACTION != 0)
-        })
-    {
-        return match tree.save_user_components() {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(e) => {
-                tracing::error!(action = %slot_name, error = %e, "SOX: saving user components failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response()
-            }
+    // The snapshot is taken under the lock; the file is written once the
+    // lock is let go, on a blocking thread (S-132).
+    if matches!(slot_name.as_str(), "save" | "hibernate") {
+        let save = {
+            let tree = crate::lock::read_or_recover(&state.tree, "SOX component tree");
+            tree.get(id)
+                .is_some_and(|c| {
+                    c.slots
+                        .iter()
+                        .any(|s| s.name == slot_name && s.flags & SLOT_FLAG_ACTION != 0)
+                })
+                .then(|| ClientSave::new(&tree, &slot_name))
         };
+        if let Some(save) = save {
+            return if save.written().await {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response()
+            };
+        }
     }
+
+    let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
 
     let comp = match tree.get_mut(id) {
         Some(c) => c,
