@@ -9,6 +9,12 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **A slot's value always goes out in the form of the slot's type** (S-131). Only a null and a `byte` or `short` slot were written by the slot's type; any other value went out in its own form. A `double` slot that held a float was sent as four bytes instead of eight, and a client, which reads a component by the types of its slots, then read every later slot from the wrong place. The value is now turned into the slot's type: a `bool` is 0, 1 or 2 (null), a whole-number type takes the whole number (an `int` is held at the ends of its range), a `float` or `double` takes the number or NaN, a `Buf` takes the bytes or the text, cut to what its two-byte length can say (longer text was written whole under a length that had wrapped). Frames whose slots already held a value of their own type do not change.
+- **The `set` action reads its value by the type of the slot** (S-131). Over SOX it read a float for every type but `int` and `bool`, so `set` on a `double`, `long`, `byte`, `short` or `Buf` slot stored the wrong value in the wrong width. A value that is too short is refused, and so is `set` on a slot whose type has no value.
+- **A value that is not a finite number is not sent to a channel** (S-131). A write from a client or from a link into a channel's `out` that held NaN or an infinity went on to the write queue, which refused it; it is now stopped where it starts, with `SOX: channel write not sent: the value is not a finite number` in the log.
+- **`appName` and `platformId` are declared as text** (S-131). In the component tree built without kit manifests the two were declared `float` while holding text. They are sent as before.
+
 ## [2.27.0] — 2026-12-17
 
 ### Fixed
