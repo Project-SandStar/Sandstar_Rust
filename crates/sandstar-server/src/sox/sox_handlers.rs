@@ -1087,7 +1087,9 @@ impl ComponentTree {
             children: Vec::new(),
             slots: vec![VirtualSlot {
                 name: "appName".into(),
-                type_id: SoxValueType::Float as u8, // using Float slot for string (wire compat)
+                // Text is a Buf on the wire. It was declared a float and written
+                // as text all the same; the encoder now goes by the type (S-131).
+                type_id: SoxValueType::Buf as u8,
                 flags: SLOT_FLAG_CONFIG,
                 value: SlotValue::Str("sandstar".into()),
             }],
@@ -1149,7 +1151,7 @@ impl ComponentTree {
             children: Vec::new(),
             slots: vec![VirtualSlot {
                 name: "platformId".into(),
-                type_id: SoxValueType::Float as u8, // string slot
+                type_id: SoxValueType::Buf as u8, // text (S-131)
                 flags: SLOT_FLAG_PROPERTY,
                 value: SlotValue::Str("sandstar-rust".into()),
             }],
@@ -3523,6 +3525,17 @@ impl ComponentTree {
                 },
                 None => continue,
             };
+            // Not a number: nothing is sent to an output (S-131). It is
+            // logged once per change; the slot is not "changed" again
+            // while it keeps the value.
+            if !value.is_finite() {
+                tracing::warn!(
+                    comp_id,
+                    channel_id,
+                    "SOX: channel write not sent: the value is not a finite number"
+                );
+                continue;
+            }
             writes.push((channel_id, value));
         }
         writes
@@ -3960,20 +3973,12 @@ pub fn int_to_status(code: i32) -> &'static str {
 
 // ---- Encode a slot in the width its type has on the wire ----
 
-/// The bytes of a `byte` or `short` slot; `None` for every other slot.
-///
-/// Their values are kept as `SlotValue::Int`, which would be written as
-/// four bytes: a client decodes by the slot's type and would read every
-/// later slot from the wrong place (R-83). The width is that of the slot's
-/// type whatever the value is: a link can leave a float or a null in such a
-/// slot, and that too must take exactly one or two bytes. A value with no
-/// number in it is written as 0; a number out of range is cut to the width.
-fn narrow_int_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
-    let is_byte = slot.type_id == SoxValueType::Byte as u8;
-    if !is_byte && slot.type_id != SoxValueType::Short as u8 {
-        return None;
-    }
-    let number: i64 = match &slot.value {
+/// The most bytes a Buf can say it has: its length is two bytes.
+const MAX_BUF_ON_WIRE: usize = u16::MAX as usize;
+
+/// The whole number in a value; 0 when it holds none.
+fn whole_number(value: &SlotValue) -> i64 {
+    match value {
         SlotValue::Int(v) => i64::from(*v),
         SlotValue::Long(v) => *v,
         SlotValue::Bool(v) => i64::from(*v),
@@ -3981,42 +3986,103 @@ fn narrow_int_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
         SlotValue::Float(v) => *v as i64,
         SlotValue::Double(v) => *v as i64,
         SlotValue::Str(_) | SlotValue::Buf(_) | SlotValue::Null => 0,
-    };
-    Some(if is_byte {
-        vec![number as u8]
-    } else {
-        (number as u16).to_be_bytes().to_vec()
-    })
+    }
 }
 
-/// The bytes of a slot that holds `Null`; `None` when the slot holds a
-/// value, or is of a type with nothing on the wire (`void`, unknown).
+/// The number in a value as a double; NaN, Sedona's null, when it holds none.
+fn real_number(value: &SlotValue) -> f64 {
+    match value {
+        SlotValue::Float(v) => f64::from(*v),
+        SlotValue::Double(v) => *v,
+        SlotValue::Int(v) => f64::from(*v),
+        SlotValue::Long(v) => *v as f64,
+        SlotValue::Bool(v) => f64::from(u8::from(*v)),
+        SlotValue::Str(_) | SlotValue::Buf(_) | SlotValue::Null => f64::NAN,
+    }
+}
+
+/// The bytes of a slot's value in the form of the slot's type; `None` for a
+/// type with no form of its own (`void`, unknown).
 ///
-/// A null written as no bytes at all made a client, which decodes by the
-/// slot's type, read every later slot from the wrong place (S-129). A null
-/// `bool` is 2 and a null `float` or `double` is NaN, as in Sedona. The
-/// other types have no null: a slot of one that still holds `Null` is
-/// written as zero in its own width, so that the frame stays whole.
-fn null_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
-    if slot.value != SlotValue::Null {
-        return None;
-    }
-    match SoxValueType::from_byte(slot.type_id)? {
-        SoxValueType::Bool => Some(vec![2]),
-        SoxValueType::Float => Some(f32::NAN.to_be_bytes().to_vec()),
-        SoxValueType::Double => Some(f64::NAN.to_be_bytes().to_vec()),
-        SoxValueType::Int => Some(vec![0; 4]),
-        SoxValueType::Long => Some(vec![0; 8]),
-        // An empty Buf: its two-byte length.
-        SoxValueType::Buf => Some(vec![0; 2]),
-        // Byte and Short are written by `narrow_int_bytes`.
-        SoxValueType::Byte | SoxValueType::Short | SoxValueType::Void => None,
-    }
+/// A client decodes a frame by the types of the slots, not by what they
+/// hold. A value written in its own form (a float in a `double` slot, a
+/// number in a `bool` slot, a null as no bytes) made the client read every
+/// later slot from the wrong place (R-83, S-129, S-131). So the width and
+/// the form are always those of the slot's type and the value is turned
+/// into it:
+/// - `bool`: 0 or 1; 2, Sedona's null bool, for a null or a number that is
+///   not one;
+/// - `byte`, `short`: the whole number cut to the width (they are held as
+///   `SlotValue::Int`);
+/// - `int`: the whole number, held at the ends of the range;
+/// - `long`: the whole number;
+/// - `float`, `double`: the number; NaN, Sedona's null, when there is none;
+/// - `Buf`: the bytes or the text, cut to what its two-byte length can say;
+///   empty for anything else.
+///
+/// A value with no number in it is written as 0 in the whole-number types.
+fn typed_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
+    let value = &slot.value;
+    Some(match SoxValueType::from_byte(slot.type_id)? {
+        SoxValueType::Void => return None,
+        SoxValueType::Bool => vec![match value {
+            SlotValue::Bool(v) => u8::from(*v),
+            SlotValue::Int(v) => u8::from(*v != 0),
+            SlotValue::Long(v) => u8::from(*v != 0),
+            SlotValue::Float(v) if !v.is_nan() => u8::from(*v != 0.0),
+            SlotValue::Double(v) if !v.is_nan() => u8::from(*v != 0.0),
+            // Not a number at all: the null bool.
+            SlotValue::Float(_)
+            | SlotValue::Double(_)
+            | SlotValue::Null
+            | SlotValue::Str(_)
+            | SlotValue::Buf(_) => 2,
+        }],
+        SoxValueType::Byte => vec![whole_number(value) as u8],
+        SoxValueType::Short => (whole_number(value) as u16).to_be_bytes().to_vec(),
+        SoxValueType::Int => {
+            let number = whole_number(value);
+            i32::try_from(number)
+                .unwrap_or(if number < 0 { i32::MIN } else { i32::MAX })
+                .to_be_bytes()
+                .to_vec()
+        }
+        SoxValueType::Long => whole_number(value).to_be_bytes().to_vec(),
+        SoxValueType::Float => match value {
+            SlotValue::Float(v) => v.to_be_bytes().to_vec(),
+            other => (real_number(other) as f32).to_be_bytes().to_vec(),
+        },
+        SoxValueType::Double => real_number(value).to_be_bytes().to_vec(),
+        // The length is two bytes. Longer content is cut to what the length
+        // can say: written whole under a length that had wrapped, it made
+        // the client read every later slot from the wrong place.
+        SoxValueType::Buf => match value {
+            // Text: u2 size (with the terminator) + bytes + 0x00.
+            SlotValue::Str(text) => {
+                let content = text.as_bytes();
+                let content = content.get(..MAX_BUF_ON_WIRE - 1).unwrap_or(content);
+                let mut bytes = Vec::with_capacity(content.len() + 3);
+                bytes.extend_from_slice(&((content.len() + 1) as u16).to_be_bytes());
+                bytes.extend_from_slice(content);
+                bytes.push(0);
+                bytes
+            }
+            SlotValue::Buf(content) => {
+                let content = content.get(..MAX_BUF_ON_WIRE).unwrap_or(content);
+                let mut bytes = Vec::with_capacity(content.len() + 2);
+                bytes.extend_from_slice(&(content.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(content);
+                bytes
+            }
+            // An empty Buf: its two-byte length.
+            _ => vec![0; 2],
+        },
+    })
 }
 
 /// Encode a slot's value into the response payload, by the slot's type.
 pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
-    match narrow_int_bytes(slot).or_else(|| null_bytes(slot)) {
+    match typed_bytes(slot) {
         Some(bytes) => {
             resp.write_bytes(&bytes);
         }
@@ -4026,7 +4092,7 @@ pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
 
 /// Encode a slot's value into a raw byte vector, by the slot's type.
 pub fn encode_slot_raw(buf: &mut Vec<u8>, slot: &VirtualSlot) {
-    match narrow_int_bytes(slot).or_else(|| null_bytes(slot)) {
+    match typed_bytes(slot) {
         Some(bytes) => buf.extend_from_slice(&bytes),
         None => encode_slot_value_raw(buf, &slot.value),
     }
@@ -8220,15 +8286,17 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     // Handle action based on name
     let new_value = match action_name.as_str() {
         "set" => {
-            // Parse argument based on target type
-            let arg = if target_type == SoxValueType::Int as u8 {
-                reader.read_i32().map(SlotValue::Int)
-            } else if target_type == SoxValueType::Bool as u8 {
-                // Read as a write is: 2 is the null bool (S-129).
-                decode_slot_value(&mut reader, target_type)
-            } else {
-                reader.read_f32().map(SlotValue::Float)
-            };
+            // The argument is read as a write to the slot is, by the
+            // slot's type: 2 is the null bool (S-129). Every type but int
+            // and bool was read as a float, which left a `double` or a
+            // `long` slot holding a value of the wrong width (S-131).
+            if matches!(
+                SoxValueType::from_byte(target_type),
+                None | Some(SoxValueType::Void)
+            ) {
+                return error_msg(req.cmd, req.req_id, "invoke: this slot cannot be set");
+            }
+            let arg = decode_slot_value(&mut reader, target_type);
             // `set` without its value sets nothing; said to the client
             // instead of being answered as done (S-119).
             if arg.is_none() {
@@ -8268,7 +8336,16 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
             for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.name == target_slot {
                     slot.value = val.clone();
-                    tracing::info!(comp_id, slot = %slot.name, ?val, "SOX: action applied");
+                    // A Buf can be 64 KB of a client's bytes: only its
+                    // length goes to the log.
+                    match &val {
+                        SlotValue::Buf(bytes) => {
+                            tracing::info!(comp_id, slot = %slot.name, buf_len = bytes.len(), "SOX: action applied");
+                        }
+                        _ => {
+                            tracing::info!(comp_id, slot = %slot.name, ?val, "SOX: action applied");
+                        }
+                    }
                     written = Some(index);
                     break;
                 }
@@ -8415,6 +8492,15 @@ impl WriteRequest {
             SlotValue::Int(v) => *v as f64,
             _ => return None,
         };
+        // Not a number: nothing is sent to an output (S-131).
+        if !value.is_finite() {
+            tracing::warn!(
+                comp_id = self.comp_id,
+                channel_id,
+                "SOX: channel write not sent: the value is not a finite number"
+            );
+            return None;
+        }
         Some((channel_id, value))
     }
 }
@@ -18778,6 +18864,382 @@ mod tests {
             assert_ne!(invoke_with(&mut tree, payload).cmd, b'!', "arg {arg}");
             assert_eq!(const_out(&tree, id), expected, "arg {arg}");
         }
+    }
+
+    fn both_encodings(slot: &VirtualSlot) -> Vec<u8> {
+        let mut raw = Vec::new();
+        encode_slot_raw(&mut raw, slot);
+        let mut resp = SoxResponse::success(SoxCmd::ReadProp, 1);
+        let before = resp.payload.len();
+        encode_slot(&mut resp, slot);
+        assert_eq!(&resp.payload[before..], &raw[..], "the two encoders differ");
+        raw
+    }
+
+    fn every_kind_of_value() -> Vec<SlotValue> {
+        vec![
+            SlotValue::Null,
+            SlotValue::Bool(true),
+            SlotValue::Int(-7),
+            SlotValue::Long(1 << 40),
+            SlotValue::Float(2.5),
+            SlotValue::Float(f32::NAN),
+            SlotValue::Double(-1e300),
+            SlotValue::Double(f64::INFINITY),
+            SlotValue::Str("çay".into()),
+            SlotValue::Buf(vec![1, 2, 3]),
+        ]
+    }
+
+    #[test]
+    fn every_value_takes_the_width_of_the_slot_s_type_on_the_wire() {
+        use SoxValueType as T;
+        for (slot_type, width) in [
+            (T::Bool, 1usize),
+            (T::Byte, 1),
+            (T::Short, 2),
+            (T::Int, 4),
+            (T::Long, 8),
+            (T::Float, 4),
+            (T::Double, 8),
+        ] {
+            for value in every_kind_of_value() {
+                let slot = typed(slot_type, value.clone());
+                assert_eq!(
+                    both_encodings(&slot).len(),
+                    width,
+                    "{slot_type:?} holding {value:?}"
+                );
+            }
+        }
+        // A Buf says its own length; whatever it holds, the length is true.
+        for value in every_kind_of_value() {
+            let raw = both_encodings(&typed(T::Buf, value.clone()));
+            let said = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+            assert_eq!(raw.len(), 2 + said, "Buf holding {value:?}");
+        }
+    }
+
+    #[test]
+    fn a_buf_longer_than_its_length_can_say_is_cut_and_the_next_slot_is_in_place() {
+        use SoxValueType as T;
+        for long in [
+            SlotValue::Str("ç".repeat(40_000)),
+            SlotValue::Buf(vec![7; 70_000]),
+            SlotValue::Str("a".repeat(65_534)),
+            SlotValue::Str("a".repeat(65_535)),
+            SlotValue::Buf(vec![7; 65_535]),
+        ] {
+            let mut frame = both_encodings(&typed(T::Buf, long));
+            let said = u16::from_be_bytes([frame[0], frame[1]]) as usize;
+            assert_eq!(frame.len(), 2 + said);
+            encode_slot_raw(&mut frame, &typed(T::Int, SlotValue::Int(0x0102_0304)));
+            let mut reader = SoxReader::new(&frame);
+            assert!(decode_slot_value(&mut reader, T::Buf as u8).is_some());
+            assert_eq!(
+                decode_slot_value(&mut reader, T::Int as u8),
+                Some(SlotValue::Int(0x0102_0304))
+            );
+        }
+        // The longest text that fits is whole.
+        let fits = both_encodings(&typed(T::Buf, SlotValue::Str("a".repeat(65_534))));
+        assert_eq!(fits.len(), 2 + 65_535);
+    }
+
+    #[test]
+    fn a_value_of_another_kind_is_turned_into_the_slot_s_type() {
+        use SoxValueType as T;
+        let bytes = |t: T, v: SlotValue| both_encodings(&typed(t, v));
+        // double and float
+        assert_eq!(
+            bytes(T::Double, SlotValue::Float(2.5)),
+            2.5f64.to_be_bytes()
+        );
+        assert_eq!(bytes(T::Double, SlotValue::Int(3)), 3.0f64.to_be_bytes());
+        assert_eq!(
+            bytes(T::Float, SlotValue::Double(2.5)),
+            2.5f32.to_be_bytes()
+        );
+        assert_eq!(bytes(T::Float, SlotValue::Int(3)), 3.0f32.to_be_bytes());
+        assert_eq!(bytes(T::Float, SlotValue::Bool(true)), 1.0f32.to_be_bytes());
+        assert!(f32::from_be_bytes(
+            bytes(T::Float, SlotValue::Str("x".into()))
+                .try_into()
+                .unwrap()
+        )
+        .is_nan());
+        // A float keeps its own bits, a null float among them.
+        assert_eq!(
+            bytes(T::Float, SlotValue::Float(f32::NAN)),
+            f32::NAN.to_be_bytes()
+        );
+        // whole numbers
+        assert_eq!(bytes(T::Long, SlotValue::Int(-7)), (-7i64).to_be_bytes());
+        assert_eq!(bytes(T::Long, SlotValue::Float(2.9)), 2i64.to_be_bytes());
+        assert_eq!(bytes(T::Int, SlotValue::Float(2.9)), 2i32.to_be_bytes());
+        assert_eq!(
+            bytes(T::Int, SlotValue::Float(f32::NAN)),
+            0i32.to_be_bytes()
+        );
+        assert_eq!(bytes(T::Int, SlotValue::Bool(true)), 1i32.to_be_bytes());
+        // Out of range is held at the end of the range, not wrapped.
+        assert_eq!(
+            bytes(T::Int, SlotValue::Long(1 << 40)),
+            i32::MAX.to_be_bytes()
+        );
+        assert_eq!(
+            bytes(T::Int, SlotValue::Long(-(1 << 40))),
+            i32::MIN.to_be_bytes()
+        );
+        assert_eq!(
+            bytes(T::Int, SlotValue::Double(f64::INFINITY)),
+            i32::MAX.to_be_bytes()
+        );
+        // bool
+        assert_eq!(bytes(T::Bool, SlotValue::Bool(true)), [1]);
+        assert_eq!(bytes(T::Bool, SlotValue::Int(0)), [0]);
+        assert_eq!(bytes(T::Bool, SlotValue::Int(-3)), [1]);
+        assert_eq!(bytes(T::Bool, SlotValue::Float(0.0)), [0]);
+        assert_eq!(bytes(T::Bool, SlotValue::Float(0.5)), [1]);
+        assert_eq!(bytes(T::Bool, SlotValue::Float(f32::NAN)), [2]);
+        assert_eq!(bytes(T::Bool, SlotValue::Null), [2]);
+        assert_eq!(bytes(T::Bool, SlotValue::Str("x".into())), [2]);
+        // Buf
+        assert_eq!(bytes(T::Buf, SlotValue::Buf(vec![9, 8])), [0, 2, 9, 8]);
+        assert_eq!(bytes(T::Buf, SlotValue::Float(1.0)), [0, 0]);
+        // A value of the slot's own kind is written as it always was.
+        for (t, v) in [
+            (T::Bool, SlotValue::Bool(false)),
+            (T::Int, SlotValue::Int(-7)),
+            (T::Long, SlotValue::Long(1 << 40)),
+            (T::Float, SlotValue::Float(2.5)),
+            (T::Double, SlotValue::Double(-1e300)),
+            (T::Buf, SlotValue::Buf(vec![1, 2, 3])),
+            (T::Buf, SlotValue::Str("çay".into())),
+        ] {
+            let mut plain = Vec::new();
+            encode_slot_value_raw(&mut plain, &v);
+            assert_eq!(bytes(t, v.clone()), plain, "{t:?} {v:?}");
+        }
+        // void and an unknown type have no form of their own.
+        assert_eq!(bytes(T::Void, SlotValue::Null), Vec::<u8>::new());
+        let unknown = VirtualSlot {
+            name: "v".into(),
+            type_id: 200,
+            flags: 0,
+            value: SlotValue::Int(5),
+        };
+        assert_eq!(both_encodings(&unknown), 5i32.to_be_bytes());
+    }
+
+    #[test]
+    fn slots_after_one_holding_another_kind_of_value_are_read_in_place() {
+        use SoxValueType as T;
+        let types = [
+            T::Bool,
+            T::Byte,
+            T::Short,
+            T::Int,
+            T::Long,
+            T::Float,
+            T::Double,
+            T::Buf,
+        ];
+        for odd in every_kind_of_value() {
+            // Every slot holds the odd value; a marker follows each one.
+            let mut frame = Vec::new();
+            for t in types {
+                encode_slot_raw(&mut frame, &typed(t, odd.clone()));
+                encode_slot_raw(&mut frame, &typed(T::Int, SlotValue::Int(0x0102_0304)));
+            }
+            let mut reader = SoxReader::new(&frame);
+            for t in types {
+                assert!(
+                    decode_slot_value(&mut reader, t as u8).is_some(),
+                    "{t:?} {odd:?}"
+                );
+                assert_eq!(
+                    decode_slot_value(&mut reader, T::Int as u8),
+                    Some(SlotValue::Int(0x0102_0304)),
+                    "the slot after a {t:?} holding {odd:?}"
+                );
+            }
+            assert_eq!(reader.remaining(), 0, "{odd:?}");
+        }
+    }
+
+    /// A ConstFloat whose `out` and `set` are of `slot_type`.
+    fn tree_with_const_of(slot_type: SoxValueType, held: SlotValue) -> (ComponentTree, u16) {
+        let (mut tree, id) = tree_with_const_float();
+        let comp = tree.get_mut(id).unwrap();
+        comp.slots[1].type_id = slot_type as u8;
+        comp.slots[1].value = held;
+        comp.slots[2].type_id = slot_type as u8;
+        (tree, id)
+    }
+
+    fn set_payload(id: u16, arg: &[u8]) -> Vec<u8> {
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(2);
+        payload.extend_from_slice(arg);
+        payload
+    }
+
+    #[test]
+    fn invoke_set_reads_its_value_by_the_type_of_the_slot() {
+        use SoxValueType as T;
+        let cases: Vec<(T, Vec<u8>, SlotValue)> = vec![
+            (T::Bool, vec![1], SlotValue::Bool(true)),
+            (T::Bool, vec![2], SlotValue::Null),
+            (T::Byte, vec![200], SlotValue::Int(200)),
+            (T::Short, vec![0xff, 0xfe], SlotValue::Int(65534)),
+            (T::Int, (-7i32).to_be_bytes().to_vec(), SlotValue::Int(-7)),
+            (
+                T::Long,
+                (1i64 << 40).to_be_bytes().to_vec(),
+                SlotValue::Long(1 << 40),
+            ),
+            (
+                T::Float,
+                2.5f32.to_be_bytes().to_vec(),
+                SlotValue::Float(2.5),
+            ),
+            (
+                T::Double,
+                (-1e300f64).to_be_bytes().to_vec(),
+                SlotValue::Double(-1e300),
+            ),
+            (T::Buf, vec![0, 2, 9, 8], SlotValue::Buf(vec![9, 8])),
+        ];
+        for (slot_type, arg, expected) in cases {
+            let (mut tree, id) = tree_with_const_of(slot_type, SlotValue::Int(-1));
+            let resp = invoke_with(&mut tree, set_payload(id, &arg));
+            assert_ne!(resp.cmd, b'!', "{slot_type:?}");
+            assert_eq!(const_out(&tree, id), expected, "{slot_type:?}");
+            // What was set goes back out in the same bytes.
+            let slot = tree.get(id).unwrap().slots[1].clone();
+            assert_eq!(both_encodings(&slot), arg, "{slot_type:?}");
+
+            // One byte short, and no value at all: refused, nothing set.
+            for short in [&arg[..arg.len() - 1], &[][..]] {
+                let (mut tree, id) = tree_with_const_of(slot_type, SlotValue::Int(-1));
+                let resp = invoke_with(&mut tree, set_payload(id, short));
+                assert_eq!(resp.cmd, b'!', "{slot_type:?} with {} bytes", short.len());
+                assert_eq!(const_out(&tree, id), SlotValue::Int(-1), "{slot_type:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn invoke_set_on_a_slot_of_no_type_is_refused() {
+        for type_id in [SoxValueType::Void as u8, 200] {
+            let (mut tree, id) = tree_with_const_float();
+            tree.get_mut(id).unwrap().slots[1].type_id = type_id;
+            let resp = invoke_with(&mut tree, set_payload(id, &1.0f32.to_be_bytes()));
+            assert_eq!(resp.cmd, b'!', "type {type_id}");
+            assert_eq!(
+                const_out(&tree, id),
+                SlotValue::Float(42.0),
+                "type {type_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_finite_number_is_no_channel_write() {
+        for (held, sent) in [
+            (SlotValue::Float(f32::NAN), false),
+            (SlotValue::Float(f32::INFINITY), false),
+            (SlotValue::Float(f32::NEG_INFINITY), false),
+            (SlotValue::Double(f64::NAN), false),
+            (SlotValue::Double(f64::INFINITY), false),
+            (SlotValue::Float(12.5), true),
+            (SlotValue::Double(12.5), true),
+        ] {
+            // From the tree: a link into the channel's out.
+            let mut tree = ComponentTree::new();
+            let mut ch = make_channel_comp(CHANNEL_COMP_BASE, 5, "ch_1113", 1113, 0.0);
+            ch.slots[6].value = held.clone();
+            tree.add(ch);
+            tree.channel_comp_end = CHANNEL_COMP_BASE + 1;
+            tree.add(make_source_comp(200, 6, "src", 1.0));
+            tree.add_link(200, 1, CHANNEL_COMP_BASE, 6);
+            let writes = tree.collect_channel_writes(&[CHANNEL_COMP_BASE]);
+            assert_eq!(writes.len(), usize::from(sent), "tree {held:?}");
+            if sent {
+                assert_eq!(writes[0], (1113, 12.5));
+            }
+
+            // From a client: a write to the channel's out.
+            let tree = ComponentTree::from_channels(&sample_channels());
+            let wr = WriteRequest {
+                comp_id: 100,
+                slot_id: 6,
+                value: held.clone(),
+            };
+            assert_eq!(
+                wr.to_channel_write(&tree),
+                sent.then_some((1113, 12.5)),
+                "client {held:?}"
+            );
+        }
+    }
+
+    /// The kind of value a slot of each type is built with. An encoder that
+    /// goes by the slot's type would turn any other kind into something else.
+    fn holds_its_own_kind(slot: &VirtualSlot) -> bool {
+        use SoxValueType as T;
+        match (SoxValueType::from_byte(slot.type_id), &slot.value) {
+            (_, SlotValue::Null) => true,
+            (Some(T::Bool), SlotValue::Bool(_)) => true,
+            (Some(T::Byte | T::Short | T::Int), SlotValue::Int(_)) => true,
+            (Some(T::Long), SlotValue::Long(_)) => true,
+            (Some(T::Float), SlotValue::Float(_)) => true,
+            (Some(T::Double), SlotValue::Double(_)) => true,
+            (Some(T::Buf), SlotValue::Str(_) | SlotValue::Buf(_)) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn every_built_in_slot_is_built_with_a_value_of_its_own_type() {
+        let db = std::sync::Arc::new(ManifestDb::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../SedonaRepo/2026-03-11_21-56-18/manifests"
+        )));
+        let mut seen = 0;
+        let mut odd = Vec::new();
+        for (key, slots) in db.all_types() {
+            for slot in ManifestDb::slots_to_virtual(slots) {
+                seen += 1;
+                if !holds_its_own_kind(&slot) {
+                    odd.push(format!("type {key:?} {}", slot.name));
+                }
+            }
+        }
+        for (kit_id, type_id) in [(2u8, 14u8), (2, 13), (2, 57), (200, 200)] {
+            for slot in default_slots_for_type(kit_id, type_id) {
+                seen += 1;
+                if !holds_its_own_kind(&slot) {
+                    odd.push(format!("default ({kit_id}, {type_id}) {}", slot.name));
+                }
+            }
+        }
+        for tree in [
+            ComponentTree::from_channels_with_manifest(&sample_channels(), db.clone()),
+            ComponentTree::from_channels(&sample_channels()),
+        ] {
+            for comp in tree.components.values() {
+                for slot in &comp.slots {
+                    seen += 1;
+                    if !holds_its_own_kind(slot) {
+                        odd.push(format!("{} {} {}", comp.comp_id, comp.type_name, slot.name));
+                    }
+                }
+            }
+        }
+        assert!(seen > 1000, "only {seen} slots looked at");
+        assert!(odd.is_empty(), "{odd:#?}");
     }
 
     #[test]
