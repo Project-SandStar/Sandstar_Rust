@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.28.0] — 2026-12-18
+
 ### Fixed
 - **A slot's value always goes out in the form of the slot's type** (S-131). Only a null and a `byte` or `short` slot were written by the slot's type; any other value went out in its own form. A `double` slot that held a float was sent as four bytes instead of eight, and a client, which reads a component by the types of its slots, then read every later slot from the wrong place. The value is now turned into the slot's type: a `bool` is 0, 1 or 2 (null), a whole-number type takes the whole number (an `int` is held at the ends of its range), a `float` or `double` takes the number or NaN, a `Buf` takes the bytes or the text, cut to what its two-byte length can say (longer text was written whole under a length that had wrapped). Frames whose slots already held a value of their own type do not change.
 - **The `set` action reads its value by the type of the slot** (S-131). Over SOX it read a float for every type but `int` and `bool`, so `set` on a `double`, `long`, `byte`, `short` or `Buf` slot stored the wrong value in the wrong width. A value that is too short is refused, and so is `set` on a slot whose type has no value.
