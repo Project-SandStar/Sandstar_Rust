@@ -31,9 +31,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info};
 
 use crate::sox::sox_handlers::{
-    encode_slot_raw, VirtualComponent, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
+    encode_slot_raw, ClientSave, VirtualComponent, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
 };
-use crate::sox::sox_ops::{apply_op, SessionState, SoxOp, SoxResponse, SoxState};
+use crate::sox::sox_ops::{
+    apply_op, save_response, OpOutcome, SessionState, SoxOp, SoxResponse, SoxState,
+};
 use crate::sox::SharedComponentTree;
 
 use super::sox_api::slot_value_to_json;
@@ -122,7 +124,7 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
                         let t: &str = text.as_str();
                         let preview = log_preview(t, LOG_PREVIEW_BYTES);
                         info!(inbound = %preview, "/live RX");
-                        let reply = handle_live_msg(
+                        let reply = live_reply(
                             &text,
                             &state,
                             &mut subscribed,
@@ -130,6 +132,10 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
                             &mut tree_cache,
                             &mut compact_cov,
                         );
+                        // A save is written here, on a blocking thread and
+                        // with no lock held; it is answered when the file
+                        // is on disk, or with the error (S-132).
+                        let reply = reply.settled().await;
                         if let Some(reply_json) = reply {
                             metrics.rows_messages_out.fetch_add(1, Ordering::Relaxed);
                             let r: &str = reply_json.as_str();
@@ -183,6 +189,57 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
 
 // ── Client message dispatcher ──────────────────────
 
+/// What a client message ends in.
+enum LiveReply {
+    /// The reply, or nothing to say.
+    Now(Option<String>),
+    /// A `save`: its snapshot is taken, the file is not written yet. The
+    /// reply is made once the write has ended ([`LiveReply::settled`]).
+    AfterSave {
+        save: ClientSave,
+        msg_type: char,
+        reply_num: u8,
+    },
+}
+
+impl LiveReply {
+    /// The reply, after a save it waits for is written on a blocking
+    /// thread. Call with no lock held.
+    async fn settled(self) -> Option<String> {
+        match self {
+            LiveReply::Now(reply) => reply,
+            LiveReply::AfterSave {
+                save,
+                msg_type,
+                reply_num,
+            } => Some(render_live_response(
+                msg_type,
+                reply_num,
+                save_response(save.written().await),
+            )),
+        }
+    }
+
+    /// The same with the save written on the calling thread.
+    #[cfg(test)]
+    fn settled_now(self) -> Option<String> {
+        match self {
+            LiveReply::Now(reply) => reply,
+            LiveReply::AfterSave {
+                save,
+                msg_type,
+                reply_num,
+            } => Some(render_live_response(
+                msg_type,
+                reply_num,
+                save_response(save.written_now()),
+            )),
+        }
+    }
+}
+
+/// As [`live_reply`], with a save written on the calling thread.
+#[cfg(test)]
 fn handle_live_msg(
     text: &str,
     state: &LiveState,
@@ -191,9 +248,20 @@ fn handle_live_msg(
     tree_cache: &mut HashMap<u16, Vec<u16>>,
     compact_cov: &mut bool,
 ) -> Option<String> {
+    live_reply(text, state, subscribed, cov_cache, tree_cache, compact_cov).settled_now()
+}
+
+fn live_reply(
+    text: &str,
+    state: &LiveState,
+    subscribed: &mut HashSet<u16>,
+    cov_cache: &mut HashMap<u16, Vec<JsonValue>>,
+    tree_cache: &mut HashMap<u16, Vec<u16>>,
+    compact_cov: &mut bool,
+) -> LiveReply {
     let msg: JsonValue = match serde_json::from_str(text) {
         Ok(m) => m,
-        Err(_) => return render_error(0xFF, "invalid JSON"),
+        Err(_) => return LiveReply::Now(render_error(0xFF, "invalid JSON")),
     };
 
     let reply_num = msg
@@ -208,7 +276,7 @@ fn handle_live_msg(
         .map(str::as_bytes)
     {
         Some(&[b]) => char::from(b),
-        _ => return render_error(reply_num, "missing or invalid 'msgType'"),
+        _ => return LiveReply::Now(render_error(reply_num, "missing or invalid 'msgType'")),
     };
 
     // Ping is a keep-alive with its own envelope (`p` replyNum 255).
@@ -217,13 +285,15 @@ fn handle_live_msg(
     // replies, which triggers a 15 s pong timeout → reconnect → new
     // `v` → reconnect loop. Caught in browser console log 2026-04-24.
     if msg_type == 'p' {
-        return Some(json!({"msgType": "P", "replyNum": reply_num}).to_string());
+        return LiveReply::Now(Some(
+            json!({"msgType": "P", "replyNum": reply_num}).to_string(),
+        ));
     }
 
     // Component reads need binary-encoded slot payloads; handle them
     // here rather than via the generic apply_op path.
     if msg_type == 'c' {
-        return handle_read_comp_live(state, reply_num, &msg);
+        return LiveReply::Now(handle_read_comp_live(state, reply_num, &msg));
     }
 
     // Writes come in as base64-encoded raw SOX slot bytes. The generic
@@ -232,13 +302,13 @@ fn handle_live_msg(
     // a 4-byte UTF-8 blob → Int coerce rejects it). Handle writes here
     // with a tree-aware decoder that uses the slot's declared type_id.
     if msg_type == 'w' {
-        return handle_write_slot_live(state, reply_num, &msg);
+        return LiveReply::Now(handle_write_slot_live(state, reply_num, &msg));
     }
 
     // Everything else routes through apply_op.
     let op = match parse_live_op(msg_type, &msg) {
         Ok(o) => o,
-        Err(cause) => return render_error(reply_num, &cause),
+        Err(cause) => return LiveReply::Now(render_error(reply_num, &cause)),
     };
 
     let newly_subscribed: Vec<u16> = match &op {
@@ -252,7 +322,19 @@ fn handle_live_msg(
         tree_cache,
         compact_cov,
     };
-    let response = apply_op(state, op, &mut session);
+    let response = match apply_op(state, op, &mut session) {
+        OpOutcome::Done(response) => response,
+        // Written by the session loop, which then answers. An invoke
+        // subscribes to nothing and changes no link, so nothing below is
+        // owed for it.
+        OpOutcome::Save(save) => {
+            return LiveReply::AfterSave {
+                save,
+                msg_type,
+                reply_num,
+            }
+        }
+    };
 
     // A subscribe stores a snapshot, so the event loop would stay silent
     // until the next change. The editor does not read the components again
@@ -277,7 +359,7 @@ fn handle_live_msg(
             .execute_dataflow_and_forward();
     }
 
-    Some(render_live_response(msg_type, reply_num, response))
+    LiveReply::Now(Some(render_live_response(msg_type, reply_num, response)))
 }
 
 // ── Fantom envelope parsing ────────────────────────
@@ -1023,6 +1105,109 @@ mod tests {
             &mut compact_cov,
         );
         serde_json::from_str(reply.as_deref().unwrap()).unwrap()
+    }
+
+    /// A state whose tree saves to `path` and holds component 300 with the
+    /// actions `save` (1), `hibernate` (2) and `setNull` (3).
+    fn state_saving_to(path: &std::path::Path) -> LiveState {
+        use crate::sox::sox_handlers::VirtualSlot;
+        let state = make_test_state();
+        {
+            let mut tree = state.tree.write().unwrap();
+            tree.set_persist_path(path.to_str().unwrap().to_string());
+            let action = |name: &str| VirtualSlot {
+                name: name.into(),
+                type_id: 0,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            };
+            tree.add(VirtualComponent {
+                comp_id: 300,
+                parent_id: 0,
+                name: "saver".into(),
+                type_name: "test::Saver".into(),
+                kit_id: 99,
+                type_id: 1,
+                children: Vec::new(),
+                slots: vec![
+                    VirtualSlot {
+                        name: "meta".into(),
+                        type_id: 4,
+                        flags: SLOT_FLAG_CONFIG,
+                        value: SlotValue::Int(1),
+                    },
+                    action("save"),
+                    action("hibernate"),
+                    action("setNull"),
+                ],
+                links: Vec::new(),
+            });
+            tree.mark_user_added(300);
+        }
+        state
+    }
+
+    fn reply_to_invoke(state: &LiveState, slot: u8) -> LiveReply {
+        let mut subscribed = HashSet::new();
+        let mut cov_cache = HashMap::new();
+        let mut tree_cache = HashMap::new();
+        let mut compact_cov = false;
+        live_reply(
+            &json!({"msgType": "i", "replyNum": 7, "compId": 300, "slotId": slot}).to_string(),
+            state,
+            &mut subscribed,
+            &mut cov_cache,
+            &mut tree_cache,
+            &mut compact_cov,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_save_is_answered_after_the_file_is_written_with_no_lock_held() {
+        for slot in [1u8, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sox_components.json");
+            let state = state_saving_to(&path);
+            let reply = reply_to_invoke(&state, slot);
+            assert!(
+                matches!(reply, LiveReply::AfterSave { .. }),
+                "slot {slot}: answered before the file was written"
+            );
+            assert!(!path.exists(), "slot {slot}: written under the lock");
+            assert!(state.tree.try_write().is_ok(), "slot {slot}: still locked");
+
+            let text = reply.settled().await.expect("a reply");
+            let json: JsonValue = serde_json::from_str(&text).unwrap();
+            assert!(path.exists(), "slot {slot}: nothing was written");
+            assert_eq!(json["replyNum"], 7);
+            assert_eq!(json["msgType"], "I", "slot {slot}: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_that_fails_is_answered_with_an_error() {
+        // The file's parent is a file, so it cannot be written.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let state = state_saving_to(&blocker.join("sox_components.json"));
+        let text = reply_to_invoke(&state, 1).settled().await.expect("a reply");
+        let json: JsonValue = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["msgType"], "!");
+        assert_eq!(json["replyNum"], 7);
+        assert_eq!(json["cause"], "save failed");
+    }
+
+    #[test]
+    fn an_invoke_that_does_not_save_is_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sox_components.json");
+        let state = state_saving_to(&path);
+        assert!(matches!(
+            reply_to_invoke(&state, 3),
+            LiveReply::Now(Some(_))
+        ));
+        assert!(!path.exists());
     }
 
     #[test]

@@ -20,7 +20,8 @@ use serde_json::Value as JsonValue;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info};
 
-use crate::sox::sox_ops::{apply_op, SessionState, SoxOp, SoxResponse};
+use crate::sox::sox_handlers::ClientSave;
+use crate::sox::sox_ops::{apply_op, save_response, OpOutcome, SessionState, SoxOp, SoxResponse};
 use crate::sox::{DynSlotStoreHandle, SharedComponentTree};
 
 use super::sox_api::slot_value_to_json;
@@ -81,7 +82,7 @@ async fn handle_rows_session(ws: WebSocket, state: RowsState) {
                     Some(Ok(Message::Text(text))) => {
                         last_client_msg = Instant::now();
                         metrics.rows_messages_in.fetch_add(1, Ordering::Relaxed);
-                        let reply = handle_client_msg(
+                        let reply = rows_reply(
                             &text,
                             &state,
                             &mut subscribed,
@@ -89,6 +90,10 @@ async fn handle_rows_session(ws: WebSocket, state: RowsState) {
                             &mut tree_cache,
                             &mut compact_cov,
                         );
+                        // A save is written here, on a blocking thread and
+                        // with no lock held; it is answered when the file
+                        // is on disk, or with the error (S-132).
+                        let reply = reply.settled().await;
                         if let Some(reply_json) = reply {
                             metrics.rows_messages_out.fetch_add(1, Ordering::Relaxed);
                             if ws_tx.send(Message::Text(reply_json.into())).await.is_err() {
@@ -303,6 +308,51 @@ fn build_cov_messages_with_tags(
 
 // ── Client message handler ─────────────────────────
 
+/// What a client message ends in.
+enum RowsReply {
+    /// The reply, or nothing to say.
+    Now(Option<String>),
+    /// A `save`: its snapshot is taken, the file is not written yet. The
+    /// reply is made once the write has ended ([`RowsReply::settled`]).
+    AfterSave {
+        save: ClientSave,
+        id: Option<String>,
+    },
+}
+
+impl RowsReply {
+    /// The reply, after a save it waits for is written on a blocking
+    /// thread. Call with no lock held.
+    async fn settled(self) -> Option<String> {
+        match self {
+            RowsReply::Now(reply) => reply,
+            RowsReply::AfterSave { save, id } => {
+                render_response(id.as_deref(), save_response(save.written().await))
+            }
+        }
+    }
+
+    /// The same with the save written on the calling thread.
+    #[cfg(test)]
+    fn settled_now(self) -> Option<String> {
+        match self {
+            RowsReply::Now(reply) => reply,
+            RowsReply::AfterSave { save, id } => {
+                render_response(id.as_deref(), save_response(save.written_now()))
+            }
+        }
+    }
+}
+
+fn render_response(id: Option<&str>, response: SoxResponse) -> Option<String> {
+    match response {
+        SoxResponse::Ok(data) => make_result(id, data),
+        SoxResponse::Error { code, message } => make_error(id, code, &message),
+    }
+}
+
+/// As [`rows_reply`], with a save written on the calling thread.
+#[cfg(test)]
 fn handle_client_msg(
     text: &str,
     state: &RowsState,
@@ -311,10 +361,21 @@ fn handle_client_msg(
     tree_cache: &mut HashMap<u16, Vec<u16>>,
     compact_cov: &mut bool,
 ) -> Option<String> {
+    rows_reply(text, state, subscribed, cov_cache, tree_cache, compact_cov).settled_now()
+}
+
+fn rows_reply(
+    text: &str,
+    state: &RowsState,
+    subscribed: &mut HashSet<u16>,
+    cov_cache: &mut HashMap<u16, Vec<JsonValue>>,
+    tree_cache: &mut HashMap<u16, Vec<u16>>,
+    compact_cov: &mut bool,
+) -> RowsReply {
     let msg: JsonValue = match serde_json::from_str(text) {
         Ok(m) => m,
         Err(_) => {
-            return make_error(None, "INVALID_MESSAGE", "invalid JSON");
+            return RowsReply::Now(make_error(None, "INVALID_MESSAGE", "invalid JSON"));
         }
     };
 
@@ -322,19 +383,23 @@ fn handle_client_msg(
     let op_name = match msg.get("op").and_then(|v| v.as_str()) {
         Some(o) => o,
         None => {
-            return make_error(id.as_deref(), "INVALID_MESSAGE", "missing 'op' field");
+            return RowsReply::Now(make_error(
+                id.as_deref(),
+                "INVALID_MESSAGE",
+                "missing 'op' field",
+            ));
         }
     };
 
     // Ping has its own envelope ({"op":"pong",...}) distinct from a normal
     // result — bypass apply_op to preserve that wire shape.
     if op_name == "ping" {
-        return make_pong(id.as_deref());
+        return RowsReply::Now(make_pong(id.as_deref()));
     }
 
     let op = match parse_rows_op(op_name, &msg) {
         Ok(o) => o,
-        Err((code, message)) => return make_error(id.as_deref(), code, &message),
+        Err((code, message)) => return RowsReply::Now(make_error(id.as_deref(), code, &message)),
     };
 
     let mut session = SessionState {
@@ -344,8 +409,9 @@ fn handle_client_msg(
         compact_cov,
     };
     match apply_op(state, op, &mut session) {
-        SoxResponse::Ok(data) => make_result(id.as_deref(), data),
-        SoxResponse::Error { code, message } => make_error(id.as_deref(), code, &message),
+        OpOutcome::Done(response) => RowsReply::Now(render_response(id.as_deref(), response)),
+        // Written by the session loop, which then answers.
+        OpOutcome::Save(save) => RowsReply::AfterSave { save, id },
     }
 }
 
@@ -1759,6 +1825,114 @@ mod tests {
             manifest_db,
             dyn_store: None,
         }
+    }
+
+    /// A state whose tree saves to `path` and holds component 300 with the
+    /// actions `save` (1), `hibernate` (2) and `setNull` (3).
+    fn state_saving_to(path: &std::path::Path) -> RowsState {
+        use crate::sox::sox_handlers::{
+            SlotValue, VirtualComponent, VirtualSlot, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
+        };
+        let state = make_test_state();
+        {
+            let mut tree = state.tree.write().unwrap();
+            tree.set_persist_path(path.to_str().unwrap().to_string());
+            let action = |name: &str| VirtualSlot {
+                name: name.into(),
+                type_id: 0,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            };
+            tree.add(VirtualComponent {
+                comp_id: 300,
+                parent_id: 0,
+                name: "saver".into(),
+                type_name: "test::Saver".into(),
+                kit_id: 99,
+                type_id: 1,
+                children: Vec::new(),
+                slots: vec![
+                    VirtualSlot {
+                        name: "meta".into(),
+                        type_id: 4,
+                        flags: SLOT_FLAG_CONFIG,
+                        value: SlotValue::Int(1),
+                    },
+                    action("save"),
+                    action("hibernate"),
+                    action("setNull"),
+                ],
+                links: Vec::new(),
+            });
+            tree.mark_user_added(300);
+        }
+        state
+    }
+
+    fn reply_to_invoke(state: &RowsState, slot: u8) -> RowsReply {
+        let mut subscribed = HashSet::new();
+        let mut cov_cache = HashMap::new();
+        let mut tree_cache = HashMap::new();
+        let mut compact_cov = false;
+        rows_reply(
+            &serde_json::json!({"op": "invoke", "id": "s1", "compId": 300, "slotIdx": slot})
+                .to_string(),
+            state,
+            &mut subscribed,
+            &mut cov_cache,
+            &mut tree_cache,
+            &mut compact_cov,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_save_is_answered_after_the_file_is_written_with_no_lock_held() {
+        for slot in [1u8, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sox_components.json");
+            let state = state_saving_to(&path);
+            let reply = reply_to_invoke(&state, slot);
+            assert!(
+                matches!(reply, RowsReply::AfterSave { .. }),
+                "slot {slot}: answered before the file was written"
+            );
+            assert!(!path.exists(), "slot {slot}: written under the lock");
+            assert!(state.tree.try_write().is_ok(), "slot {slot}: still locked");
+
+            let text = reply.settled().await.expect("a reply");
+            let json: JsonValue = serde_json::from_str(&text).unwrap();
+            assert!(path.exists(), "slot {slot}: nothing was written");
+            assert_eq!(json["op"], "result", "slot {slot}: {json}");
+            assert_eq!(json["id"], "s1");
+            assert_eq!(json["data"]["ok"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_that_fails_is_answered_with_an_error() {
+        // The file's parent is a file, so it cannot be written.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let state = state_saving_to(&blocker.join("sox_components.json"));
+        let text = reply_to_invoke(&state, 1).settled().await.expect("a reply");
+        let json: JsonValue = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["op"], "error");
+        assert_eq!(json["id"], "s1");
+        assert_eq!(json["code"], "INTERNAL");
+        assert_eq!(json["message"], "save failed");
+    }
+
+    #[test]
+    fn an_invoke_that_does_not_save_is_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sox_components.json");
+        let state = state_saving_to(&path);
+        assert!(matches!(
+            reply_to_invoke(&state, 3),
+            RowsReply::Now(Some(_))
+        ));
+        assert!(!path.exists());
     }
 
     /// A component id that does not fit 16 bits must not be cut down to
