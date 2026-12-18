@@ -439,7 +439,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>(64);
 
     // 8b. Start SOX/DASP server BEFORE REST so we can share the tree with REST endpoints.
-    let _sox_handles = if args.sox {
+    let sox_handles = if args.sox {
         let sox_engine_handle = rest::EngineHandle::new(cmd_tx.clone());
         info!(port = args.sox_port, "SOX/DASP server starting");
         Some(sandstar_server::sox::spawn_sox_server(
@@ -458,7 +458,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // When the SOX UDP server is running, reuse its shared tree.
     // Otherwise, create a standalone tree + manifest DB so the editor
     // works even without the `--sox` flag.
-    let sox_api_state = if let Some(ref h) = _sox_handles {
+    let sox_api_state = if let Some(ref h) = sox_handles {
         Some(rest::sox_api::SoxApiState {
             tree: h.tree.clone(),
             manifest_db: h.manifest_db.clone(),
@@ -719,13 +719,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("engine running — press Ctrl+C to stop");
     let end = run_loop::run(parts, &config, &mut signals).await;
 
+    // 12a. The SOX server writes what is not on disk yet and ends (R-85).
+    // It is told now and waited for after the engine's own shutdown: the
+    // outputs are not kept waiting for a file.
+    let sox_ending = sox_handles.map(|h| h.stop());
+
     // 13. Graceful shutdown
     let poll_stuck = run_loop::shutdown(end, &config).await;
-    if poll_stuck {
-        // Dropping the runtime would wait for the stuck poll without limit
-        // (tokio: Runtime drop blocks on spawn_blocking tasks), until systemd
+    let sox_stuck = match sox_ending {
+        Some(ending) => !ending.ended(sandstar_server::sox::LAST_SAVE_WAIT).await,
+        None => false,
+    };
+    if poll_stuck || sox_stuck {
+        // Dropping the runtime would wait for the stuck poll, or for a
+        // write to the disk that does not end, without limit (tokio:
+        // Runtime drop blocks on spawn_blocking tasks), until systemd
         // sends SIGKILL. Clean up and leave now.
-        warn!("exiting without waiting for the stuck poll");
+        if poll_stuck {
+            warn!("exiting without waiting for the stuck poll");
+        }
+        if sox_stuck {
+            warn!("exiting without waiting for the SOX server");
+        }
         drop(_pid_guard);
         drop(_log_guard);
         std::process::exit(0);

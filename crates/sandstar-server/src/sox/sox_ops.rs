@@ -16,8 +16,8 @@ use serde_json::Value as JsonValue;
 
 use crate::sox::dyn_slots::DynValue;
 use crate::sox::sox_handlers::{
-    ComponentTree, LinkError, ManifestDb, SlotValue, VirtualComponent, VirtualSlot, DEFAULT_KITS,
-    SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
+    ClientSave, ComponentTree, LinkError, ManifestDb, SlotValue, VirtualComponent, VirtualSlot,
+    DEFAULT_KITS, SLOT_FLAG_ACTION, SLOT_FLAG_CONFIG,
 };
 use crate::sox::sox_protocol::SoxValueType;
 use crate::sox::{DynSlotStoreHandle, SharedComponentTree};
@@ -166,12 +166,51 @@ impl SoxResponse {
     }
 }
 
+/// What an op ends in.
+pub enum OpOutcome {
+    /// Answered.
+    Done(SoxResponse),
+    /// A `save`: the snapshot is taken, the file is not written yet. The
+    /// envelope waits for [`ClientSave::written`] with no lock held and
+    /// answers with [`save_response`], so the file is written neither
+    /// under the tree's lock nor on the runtime thread (S-132).
+    Save(ClientSave),
+}
+
+impl OpOutcome {
+    /// The response, with a save written on the calling thread.
+    #[cfg(test)]
+    pub fn settled_now(self) -> SoxResponse {
+        match self {
+            OpOutcome::Done(response) => response,
+            OpOutcome::Save(save) => save_response(save.written_now()),
+        }
+    }
+}
+
+/// The answer to a `save` once its write has ended. A failure is said:
+/// answered as done with nothing written, the user would take the
+/// components for saved (S-119).
+pub fn save_response(written: bool) -> SoxResponse {
+    if written {
+        SoxResponse::ok(serde_json::json!({ "ok": true }))
+    } else {
+        SoxResponse::error("INTERNAL", "save failed")
+    }
+}
+
+/// An op that is refused.
+fn refuse(code: &'static str, message: impl Into<String>) -> OpOutcome {
+    OpOutcome::Done(SoxResponse::error(code, message))
+}
+
 // ── Dispatcher ─────────────────────────────────────
 
 /// Execute a parsed op against shared state + mutable session state.
-/// Envelope layers call this and then render the returned response.
-pub fn apply_op(state: &SoxState, op: SoxOp, session: &mut SessionState<'_>) -> SoxResponse {
-    match op {
+/// Envelope layers call this and then render the returned response; a
+/// `save` comes back unwritten ([`OpOutcome::Save`]).
+pub fn apply_op(state: &SoxState, op: SoxOp, session: &mut SessionState<'_>) -> OpOutcome {
+    let response = match op {
         SoxOp::Ping => SoxResponse::ok(serde_json::json!({ "pong": true })),
         SoxOp::ReadTree => handle_read_tree(state),
         SoxOp::ReadComp { comp_id } => handle_read_comp(state, comp_id),
@@ -201,7 +240,7 @@ pub fn apply_op(state: &SoxState, op: SoxOp, session: &mut SessionState<'_>) -> 
             to_slot,
         } => handle_delete_link(state, from_comp, from_slot, to_comp, to_slot),
         SoxOp::UpdatePos { comp_id, x, y } => handle_update_pos(state, comp_id, x, y),
-        SoxOp::Invoke { comp_id, slot_idx } => handle_invoke(state, comp_id, slot_idx),
+        SoxOp::Invoke { comp_id, slot_idx } => return handle_invoke(state, comp_id, slot_idx),
         SoxOp::NameTable => handle_name_table(state, session),
         SoxOp::Palette => handle_palette(state),
         SoxOp::Subscribe { comp_ids } => handle_subscribe(state, comp_ids, session),
@@ -219,7 +258,8 @@ pub fn apply_op(state: &SoxState, op: SoxOp, session: &mut SessionState<'_>) -> 
             type_id,
         } => handle_query(state, query_type, kit_id, type_id),
         SoxOp::CloseWatch { watch_id } => handle_close_watch(&watch_id, session),
-    }
+    };
+    OpOutcome::Done(response)
 }
 
 // ── Op handlers ────────────────────────────────────
@@ -444,27 +484,24 @@ fn handle_update_pos(state: &SoxState, comp_id: u16, x: u8, y: u8) -> SoxRespons
     SoxResponse::ok(serde_json::json!({ "ok": true }))
 }
 
-fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse {
+fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> OpOutcome {
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
     let comp = match tree.get_mut(comp_id) {
         Some(c) => c,
-        None => return SoxResponse::error("NOT_FOUND", format!("component {comp_id} not found")),
+        None => return refuse("NOT_FOUND", format!("component {comp_id} not found")),
     };
     let slot = match comp.slots.get(slot_idx) {
         Some(s) => s,
         None => {
-            return SoxResponse::error(
-                "BAD_REQUEST",
-                format!("slot index {slot_idx} out of range"),
-            );
+            return refuse("BAD_REQUEST", format!("slot index {slot_idx} out of range"));
         }
     };
     if slot.flags & SLOT_FLAG_ACTION == 0 {
-        return SoxResponse::error("BAD_REQUEST", "slot is not an action slot");
+        return refuse("BAD_REQUEST", "slot is not an action slot");
     }
     // An action without a handler is not answered as done (S-123).
     if !crate::sox::sox_handlers::is_supported_action(&slot.name) {
-        return SoxResponse::error(
+        return refuse(
             "BAD_REQUEST",
             format!("action '{}' is not supported", slot.name),
         );
@@ -472,20 +509,13 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
     let slot_name = slot.name.clone();
     let mut written: Option<usize> = None;
     match slot_name.as_str() {
-        // Saved now, and a failure is said: answered as done with nothing
-        // written, the user would take the components for saved (S-119).
-        "save" | "hibernate" => {
-            return match tree.save_user_components() {
-                Ok(()) => SoxResponse::ok(serde_json::json!({ "ok": true })),
-                Err(e) => {
-                    tracing::error!(action = %slot_name, error = %e, "SOX: saving user components failed");
-                    SoxResponse::error("INTERNAL", "save failed")
-                }
-            };
-        }
+        // Saved now, and a failure is said (S-119). The snapshot is taken
+        // here, under the lock; the caller writes the file once the lock
+        // is let go and answers after that (S-132).
+        "save" | "hibernate" => return OpOutcome::Save(ClientSave::new(&tree, &slot_name)),
         // This operation carries no argument, so there is no value to set.
         "set" => {
-            return SoxResponse::error("BAD_REQUEST", "set needs a value: write the slot instead");
+            return refuse("BAD_REQUEST", "set needs a value: write the slot instead");
         }
         "setNull" => {
             let target = crate::sox::sox_handlers::action_target_index(&comp.slots);
@@ -497,11 +527,11 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
                         written = target;
                     }
                     None => {
-                        return SoxResponse::error("BAD_REQUEST", "this slot's type has no null");
+                        return refuse("BAD_REQUEST", "this slot's type has no null");
                     }
                 },
                 None => {
-                    return SoxResponse::error("BAD_REQUEST", "component has no slot to set");
+                    return refuse("BAD_REQUEST", "component has no slot to set");
                 }
             }
         }
@@ -528,7 +558,7 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
     }
     // Without a bool slot nothing was set, and that is said (S-123).
     if written.is_none() && matches!(slot_name.as_str(), "setTrue" | "setFalse") {
-        return SoxResponse::error("BAD_REQUEST", "component has no bool slot to set");
+        return refuse("BAD_REQUEST", "component has no bool slot to set");
     }
     // A write by the user ends the wait of a slot that kept a value from
     // an unfed input (R-69).
@@ -539,7 +569,7 @@ fn handle_invoke(state: &SoxState, comp_id: u16, slot_idx: usize) -> SoxResponse
     if written.is_some() {
         tree.mark_dirty();
     }
-    SoxResponse::ok(serde_json::json!({ "ok": true }))
+    OpOutcome::Done(SoxResponse::ok(serde_json::json!({ "ok": true })))
 }
 
 fn handle_name_table(state: &SoxState, session: &mut SessionState<'_>) -> SoxResponse {
@@ -994,7 +1024,7 @@ mod tests {
     }
 
     impl Session {
-        fn apply(&mut self, state: &SoxState, op: SoxOp) -> SoxResponse {
+        fn outcome(&mut self, state: &SoxState, op: SoxOp) -> OpOutcome {
             let mut session = SessionState {
                 subscribed: &mut self.subscribed,
                 cov_cache: &mut self.cov_cache,
@@ -1002,6 +1032,10 @@ mod tests {
                 compact_cov: &mut self.compact_cov,
             };
             apply_op(state, op, &mut session)
+        }
+
+        fn apply(&mut self, state: &SoxState, op: SoxOp) -> SoxResponse {
+            self.outcome(state, op).settled_now()
         }
     }
 
@@ -1995,6 +2029,69 @@ mod tests {
             assert!(!path.exists());
             ok(invoke(&state, idx[0]));
             assert!(path.exists(), "{action}: nothing was written");
+        }
+    }
+
+    fn save_outcome(state: &SoxState, slot_idx: usize) -> OpOutcome {
+        Session::default().outcome(
+            state,
+            SoxOp::Invoke {
+                comp_id: C,
+                slot_idx,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_save_comes_back_unwritten_and_with_the_tree_s_lock_let_go() {
+        for action in ["save", "hibernate"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sox_components.json");
+            let state = make_state();
+            state
+                .tree
+                .write()
+                .unwrap()
+                .set_persist_path(path.to_str().unwrap().to_string());
+            let idx = add_action_comp(&state, &[action]);
+            let OpOutcome::Save(save) = save_outcome(&state, idx[0]) else {
+                panic!("{action}: answered before the file was written");
+            };
+            assert!(!path.exists(), "{action}: written under the lock");
+            assert!(state.tree.try_write().is_ok(), "{action}: still locked");
+            let written = save.written().await;
+            assert!(path.exists(), "{action}: nothing was written");
+            assert_eq!(ok(save_response(written)), json!({ "ok": true }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_that_cannot_be_written_is_told_after_the_write() {
+        // The file's parent is a file, so it cannot be written.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let state = make_state();
+        state.tree.write().unwrap().set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let idx = add_action_comp(&state, &["save"]);
+        let OpOutcome::Save(save) = save_outcome(&state, idx[0]) else {
+            panic!("answered before the file was written");
+        };
+        assert_eq!(err_code(save_response(save.written().await)), "INTERNAL");
+    }
+
+    #[test]
+    fn an_action_that_does_not_save_is_answered_at_once() {
+        let state = make_state();
+        let idx = add_action_comp(&state, &["setNull", "set"]);
+        for slot_idx in idx {
+            assert!(matches!(save_outcome(&state, slot_idx), OpOutcome::Done(_)));
         }
     }
 

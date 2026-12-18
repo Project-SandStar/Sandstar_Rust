@@ -225,6 +225,9 @@ pub struct ComponentTree {
     /// File path for persisting user-added components.
     /// Defaults to `sox_components.json` in the config directory.
     persist_path: Option<String>,
+    /// Keeps the saves of this tree in order and one at a time, outside
+    /// the tree's own lock (S-132).
+    save_gate: Arc<SaveGate>,
     /// Per-component execution state for stateful components (timers, counters, ramps).
     component_state: HashMap<u16, ComponentState>,
     /// Channel IDs that are output channels (direction = "out"/"AO"/"DO"/"do"/"ao").
@@ -488,6 +491,202 @@ pub struct PersistData {
     pub parked_links: Vec<ParkedLink>,
 }
 
+/// Keeps the saves of one tree in order and one at a time.
+///
+/// The file is written after the tree's lock is let go (S-132), so the lock
+/// no longer does either. Without the gate two writers would share the one
+/// `.tmp` file, and a snapshot taken earlier could be written after a later
+/// one and put older components back on disk.
+#[derive(Debug, Default)]
+pub struct SaveGate {
+    /// The number the last snapshot took; the next takes one more.
+    next: std::sync::atomic::AtomicU64,
+    /// The number of the newest snapshot on disk. Held for the whole write.
+    written: std::sync::Mutex<u64>,
+}
+
+/// What a save writes: the user's components as they were at one moment.
+///
+/// Taken under the tree's lock ([`ComponentTree::save_snapshot`]) and
+/// written without it ([`SaveSnapshot::write`]).
+pub struct SaveSnapshot {
+    data: PersistData,
+    /// The tree's own path, if it was given one.
+    path: Option<String>,
+    gate: Arc<SaveGate>,
+    /// The place of this snapshot among those of its tree.
+    seq: u64,
+}
+
+/// How a save that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The file now holds this snapshot.
+    Written,
+    /// A snapshot taken later is on disk already; the file was left alone.
+    Superseded,
+}
+
+impl SaveSnapshot {
+    /// How many components the snapshot holds.
+    pub fn components(&self) -> usize {
+        self.data.components.len()
+    }
+
+    /// Write the snapshot to the tree's file.
+    ///
+    /// This is file I/O: on the runtime thread it is run through
+    /// [`write_snapshot`]. It needs no lock of the tree.
+    pub fn write(self) -> Result<SaveOutcome, String> {
+        // One writer at a time, in the order the snapshots were taken.
+        let mut written = self
+            .gate
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *written > self.seq {
+            tracing::debug!(
+                seq = self.seq,
+                on_disk = *written,
+                "SOX: save skipped, a later snapshot is on disk"
+            );
+            return Ok(SaveOutcome::Superseded);
+        }
+        let path = persist_path_for(self.path.as_deref());
+        let json = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| format!("serialize error: {e}"))?;
+
+        // Write atomically: write to tmp file then rename
+        let tmp_path = format!("{path}.tmp");
+        std::fs::write(&tmp_path, &json).map_err(|e| format!("write error ({tmp_path}): {e}"))?;
+        std::fs::rename(&tmp_path, &path)
+            .map_err(|e| format!("rename error ({tmp_path} -> {path}): {e}"))?;
+        *written = self.seq;
+
+        tracing::info!(
+            path,
+            components = self.data.components.len(),
+            "SOX: saved user components to disk"
+        );
+        Ok(SaveOutcome::Written)
+    }
+}
+
+/// How long a save is waited for. After it a client is told that its save
+/// failed, and the log says that a periodic save has not ended. Writing
+/// the file takes milliseconds; this is for a disk that does not answer.
+pub const SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Start writing a snapshot on a blocking thread; the future gives the
+/// result.
+///
+/// The runtime has one thread: file I/O on it stops REST, SOX, the drivers
+/// and the poll loop together. The write is started by this call, not by
+/// the first poll of the future, and it goes on if the future is dropped:
+/// a snapshot that took the dirty flag with it is on its way to the disk
+/// from here on. Call it inside the runtime, with no lock held.
+pub fn write_snapshot(
+    snapshot: SaveSnapshot,
+) -> impl std::future::Future<Output = Result<SaveOutcome, String>> + Send + 'static {
+    let task = tokio::task::spawn_blocking(move || snapshot.write());
+    async move {
+        match task.await {
+            Ok(result) => result,
+            Err(e) => Err(format!("the save task ended early: {e}")),
+        }
+    }
+}
+
+/// A save a client asked for: the snapshot is taken, the file is not
+/// written yet.
+///
+/// A client is told how its save ended (R-74, S-119), so the one who takes
+/// this waits for the write: with the tree's lock let go, and off the
+/// runtime thread ([`ClientSave::written`], S-132).
+pub struct ClientSave {
+    /// Boxed: the outcome of an op carries this beside a plain response.
+    snapshot: Box<SaveSnapshot>,
+    /// `save` or `hibernate`, for the log.
+    action: String,
+}
+
+impl ClientSave {
+    /// Take the snapshot. The caller holds the tree's lock.
+    pub fn new(tree: &ComponentTree, action: &str) -> Self {
+        Self {
+            snapshot: Box::new(tree.save_snapshot()),
+            action: action.to_string(),
+        }
+    }
+
+    /// Write the file on a blocking thread and say whether the components
+    /// are on disk. Call with no lock held.
+    ///
+    /// The wait ends after [`SAVE_WAIT`]: the client is then told that its
+    /// save failed. The write itself is not stopped by that and may still
+    /// reach the disk.
+    pub async fn written(self) -> bool {
+        self.written_within(SAVE_WAIT).await
+    }
+
+    async fn written_within(self, wait: std::time::Duration) -> bool {
+        let Self { snapshot, action } = self;
+        let in_task = action.clone();
+        // A write that fails is logged where it happens, on its own
+        // thread: it is in the log even when the one who waits has gone.
+        let task = tokio::task::spawn_blocking(move || Self::said(&in_task, snapshot.write()));
+        match tokio::time::timeout(wait, task).await {
+            Ok(Ok(written)) => written,
+            Ok(Err(e)) => Self::said(&action, Err(format!("the save task ended early: {e}"))),
+            Err(_) => Self::said(
+                &action,
+                Err(format!(
+                    "the write has not ended in {} s and is not waited for any longer",
+                    wait.as_secs()
+                )),
+            ),
+        }
+    }
+
+    /// The same on the calling thread: for tests, and for a caller that is
+    /// not on the runtime thread.
+    pub fn written_now(self) -> bool {
+        let Self { snapshot, action } = self;
+        Self::said(&action, snapshot.write())
+    }
+
+    /// A failure goes to the log here; the caller tells the client.
+    fn said(action: &str, result: Result<SaveOutcome, String>) -> bool {
+        match result {
+            // On disk: this snapshot, or one taken after it.
+            Ok(SaveOutcome::Written | SaveOutcome::Superseded) => true,
+            Err(e) => {
+                tracing::error!(action = %action, error = %e, "SOX: saving user components failed");
+                false
+            }
+        }
+    }
+}
+
+/// The file the user's components are kept in.
+///
+/// Priority: environment variable > explicit path > default Linux path > current dir fallback.
+fn persist_path_for(explicit: Option<&str>) -> String {
+    if let Ok(env_path) = std::env::var("SANDSTAR_SOX_PERSIST_PATH") {
+        return env_path;
+    }
+    if let Some(path) = explicit {
+        return path.to_string();
+    }
+    // Default: Linux config dir, or current dir fallback
+    let default_linux = "/home/eacio/sandstar/etc/config/sox_components.json";
+    if Path::new("/home/eacio/sandstar/etc/config").exists() {
+        default_linux.to_string()
+    } else {
+        "sox_components.json".to_string()
+    }
+}
+
 impl ComponentTree {
     /// Create an empty tree (with no manifest database).
     pub fn new() -> Self {
@@ -499,6 +698,7 @@ impl ComponentTree {
             user_added_ids: HashSet::new(),
             dirty: false,
             persist_path: None,
+            save_gate: Arc::new(SaveGate::default()),
             component_state: HashMap::new(),
             output_channel_ids: HashSet::new(),
             channel_comp_by_id: HashMap::new(),
@@ -571,6 +771,7 @@ impl ComponentTree {
             user_added_ids: HashSet::new(),
             dirty: false,
             persist_path: None,
+            save_gate: Arc::new(SaveGate::default()),
             component_state: HashMap::new(),
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
@@ -1087,7 +1288,9 @@ impl ComponentTree {
             children: Vec::new(),
             slots: vec![VirtualSlot {
                 name: "appName".into(),
-                type_id: SoxValueType::Float as u8, // using Float slot for string (wire compat)
+                // Text is a Buf on the wire. It was declared a float and written
+                // as text all the same; the encoder now goes by the type (S-131).
+                type_id: SoxValueType::Buf as u8,
                 flags: SLOT_FLAG_CONFIG,
                 value: SlotValue::Str("sandstar".into()),
             }],
@@ -1149,7 +1352,7 @@ impl ComponentTree {
             children: Vec::new(),
             slots: vec![VirtualSlot {
                 name: "platformId".into(),
-                type_id: SoxValueType::Float as u8, // string slot
+                type_id: SoxValueType::Buf as u8, // text (S-131)
                 flags: SLOT_FLAG_PROPERTY,
                 value: SlotValue::Str("sandstar-rust".into()),
             }],
@@ -1324,27 +1527,27 @@ impl ComponentTree {
     ///
     /// Priority: environment variable > explicit path > default Linux path > current dir fallback.
     pub fn resolve_persist_path(&self) -> String {
-        if let Ok(env_path) = std::env::var("SANDSTAR_SOX_PERSIST_PATH") {
-            return env_path;
-        }
-        if let Some(ref path) = self.persist_path {
-            return path.clone();
-        }
-        // Default: Linux config dir, or current dir fallback
-        let default_linux = "/home/eacio/sandstar/etc/config/sox_components.json";
-        if Path::new("/home/eacio/sandstar/etc/config").exists() {
-            default_linux.to_string()
-        } else {
-            "sox_components.json".to_string()
-        }
+        persist_path_for(self.persist_path.as_deref())
     }
 
-    /// Save user-added components to disk as JSON.
+    /// Save user-added components to disk as JSON, on the calling thread.
     ///
-    /// Only components tracked in `user_added_ids` are saved.
-    /// Channel-mapped and system components are excluded.
+    /// For tests and for a caller that is not on the runtime thread. On the
+    /// runtime thread, take a [`save_snapshot`](Self::save_snapshot) under
+    /// the lock and hand it to [`write_snapshot`] once the lock is let go.
     pub fn save_user_components(&self) -> Result<(), String> {
-        let path = self.resolve_persist_path();
+        self.save_snapshot().write().map(|_| ())
+    }
+
+    /// What a save would write now: the user's components, and what is kept
+    /// with them, as they are at this moment.
+    ///
+    /// Only components tracked in `user_added_ids` are taken; channel-mapped
+    /// and system components are not. Nothing is written here. The caller
+    /// holds the tree's lock, which is what puts the snapshots of a tree in
+    /// order; the file is written from the snapshot after the lock is let
+    /// go ([`SaveSnapshot::write`], S-132).
+    pub fn save_snapshot(&self) -> SaveSnapshot {
         // In id order: the set has no order of its own, and a file whose
         // order changed on every save could not be compared with its last
         // copy (S-126).
@@ -1408,21 +1611,16 @@ impl ComponentTree {
                 .collect(),
         };
 
-        let json =
-            serde_json::to_string_pretty(&data).map_err(|e| format!("serialize error: {e}"))?;
-
-        // Write atomically: write to tmp file then rename
-        let tmp_path = format!("{path}.tmp");
-        std::fs::write(&tmp_path, &json).map_err(|e| format!("write error ({tmp_path}): {e}"))?;
-        std::fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("rename error ({tmp_path} -> {path}): {e}"))?;
-
-        tracing::info!(
-            path,
-            components = data.components.len(),
-            "SOX: saved user components to disk"
-        );
-        Ok(())
+        SaveSnapshot {
+            data,
+            path: self.persist_path.clone(),
+            seq: self
+                .save_gate
+                .next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1,
+            gate: self.save_gate.clone(),
+        }
     }
 
     /// Load user-added components from disk.
@@ -3523,6 +3721,17 @@ impl ComponentTree {
                 },
                 None => continue,
             };
+            // Not a number: nothing is sent to an output (S-131). It is
+            // logged once per change; the slot is not "changed" again
+            // while it keeps the value.
+            if !value.is_finite() {
+                tracing::warn!(
+                    comp_id,
+                    channel_id,
+                    "SOX: channel write not sent: the value is not a finite number"
+                );
+                continue;
+            }
             writes.push((channel_id, value));
         }
         writes
@@ -3960,20 +4169,12 @@ pub fn int_to_status(code: i32) -> &'static str {
 
 // ---- Encode a slot in the width its type has on the wire ----
 
-/// The bytes of a `byte` or `short` slot; `None` for every other slot.
-///
-/// Their values are kept as `SlotValue::Int`, which would be written as
-/// four bytes: a client decodes by the slot's type and would read every
-/// later slot from the wrong place (R-83). The width is that of the slot's
-/// type whatever the value is: a link can leave a float or a null in such a
-/// slot, and that too must take exactly one or two bytes. A value with no
-/// number in it is written as 0; a number out of range is cut to the width.
-fn narrow_int_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
-    let is_byte = slot.type_id == SoxValueType::Byte as u8;
-    if !is_byte && slot.type_id != SoxValueType::Short as u8 {
-        return None;
-    }
-    let number: i64 = match &slot.value {
+/// The most bytes a Buf can say it has: its length is two bytes.
+const MAX_BUF_ON_WIRE: usize = u16::MAX as usize;
+
+/// The whole number in a value; 0 when it holds none.
+fn whole_number(value: &SlotValue) -> i64 {
+    match value {
         SlotValue::Int(v) => i64::from(*v),
         SlotValue::Long(v) => *v,
         SlotValue::Bool(v) => i64::from(*v),
@@ -3981,42 +4182,103 @@ fn narrow_int_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
         SlotValue::Float(v) => *v as i64,
         SlotValue::Double(v) => *v as i64,
         SlotValue::Str(_) | SlotValue::Buf(_) | SlotValue::Null => 0,
-    };
-    Some(if is_byte {
-        vec![number as u8]
-    } else {
-        (number as u16).to_be_bytes().to_vec()
-    })
+    }
 }
 
-/// The bytes of a slot that holds `Null`; `None` when the slot holds a
-/// value, or is of a type with nothing on the wire (`void`, unknown).
+/// The number in a value as a double; NaN, Sedona's null, when it holds none.
+fn real_number(value: &SlotValue) -> f64 {
+    match value {
+        SlotValue::Float(v) => f64::from(*v),
+        SlotValue::Double(v) => *v,
+        SlotValue::Int(v) => f64::from(*v),
+        SlotValue::Long(v) => *v as f64,
+        SlotValue::Bool(v) => f64::from(u8::from(*v)),
+        SlotValue::Str(_) | SlotValue::Buf(_) | SlotValue::Null => f64::NAN,
+    }
+}
+
+/// The bytes of a slot's value in the form of the slot's type; `None` for a
+/// type with no form of its own (`void`, unknown).
 ///
-/// A null written as no bytes at all made a client, which decodes by the
-/// slot's type, read every later slot from the wrong place (S-129). A null
-/// `bool` is 2 and a null `float` or `double` is NaN, as in Sedona. The
-/// other types have no null: a slot of one that still holds `Null` is
-/// written as zero in its own width, so that the frame stays whole.
-fn null_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
-    if slot.value != SlotValue::Null {
-        return None;
-    }
-    match SoxValueType::from_byte(slot.type_id)? {
-        SoxValueType::Bool => Some(vec![2]),
-        SoxValueType::Float => Some(f32::NAN.to_be_bytes().to_vec()),
-        SoxValueType::Double => Some(f64::NAN.to_be_bytes().to_vec()),
-        SoxValueType::Int => Some(vec![0; 4]),
-        SoxValueType::Long => Some(vec![0; 8]),
-        // An empty Buf: its two-byte length.
-        SoxValueType::Buf => Some(vec![0; 2]),
-        // Byte and Short are written by `narrow_int_bytes`.
-        SoxValueType::Byte | SoxValueType::Short | SoxValueType::Void => None,
-    }
+/// A client decodes a frame by the types of the slots, not by what they
+/// hold. A value written in its own form (a float in a `double` slot, a
+/// number in a `bool` slot, a null as no bytes) made the client read every
+/// later slot from the wrong place (R-83, S-129, S-131). So the width and
+/// the form are always those of the slot's type and the value is turned
+/// into it:
+/// - `bool`: 0 or 1; 2, Sedona's null bool, for a null or a number that is
+///   not one;
+/// - `byte`, `short`: the whole number cut to the width (they are held as
+///   `SlotValue::Int`);
+/// - `int`: the whole number, held at the ends of the range;
+/// - `long`: the whole number;
+/// - `float`, `double`: the number; NaN, Sedona's null, when there is none;
+/// - `Buf`: the bytes or the text, cut to what its two-byte length can say;
+///   empty for anything else.
+///
+/// A value with no number in it is written as 0 in the whole-number types.
+fn typed_bytes(slot: &VirtualSlot) -> Option<Vec<u8>> {
+    let value = &slot.value;
+    Some(match SoxValueType::from_byte(slot.type_id)? {
+        SoxValueType::Void => return None,
+        SoxValueType::Bool => vec![match value {
+            SlotValue::Bool(v) => u8::from(*v),
+            SlotValue::Int(v) => u8::from(*v != 0),
+            SlotValue::Long(v) => u8::from(*v != 0),
+            SlotValue::Float(v) if !v.is_nan() => u8::from(*v != 0.0),
+            SlotValue::Double(v) if !v.is_nan() => u8::from(*v != 0.0),
+            // Not a number at all: the null bool.
+            SlotValue::Float(_)
+            | SlotValue::Double(_)
+            | SlotValue::Null
+            | SlotValue::Str(_)
+            | SlotValue::Buf(_) => 2,
+        }],
+        SoxValueType::Byte => vec![whole_number(value) as u8],
+        SoxValueType::Short => (whole_number(value) as u16).to_be_bytes().to_vec(),
+        SoxValueType::Int => {
+            let number = whole_number(value);
+            i32::try_from(number)
+                .unwrap_or(if number < 0 { i32::MIN } else { i32::MAX })
+                .to_be_bytes()
+                .to_vec()
+        }
+        SoxValueType::Long => whole_number(value).to_be_bytes().to_vec(),
+        SoxValueType::Float => match value {
+            SlotValue::Float(v) => v.to_be_bytes().to_vec(),
+            other => (real_number(other) as f32).to_be_bytes().to_vec(),
+        },
+        SoxValueType::Double => real_number(value).to_be_bytes().to_vec(),
+        // The length is two bytes. Longer content is cut to what the length
+        // can say: written whole under a length that had wrapped, it made
+        // the client read every later slot from the wrong place.
+        SoxValueType::Buf => match value {
+            // Text: u2 size (with the terminator) + bytes + 0x00.
+            SlotValue::Str(text) => {
+                let content = text.as_bytes();
+                let content = content.get(..MAX_BUF_ON_WIRE - 1).unwrap_or(content);
+                let mut bytes = Vec::with_capacity(content.len() + 3);
+                bytes.extend_from_slice(&((content.len() + 1) as u16).to_be_bytes());
+                bytes.extend_from_slice(content);
+                bytes.push(0);
+                bytes
+            }
+            SlotValue::Buf(content) => {
+                let content = content.get(..MAX_BUF_ON_WIRE).unwrap_or(content);
+                let mut bytes = Vec::with_capacity(content.len() + 2);
+                bytes.extend_from_slice(&(content.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(content);
+                bytes
+            }
+            // An empty Buf: its two-byte length.
+            _ => vec![0; 2],
+        },
+    })
 }
 
 /// Encode a slot's value into the response payload, by the slot's type.
 pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
-    match narrow_int_bytes(slot).or_else(|| null_bytes(slot)) {
+    match typed_bytes(slot) {
         Some(bytes) => {
             resp.write_bytes(&bytes);
         }
@@ -4026,7 +4288,7 @@ pub fn encode_slot(resp: &mut SoxResponse, slot: &VirtualSlot) {
 
 /// Encode a slot's value into a raw byte vector, by the slot's type.
 pub fn encode_slot_raw(buf: &mut Vec<u8>, slot: &VirtualSlot) {
-    match narrow_int_bytes(slot).or_else(|| null_bytes(slot)) {
+    match typed_bytes(slot) {
         Some(bytes) => buf.extend_from_slice(&bytes),
         None => encode_slot_value_raw(buf, &slot.value),
     }
@@ -8159,6 +8421,68 @@ pub(crate) fn bool_target_index(slots: &[VirtualSlot]) -> Option<usize> {
         .position(|s| s.type_id == SoxValueType::Bool as u8 && s.flags & SLOT_FLAG_ACTION == 0)
 }
 
+/// A binary SOX `save` / `hibernate` invoke, taken out of the packet
+/// round before its handler runs (S-132).
+pub struct SaveInvoke {
+    /// The request the answer goes to.
+    req_id: u8,
+    save: ClientSave,
+}
+
+impl SaveInvoke {
+    /// Write the file and build the answer. The write is on a blocking
+    /// thread; call with the tree's lock let go.
+    pub async fn answer(self) -> SoxResponse {
+        save_invoke_response(self.req_id, self.save.written().await)
+    }
+}
+
+/// The save a binary SOX request asks for, with its snapshot taken; `None`
+/// for any other request, which its handler answers as before (a `save`
+/// that cannot be run included: the handler refuses it).
+///
+/// The loop that owns the socket calls this under the tree's lock, ends its
+/// packet round, lets the lock go and waits for [`SaveInvoke::answer`]: the
+/// file is written neither under the lock nor on the runtime thread.
+pub fn save_invoke(req: &SoxRequest, tree: &ComponentTree) -> Option<SaveInvoke> {
+    if req.cmd != SoxCmd::Invoke {
+        return None;
+    }
+    let mut reader = SoxReader::new(&req.payload);
+    let (Some(comp_id), Some(slot_id)) = (reader.read_u16(), reader.read_u8()) else {
+        return None;
+    };
+    let comp = tree.get(comp_id)?;
+    let action = comp.slots.get(usize::from(slot_id))?;
+    if action.flags & SLOT_FLAG_ACTION == 0
+        || !is_supported_action(&action.name)
+        || !matches!(action.name.as_str(), "save" | "hibernate")
+    {
+        return None;
+    }
+    let target = action_target_index(&comp.slots)
+        .and_then(|i| comp.slots.get(i))
+        .map(|s| s.name.as_str())
+        .unwrap_or_default();
+    tracing::info!(comp_id, slot_id, action = %action.name, target = %target, "SOX: invoke");
+    tracing::info!(action = %action.name, "SOX: saving user components");
+    Some(SaveInvoke {
+        req_id: req.req_id,
+        save: ClientSave::new(tree, &action.name),
+    })
+}
+
+/// The answer to a binary SOX `save` / `hibernate` invoke. A save that
+/// fails is said to the client: the user would otherwise take the
+/// components for saved (R-74).
+fn save_invoke_response(req_id: u8, written: bool) -> SoxResponse {
+    if written {
+        SoxResponse::success(SoxCmd::Invoke, req_id)
+    } else {
+        error_msg(SoxCmd::Invoke, req_id, "save failed")
+    }
+}
+
 /// invoke ('k') — invoke an action on a component.
 ///
 /// Request: u2 compId, u1 slotId, [argValue]
@@ -8220,15 +8544,17 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     // Handle action based on name
     let new_value = match action_name.as_str() {
         "set" => {
-            // Parse argument based on target type
-            let arg = if target_type == SoxValueType::Int as u8 {
-                reader.read_i32().map(SlotValue::Int)
-            } else if target_type == SoxValueType::Bool as u8 {
-                // Read as a write is: 2 is the null bool (S-129).
-                decode_slot_value(&mut reader, target_type)
-            } else {
-                reader.read_f32().map(SlotValue::Float)
-            };
+            // The argument is read as a write to the slot is, by the
+            // slot's type: 2 is the null bool (S-129). Every type but int
+            // and bool was read as a float, which left a `double` or a
+            // `long` slot holding a value of the wrong width (S-131).
+            if matches!(
+                SoxValueType::from_byte(target_type),
+                None | Some(SoxValueType::Void)
+            ) {
+                return error_msg(req.cmd, req.req_id, "invoke: this slot cannot be set");
+            }
+            let arg = decode_slot_value(&mut reader, target_type);
             // `set` without its value sets nothing; said to the client
             // instead of being answered as done (S-119).
             if arg.is_none() {
@@ -8247,15 +8573,16 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
             }
         },
         "save" | "hibernate" => {
-            // Save/Hibernate: explicitly persist all user components to disk
+            // Save/Hibernate: explicitly persist all user components to disk.
+            // The loop that owns the socket takes a save before this
+            // handler ([`save_invoke`]) and writes it with the tree's lock
+            // let go (S-132). For any other caller it is written here, on
+            // the calling thread.
             tracing::info!(action = %action_name, "SOX: saving user components");
-            // A save that fails is said to the client and the log: the
-            // user would otherwise take the components for saved (R-74).
-            if let Err(e) = tree.save_user_components() {
-                tracing::error!(action = %action_name, error = %e, "SOX: saving user components failed");
-                return error_msg(req.cmd, req.req_id, "save failed");
-            }
-            None // no slot value change
+            return save_invoke_response(
+                req.req_id,
+                ClientSave::new(tree, &action_name).written_now(),
+            );
         }
         // Refused above; an unknown action used to write its argument to
         // the output as a float (S-123).
@@ -8268,7 +8595,16 @@ fn handle_invoke(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
             for (index, slot) in comp.slots.iter_mut().enumerate() {
                 if slot.name == target_slot {
                     slot.value = val.clone();
-                    tracing::info!(comp_id, slot = %slot.name, ?val, "SOX: action applied");
+                    // A Buf can be 64 KB of a client's bytes: only its
+                    // length goes to the log.
+                    match &val {
+                        SlotValue::Buf(bytes) => {
+                            tracing::info!(comp_id, slot = %slot.name, buf_len = bytes.len(), "SOX: action applied");
+                        }
+                        _ => {
+                            tracing::info!(comp_id, slot = %slot.name, ?val, "SOX: action applied");
+                        }
+                    }
                     written = Some(index);
                     break;
                 }
@@ -8415,6 +8751,15 @@ impl WriteRequest {
             SlotValue::Int(v) => *v as f64,
             _ => return None,
         };
+        // Not a number: nothing is sent to an output (S-131).
+        if !value.is_finite() {
+            tracing::warn!(
+                comp_id = self.comp_id,
+                channel_id,
+                "SOX: channel write not sent: the value is not a finite number"
+            );
+            return None;
+        }
         Some((channel_id, value))
     }
 }
@@ -13453,6 +13798,325 @@ mod tests {
         // mark_user_added sets dirty
         tree.mark_user_added(999);
         assert!(tree.take_dirty());
+    }
+
+    /// A tree with one user component whose only slot holds `value`, saved
+    /// to a file in `dir`.
+    fn tree_saving_to(dir: &tempfile::TempDir, value: i32) -> (ComponentTree, u16, String) {
+        let path = dir
+            .path()
+            .join("sox_components.json")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(path.clone());
+        let id = tree.next_comp_id();
+        tree.add(VirtualComponent {
+            comp_id: id,
+            parent_id: 6,
+            name: "userComp".into(),
+            type_name: "test::Thing".into(),
+            kit_id: 99,
+            type_id: 1,
+            children: Vec::new(),
+            slots: vec![VirtualSlot {
+                name: "val".into(),
+                type_id: SoxValueType::Int as u8,
+                flags: SLOT_FLAG_CONFIG,
+                value: SlotValue::Int(value),
+            }],
+            links: Vec::new(),
+        });
+        tree.mark_user_added(id);
+        (tree, id, path)
+    }
+
+    /// The value the saved file holds for the component of `tree_saving_to`.
+    fn value_on_disk(path: &str) -> SlotValue {
+        let data: PersistData =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse");
+        data.components[0].slots[0].value.clone()
+    }
+
+    #[test]
+    fn a_change_made_after_the_snapshot_is_in_the_next_save_not_in_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, id, path) = tree_saving_to(&dir, 42);
+        assert!(tree.take_dirty());
+        let snapshot = tree.save_snapshot();
+        assert_eq!(snapshot.components(), 1);
+        // Nothing is written by taking it.
+        assert!(!std::path::Path::new(&path).exists());
+
+        // The tree changes while the snapshot waits to be written.
+        tree.get_mut(id).unwrap().slots[0].value = SlotValue::Int(43);
+        tree.mark_dirty();
+
+        assert_eq!(snapshot.write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(42));
+        // The change is still owed to the disk, and the next save has it.
+        assert!(tree.take_dirty());
+        assert_eq!(tree.save_snapshot().write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(43));
+        assert!(!std::path::Path::new(&format!("{path}.tmp")).exists());
+    }
+
+    #[test]
+    fn a_snapshot_written_after_a_later_one_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, id, path) = tree_saving_to(&dir, 1);
+        let first = tree.save_snapshot();
+        tree.get_mut(id).unwrap().slots[0].value = SlotValue::Int(2);
+        let second = tree.save_snapshot();
+        tree.get_mut(id).unwrap().slots[0].value = SlotValue::Int(3);
+        let third = tree.save_snapshot();
+
+        // The later one gets to the disk first.
+        assert_eq!(second.write(), Ok(SaveOutcome::Written));
+        assert_eq!(first.write(), Ok(SaveOutcome::Superseded));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(2));
+        // In order, each one is written.
+        assert_eq!(third.write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(3));
+    }
+
+    #[test]
+    fn a_save_that_fails_does_not_stand_in_the_way_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, _id, path) = tree_saving_to(&dir, 7);
+        // The file's parent is a file, so it cannot be written.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let lost = tree.save_snapshot();
+        assert!(lost.write().is_err());
+
+        tree.set_persist_path(path.clone());
+        assert_eq!(tree.save_snapshot().write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(7));
+    }
+
+    #[test]
+    fn a_snapshot_is_written_while_the_tree_stays_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 5);
+        let shared = Arc::new(std::sync::RwLock::new(tree));
+        // The write lock is held here for the whole write.
+        let guard = shared.write().unwrap();
+        let snapshot = guard.save_snapshot();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _ = done_tx.send(snapshot.write());
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the write waited for the tree's lock");
+        assert_eq!(result, Ok(SaveOutcome::Written));
+        drop(guard);
+        writer.join().unwrap();
+        assert_eq!(value_on_disk(&path), SlotValue::Int(5));
+    }
+
+    /// Waits until `path` is there; panics after ten seconds.
+    async fn wait_for_file(path: &str) {
+        for _ in 0..1000 {
+            if std::path::Path::new(path).exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{path} was not written");
+    }
+
+    #[tokio::test]
+    async fn write_snapshot_starts_the_write_when_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 3);
+        // The future is kept and not polled: the file is written all the same.
+        let write = write_snapshot(tree.save_snapshot());
+        wait_for_file(&path).await;
+        assert_eq!(value_on_disk(&path), SlotValue::Int(3));
+        assert_eq!(write.await, Ok(SaveOutcome::Written));
+    }
+
+    // The gate is held across the await on purpose: holding it is what
+    // keeps the write from ending.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_client_is_told_its_save_failed_when_the_write_does_not_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 9);
+        let gate = tree.save_gate.clone();
+        let save = ClientSave::new(&tree, "save");
+
+        let held = gate.written.lock().unwrap();
+        let written = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            save.written_within(std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("the wait for the write has no end");
+        assert!(!written, "answered as saved while the write could not end");
+        assert!(!std::path::Path::new(&path).exists());
+
+        // The write was not stopped: it reaches the disk once it can.
+        drop(held);
+        wait_for_file(&path).await;
+        assert_eq!(value_on_disk(&path), SlotValue::Int(9));
+    }
+
+    // As above: the gate is held on purpose.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn write_snapshot_does_not_write_on_the_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 9);
+        let snapshot = tree.save_snapshot();
+        let gate = tree.save_gate.clone();
+
+        // The gate is held on this, the runtime's only thread. A write on
+        // this thread would wait for it here and never come back.
+        let held = gate.written.lock().unwrap();
+        let mut write = Box::pin(write_snapshot(snapshot));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(200), &mut write).await;
+        assert!(waited.is_err(), "written while the gate was held");
+        assert!(!std::path::Path::new(&path).exists());
+
+        drop(held);
+        assert_eq!(write.await, Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(9));
+    }
+
+    #[tokio::test]
+    async fn write_snapshot_passes_a_failed_write_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, _id, _path) = tree_saving_to(&dir, 9);
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let result = write_snapshot(tree.save_snapshot()).await;
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    /// The tree of `tree_saving_to` with more slots on its component: the
+    /// actions `save` (1), `hibernate` (2) and `set` (3), and a property
+    /// that is only named `save` (4).
+    fn tree_with_save_actions(dir: &tempfile::TempDir) -> (ComponentTree, u16, String) {
+        let (mut tree, id, path) = tree_saving_to(dir, 42);
+        let comp = tree.get_mut(id).unwrap();
+        for name in ["save", "hibernate", "set"] {
+            comp.slots.push(VirtualSlot {
+                name: name.into(),
+                type_id: SoxValueType::Void as u8,
+                flags: SLOT_FLAG_ACTION,
+                value: SlotValue::Null,
+            });
+        }
+        comp.slots.push(VirtualSlot {
+            name: "save".into(),
+            type_id: SoxValueType::Int as u8,
+            flags: SLOT_FLAG_CONFIG,
+            value: SlotValue::Int(0),
+        });
+        (tree, id, path)
+    }
+
+    fn invoke_request(comp_id: u16, slot_id: u8) -> SoxRequest {
+        let mut payload = comp_id.to_be_bytes().to_vec();
+        payload.push(slot_id);
+        SoxRequest {
+            cmd: SoxCmd::Invoke,
+            req_id: 9,
+            payload,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_save_is_taken_before_its_handler_and_answered_after_the_write() {
+        for slot in [1u8, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (tree, id, path) = tree_with_save_actions(&dir);
+            let asked = save_invoke(&invoke_request(id, slot), &tree).expect("a save");
+            // Taking it writes nothing.
+            assert!(!std::path::Path::new(&path).exists(), "slot {slot}");
+            let answer = asked.answer().await;
+            assert_eq!(
+                answer.to_bytes(),
+                SoxResponse::success(SoxCmd::Invoke, 9).to_bytes(),
+                "slot {slot}"
+            );
+            assert_eq!(value_on_disk(&path), SlotValue::Int(42), "slot {slot}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_save_that_fails_is_answered_with_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, id, _path) = tree_with_save_actions(&dir);
+        // The file's parent is a file, so it cannot be written.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let asked = save_invoke(&invoke_request(id, 1), &tree).expect("a save");
+        let answer = asked.answer().await.to_bytes();
+        assert_eq!(answer.first(), Some(&b'!'));
+        assert_eq!(
+            answer,
+            error_msg(SoxCmd::Invoke, 9, "save failed").to_bytes()
+        );
+        // The handler, for a caller that did not take the save first,
+        // gives the same answer.
+        assert_eq!(
+            handle_invoke(&invoke_request(id, 1), &mut tree).to_bytes(),
+            answer
+        );
+    }
+
+    #[test]
+    fn only_a_save_action_is_taken_out_of_the_packet_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, id, path) = tree_with_save_actions(&dir);
+        // Another action, a property named like the action, a property, a
+        // slot that is not there and a component that is not there.
+        for (comp, slot) in [(id, 3u8), (id, 4), (id, 0), (id, 99), (9999, 1)] {
+            assert!(
+                save_invoke(&invoke_request(comp, slot), &tree).is_none(),
+                "{comp}/{slot}"
+            );
+        }
+        // A request too short to name a component and a slot.
+        for payload in [Vec::new(), vec![0], id.to_be_bytes().to_vec()] {
+            let req = SoxRequest {
+                cmd: SoxCmd::Invoke,
+                req_id: 9,
+                payload,
+            };
+            assert!(save_invoke(&req, &tree).is_none());
+        }
+        // The same bytes under another command.
+        let mut req = invoke_request(id, 1);
+        req.cmd = SoxCmd::Write;
+        assert!(save_invoke(&req, &tree).is_none());
+        assert!(!std::path::Path::new(&path).exists());
     }
 
     #[test]
@@ -18778,6 +19442,382 @@ mod tests {
             assert_ne!(invoke_with(&mut tree, payload).cmd, b'!', "arg {arg}");
             assert_eq!(const_out(&tree, id), expected, "arg {arg}");
         }
+    }
+
+    fn both_encodings(slot: &VirtualSlot) -> Vec<u8> {
+        let mut raw = Vec::new();
+        encode_slot_raw(&mut raw, slot);
+        let mut resp = SoxResponse::success(SoxCmd::ReadProp, 1);
+        let before = resp.payload.len();
+        encode_slot(&mut resp, slot);
+        assert_eq!(&resp.payload[before..], &raw[..], "the two encoders differ");
+        raw
+    }
+
+    fn every_kind_of_value() -> Vec<SlotValue> {
+        vec![
+            SlotValue::Null,
+            SlotValue::Bool(true),
+            SlotValue::Int(-7),
+            SlotValue::Long(1 << 40),
+            SlotValue::Float(2.5),
+            SlotValue::Float(f32::NAN),
+            SlotValue::Double(-1e300),
+            SlotValue::Double(f64::INFINITY),
+            SlotValue::Str("çay".into()),
+            SlotValue::Buf(vec![1, 2, 3]),
+        ]
+    }
+
+    #[test]
+    fn every_value_takes_the_width_of_the_slot_s_type_on_the_wire() {
+        use SoxValueType as T;
+        for (slot_type, width) in [
+            (T::Bool, 1usize),
+            (T::Byte, 1),
+            (T::Short, 2),
+            (T::Int, 4),
+            (T::Long, 8),
+            (T::Float, 4),
+            (T::Double, 8),
+        ] {
+            for value in every_kind_of_value() {
+                let slot = typed(slot_type, value.clone());
+                assert_eq!(
+                    both_encodings(&slot).len(),
+                    width,
+                    "{slot_type:?} holding {value:?}"
+                );
+            }
+        }
+        // A Buf says its own length; whatever it holds, the length is true.
+        for value in every_kind_of_value() {
+            let raw = both_encodings(&typed(T::Buf, value.clone()));
+            let said = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+            assert_eq!(raw.len(), 2 + said, "Buf holding {value:?}");
+        }
+    }
+
+    #[test]
+    fn a_buf_longer_than_its_length_can_say_is_cut_and_the_next_slot_is_in_place() {
+        use SoxValueType as T;
+        for long in [
+            SlotValue::Str("ç".repeat(40_000)),
+            SlotValue::Buf(vec![7; 70_000]),
+            SlotValue::Str("a".repeat(65_534)),
+            SlotValue::Str("a".repeat(65_535)),
+            SlotValue::Buf(vec![7; 65_535]),
+        ] {
+            let mut frame = both_encodings(&typed(T::Buf, long));
+            let said = u16::from_be_bytes([frame[0], frame[1]]) as usize;
+            assert_eq!(frame.len(), 2 + said);
+            encode_slot_raw(&mut frame, &typed(T::Int, SlotValue::Int(0x0102_0304)));
+            let mut reader = SoxReader::new(&frame);
+            assert!(decode_slot_value(&mut reader, T::Buf as u8).is_some());
+            assert_eq!(
+                decode_slot_value(&mut reader, T::Int as u8),
+                Some(SlotValue::Int(0x0102_0304))
+            );
+        }
+        // The longest text that fits is whole.
+        let fits = both_encodings(&typed(T::Buf, SlotValue::Str("a".repeat(65_534))));
+        assert_eq!(fits.len(), 2 + 65_535);
+    }
+
+    #[test]
+    fn a_value_of_another_kind_is_turned_into_the_slot_s_type() {
+        use SoxValueType as T;
+        let bytes = |t: T, v: SlotValue| both_encodings(&typed(t, v));
+        // double and float
+        assert_eq!(
+            bytes(T::Double, SlotValue::Float(2.5)),
+            2.5f64.to_be_bytes()
+        );
+        assert_eq!(bytes(T::Double, SlotValue::Int(3)), 3.0f64.to_be_bytes());
+        assert_eq!(
+            bytes(T::Float, SlotValue::Double(2.5)),
+            2.5f32.to_be_bytes()
+        );
+        assert_eq!(bytes(T::Float, SlotValue::Int(3)), 3.0f32.to_be_bytes());
+        assert_eq!(bytes(T::Float, SlotValue::Bool(true)), 1.0f32.to_be_bytes());
+        assert!(f32::from_be_bytes(
+            bytes(T::Float, SlotValue::Str("x".into()))
+                .try_into()
+                .unwrap()
+        )
+        .is_nan());
+        // A float keeps its own bits, a null float among them.
+        assert_eq!(
+            bytes(T::Float, SlotValue::Float(f32::NAN)),
+            f32::NAN.to_be_bytes()
+        );
+        // whole numbers
+        assert_eq!(bytes(T::Long, SlotValue::Int(-7)), (-7i64).to_be_bytes());
+        assert_eq!(bytes(T::Long, SlotValue::Float(2.9)), 2i64.to_be_bytes());
+        assert_eq!(bytes(T::Int, SlotValue::Float(2.9)), 2i32.to_be_bytes());
+        assert_eq!(
+            bytes(T::Int, SlotValue::Float(f32::NAN)),
+            0i32.to_be_bytes()
+        );
+        assert_eq!(bytes(T::Int, SlotValue::Bool(true)), 1i32.to_be_bytes());
+        // Out of range is held at the end of the range, not wrapped.
+        assert_eq!(
+            bytes(T::Int, SlotValue::Long(1 << 40)),
+            i32::MAX.to_be_bytes()
+        );
+        assert_eq!(
+            bytes(T::Int, SlotValue::Long(-(1 << 40))),
+            i32::MIN.to_be_bytes()
+        );
+        assert_eq!(
+            bytes(T::Int, SlotValue::Double(f64::INFINITY)),
+            i32::MAX.to_be_bytes()
+        );
+        // bool
+        assert_eq!(bytes(T::Bool, SlotValue::Bool(true)), [1]);
+        assert_eq!(bytes(T::Bool, SlotValue::Int(0)), [0]);
+        assert_eq!(bytes(T::Bool, SlotValue::Int(-3)), [1]);
+        assert_eq!(bytes(T::Bool, SlotValue::Float(0.0)), [0]);
+        assert_eq!(bytes(T::Bool, SlotValue::Float(0.5)), [1]);
+        assert_eq!(bytes(T::Bool, SlotValue::Float(f32::NAN)), [2]);
+        assert_eq!(bytes(T::Bool, SlotValue::Null), [2]);
+        assert_eq!(bytes(T::Bool, SlotValue::Str("x".into())), [2]);
+        // Buf
+        assert_eq!(bytes(T::Buf, SlotValue::Buf(vec![9, 8])), [0, 2, 9, 8]);
+        assert_eq!(bytes(T::Buf, SlotValue::Float(1.0)), [0, 0]);
+        // A value of the slot's own kind is written as it always was.
+        for (t, v) in [
+            (T::Bool, SlotValue::Bool(false)),
+            (T::Int, SlotValue::Int(-7)),
+            (T::Long, SlotValue::Long(1 << 40)),
+            (T::Float, SlotValue::Float(2.5)),
+            (T::Double, SlotValue::Double(-1e300)),
+            (T::Buf, SlotValue::Buf(vec![1, 2, 3])),
+            (T::Buf, SlotValue::Str("çay".into())),
+        ] {
+            let mut plain = Vec::new();
+            encode_slot_value_raw(&mut plain, &v);
+            assert_eq!(bytes(t, v.clone()), plain, "{t:?} {v:?}");
+        }
+        // void and an unknown type have no form of their own.
+        assert_eq!(bytes(T::Void, SlotValue::Null), Vec::<u8>::new());
+        let unknown = VirtualSlot {
+            name: "v".into(),
+            type_id: 200,
+            flags: 0,
+            value: SlotValue::Int(5),
+        };
+        assert_eq!(both_encodings(&unknown), 5i32.to_be_bytes());
+    }
+
+    #[test]
+    fn slots_after_one_holding_another_kind_of_value_are_read_in_place() {
+        use SoxValueType as T;
+        let types = [
+            T::Bool,
+            T::Byte,
+            T::Short,
+            T::Int,
+            T::Long,
+            T::Float,
+            T::Double,
+            T::Buf,
+        ];
+        for odd in every_kind_of_value() {
+            // Every slot holds the odd value; a marker follows each one.
+            let mut frame = Vec::new();
+            for t in types {
+                encode_slot_raw(&mut frame, &typed(t, odd.clone()));
+                encode_slot_raw(&mut frame, &typed(T::Int, SlotValue::Int(0x0102_0304)));
+            }
+            let mut reader = SoxReader::new(&frame);
+            for t in types {
+                assert!(
+                    decode_slot_value(&mut reader, t as u8).is_some(),
+                    "{t:?} {odd:?}"
+                );
+                assert_eq!(
+                    decode_slot_value(&mut reader, T::Int as u8),
+                    Some(SlotValue::Int(0x0102_0304)),
+                    "the slot after a {t:?} holding {odd:?}"
+                );
+            }
+            assert_eq!(reader.remaining(), 0, "{odd:?}");
+        }
+    }
+
+    /// A ConstFloat whose `out` and `set` are of `slot_type`.
+    fn tree_with_const_of(slot_type: SoxValueType, held: SlotValue) -> (ComponentTree, u16) {
+        let (mut tree, id) = tree_with_const_float();
+        let comp = tree.get_mut(id).unwrap();
+        comp.slots[1].type_id = slot_type as u8;
+        comp.slots[1].value = held;
+        comp.slots[2].type_id = slot_type as u8;
+        (tree, id)
+    }
+
+    fn set_payload(id: u16, arg: &[u8]) -> Vec<u8> {
+        let mut payload = id.to_be_bytes().to_vec();
+        payload.push(2);
+        payload.extend_from_slice(arg);
+        payload
+    }
+
+    #[test]
+    fn invoke_set_reads_its_value_by_the_type_of_the_slot() {
+        use SoxValueType as T;
+        let cases: Vec<(T, Vec<u8>, SlotValue)> = vec![
+            (T::Bool, vec![1], SlotValue::Bool(true)),
+            (T::Bool, vec![2], SlotValue::Null),
+            (T::Byte, vec![200], SlotValue::Int(200)),
+            (T::Short, vec![0xff, 0xfe], SlotValue::Int(65534)),
+            (T::Int, (-7i32).to_be_bytes().to_vec(), SlotValue::Int(-7)),
+            (
+                T::Long,
+                (1i64 << 40).to_be_bytes().to_vec(),
+                SlotValue::Long(1 << 40),
+            ),
+            (
+                T::Float,
+                2.5f32.to_be_bytes().to_vec(),
+                SlotValue::Float(2.5),
+            ),
+            (
+                T::Double,
+                (-1e300f64).to_be_bytes().to_vec(),
+                SlotValue::Double(-1e300),
+            ),
+            (T::Buf, vec![0, 2, 9, 8], SlotValue::Buf(vec![9, 8])),
+        ];
+        for (slot_type, arg, expected) in cases {
+            let (mut tree, id) = tree_with_const_of(slot_type, SlotValue::Int(-1));
+            let resp = invoke_with(&mut tree, set_payload(id, &arg));
+            assert_ne!(resp.cmd, b'!', "{slot_type:?}");
+            assert_eq!(const_out(&tree, id), expected, "{slot_type:?}");
+            // What was set goes back out in the same bytes.
+            let slot = tree.get(id).unwrap().slots[1].clone();
+            assert_eq!(both_encodings(&slot), arg, "{slot_type:?}");
+
+            // One byte short, and no value at all: refused, nothing set.
+            for short in [&arg[..arg.len() - 1], &[][..]] {
+                let (mut tree, id) = tree_with_const_of(slot_type, SlotValue::Int(-1));
+                let resp = invoke_with(&mut tree, set_payload(id, short));
+                assert_eq!(resp.cmd, b'!', "{slot_type:?} with {} bytes", short.len());
+                assert_eq!(const_out(&tree, id), SlotValue::Int(-1), "{slot_type:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn invoke_set_on_a_slot_of_no_type_is_refused() {
+        for type_id in [SoxValueType::Void as u8, 200] {
+            let (mut tree, id) = tree_with_const_float();
+            tree.get_mut(id).unwrap().slots[1].type_id = type_id;
+            let resp = invoke_with(&mut tree, set_payload(id, &1.0f32.to_be_bytes()));
+            assert_eq!(resp.cmd, b'!', "type {type_id}");
+            assert_eq!(
+                const_out(&tree, id),
+                SlotValue::Float(42.0),
+                "type {type_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_finite_number_is_no_channel_write() {
+        for (held, sent) in [
+            (SlotValue::Float(f32::NAN), false),
+            (SlotValue::Float(f32::INFINITY), false),
+            (SlotValue::Float(f32::NEG_INFINITY), false),
+            (SlotValue::Double(f64::NAN), false),
+            (SlotValue::Double(f64::INFINITY), false),
+            (SlotValue::Float(12.5), true),
+            (SlotValue::Double(12.5), true),
+        ] {
+            // From the tree: a link into the channel's out.
+            let mut tree = ComponentTree::new();
+            let mut ch = make_channel_comp(CHANNEL_COMP_BASE, 5, "ch_1113", 1113, 0.0);
+            ch.slots[6].value = held.clone();
+            tree.add(ch);
+            tree.channel_comp_end = CHANNEL_COMP_BASE + 1;
+            tree.add(make_source_comp(200, 6, "src", 1.0));
+            tree.add_link(200, 1, CHANNEL_COMP_BASE, 6);
+            let writes = tree.collect_channel_writes(&[CHANNEL_COMP_BASE]);
+            assert_eq!(writes.len(), usize::from(sent), "tree {held:?}");
+            if sent {
+                assert_eq!(writes[0], (1113, 12.5));
+            }
+
+            // From a client: a write to the channel's out.
+            let tree = ComponentTree::from_channels(&sample_channels());
+            let wr = WriteRequest {
+                comp_id: 100,
+                slot_id: 6,
+                value: held.clone(),
+            };
+            assert_eq!(
+                wr.to_channel_write(&tree),
+                sent.then_some((1113, 12.5)),
+                "client {held:?}"
+            );
+        }
+    }
+
+    /// The kind of value a slot of each type is built with. An encoder that
+    /// goes by the slot's type would turn any other kind into something else.
+    fn holds_its_own_kind(slot: &VirtualSlot) -> bool {
+        use SoxValueType as T;
+        match (SoxValueType::from_byte(slot.type_id), &slot.value) {
+            (_, SlotValue::Null) => true,
+            (Some(T::Bool), SlotValue::Bool(_)) => true,
+            (Some(T::Byte | T::Short | T::Int), SlotValue::Int(_)) => true,
+            (Some(T::Long), SlotValue::Long(_)) => true,
+            (Some(T::Float), SlotValue::Float(_)) => true,
+            (Some(T::Double), SlotValue::Double(_)) => true,
+            (Some(T::Buf), SlotValue::Str(_) | SlotValue::Buf(_)) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn every_built_in_slot_is_built_with_a_value_of_its_own_type() {
+        let db = std::sync::Arc::new(ManifestDb::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../SedonaRepo/2026-03-11_21-56-18/manifests"
+        )));
+        let mut seen = 0;
+        let mut odd = Vec::new();
+        for (key, slots) in db.all_types() {
+            for slot in ManifestDb::slots_to_virtual(slots) {
+                seen += 1;
+                if !holds_its_own_kind(&slot) {
+                    odd.push(format!("type {key:?} {}", slot.name));
+                }
+            }
+        }
+        for (kit_id, type_id) in [(2u8, 14u8), (2, 13), (2, 57), (200, 200)] {
+            for slot in default_slots_for_type(kit_id, type_id) {
+                seen += 1;
+                if !holds_its_own_kind(&slot) {
+                    odd.push(format!("default ({kit_id}, {type_id}) {}", slot.name));
+                }
+            }
+        }
+        for tree in [
+            ComponentTree::from_channels_with_manifest(&sample_channels(), db.clone()),
+            ComponentTree::from_channels(&sample_channels()),
+        ] {
+            for comp in tree.components.values() {
+                for slot in &comp.slots {
+                    seen += 1;
+                    if !holds_its_own_kind(slot) {
+                        odd.push(format!("{} {} {}", comp.comp_id, comp.type_name, slot.name));
+                    }
+                }
+            }
+        }
+        assert!(seen > 1000, "only {seen} slots looked at");
+        assert!(odd.is_empty(), "{odd:#?}");
     }
 
     #[test]
