@@ -293,6 +293,15 @@ async fn run_sox_server(
     // Persistence save timer: check dirty flag every 5 seconds.
     let mut persist_interval = tokio::time::interval(Duration::from_secs(5));
     persist_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The two files are written beside the loop, on a blocking thread, from
+    // a snapshot taken under the lock: written here, under the lock, a slow
+    // disk stopped REST, SOX, the drivers and the poll loop with it (S-132).
+    // At most one write of each is in flight.
+    let mut tree_save: crate::rest::engine_round::EngineRound<
+        Result<sox_handlers::SaveOutcome, String>,
+    > = crate::rest::engine_round::EngineRound::new();
+    let mut dyn_save: crate::rest::engine_round::EngineRound<Result<(), String>> =
+        crate::rest::engine_round::EngineRound::new();
 
     let mut force_full_cov = false;
     let mut first_cov_burst = false; // true on the tick immediately after subscribe
@@ -768,26 +777,51 @@ async fn run_sox_server(
                 }
             }
             _ = persist_interval.tick() => {
-                // Save user-added components to disk if dirty.
-                let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
-                if tree.take_dirty() {
-                    if let Err(e) = tree.save_user_components() {
-                        // Not on disk: try again at the next pass, as the
-                        // dynamic slot store below does (R-74).
-                        tree.mark_dirty();
-                        warn!("SOX: failed to save user components, will try again: {e}");
+                // Save user-added components to disk if dirty. While a
+                // write is in flight the flag is left alone: what changed
+                // since is taken at the pass after it.
+                if !tree_save.is_running() {
+                    let snapshot = {
+                        let mut tree =
+                            crate::lock::write_or_recover(&shared_tree, "SOX component tree");
+                        tree.take_dirty().then(|| tree.save_snapshot())
+                    };
+                    if let Some(snapshot) = snapshot {
+                        tree_save.start(sox_handlers::write_snapshot(snapshot));
                     }
                 }
-                drop(tree);
                 // Save dynamic slot store to disk if dirty.
-                if let Ok(mut ds) = dyn_store_handle.write() {
-                    if ds.take_dirty() {
-                        if let Err(e) = ds.save(&dyn_persist_path) {
-                            // Not on disk: try again at the next pass.
-                            ds.mark_dirty();
-                            warn!("dyn_slots: failed to save, will try again: {e}");
-                        }
+                if !dyn_save.is_running() {
+                    let snapshot = match dyn_store_handle.write() {
+                        Ok(mut ds) => ds.take_dirty().then(|| ds.save_snapshot()),
+                        Err(_) => None,
+                    };
+                    if let Some(snapshot) = snapshot {
+                        let path = dyn_persist_path.clone();
+                        dyn_save.start(async move {
+                            match tokio::task::spawn_blocking(move || snapshot.write(&path)).await {
+                                Ok(result) => result,
+                                Err(e) => Err(format!("the save task ended early: {e}")),
+                            }
+                        });
                     }
+                }
+            }
+            result = tree_save.next() => {
+                if let Err(e) = result {
+                    // Not on disk: try again at the next pass, as the
+                    // dynamic slot store below does (R-74).
+                    crate::lock::write_or_recover(&shared_tree, "SOX component tree").mark_dirty();
+                    warn!("SOX: failed to save user components, will try again: {e}");
+                }
+            }
+            result = dyn_save.next() => {
+                if let Err(e) = result {
+                    // Not on disk: try again at the next pass.
+                    if let Ok(mut ds) = dyn_store_handle.write() {
+                        ds.mark_dirty();
+                    }
+                    warn!("dyn_slots: failed to save, will try again: {e}");
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(10)) => {

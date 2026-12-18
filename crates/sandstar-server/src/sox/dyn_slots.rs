@@ -452,7 +452,54 @@ pub struct DynSlotStore {
     loaded_version: Option<u32>,
     /// The loaded file is of an older version and no copy of it was kept
     /// yet; `save` keeps one before it rewrites the file.
-    copy_owed: std::sync::atomic::AtomicBool,
+    ///
+    /// Shared with the snapshots of the store: the copy is kept where the
+    /// file is written, off the store's lock (S-132).
+    copy_owed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What a save of the store writes: its tags as they were at one moment.
+///
+/// Taken under the store's lock ([`DynSlotStore::save_snapshot`]) and
+/// written without it ([`DynSaveSnapshot::write`], S-132).
+pub struct DynSaveSnapshot {
+    data: PersistData,
+    copy_owed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    total: usize,
+    components: usize,
+}
+
+impl DynSaveSnapshot {
+    /// Write the snapshot to a JSON file.
+    ///
+    /// A file of an older version is copied to `<path>.bak` first; without
+    /// the copy it is not rewritten. This is file I/O: on the runtime
+    /// thread it belongs in `spawn_blocking`. It needs no lock of the store.
+    pub fn write(self, path: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if self.copy_owed.load(Ordering::Relaxed) && Path::new(path).exists() {
+            keep_copy_of(path).map_err(|e| {
+                format!("keep {path}.bak before the file changes version: {e}; not rewritten")
+            })?;
+            self.copy_owed.store(false, Ordering::Relaxed);
+        }
+        let json = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| format!("serialize dyn_slots: {e}"))?;
+
+        // Write atomically: write to temp file then rename.
+        let tmp_path = format!("{path}.tmp");
+        std::fs::write(&tmp_path, json).map_err(|e| format!("write {tmp_path}: {e}"))?;
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("rename {tmp_path} -> {path}: {e}"))?;
+
+        info!(
+            path,
+            total = self.total,
+            components = self.components,
+            "dyn_slots saved"
+        );
+        Ok(())
+    }
 }
 
 impl DynSlotStore {
@@ -473,7 +520,7 @@ impl DynSlotStore {
             bound: false,
             waiting: HashMap::new(),
             loaded_version: None,
-            copy_owed: std::sync::atomic::AtomicBool::new(false),
+            copy_owed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -993,19 +1040,20 @@ impl DynSlotStore {
         self.dirty
     }
 
-    /// Serialize the store to a JSON file.
+    /// Serialize the store to a JSON file, on the calling thread.
     ///
     /// Tags of channel components are written under their channel id. A
     /// file of an older version is copied to `<path>.bak` first; without
-    /// the copy it is not rewritten.
+    /// the copy it is not rewritten. On the runtime thread, take a
+    /// [`save_snapshot`](Self::save_snapshot) and write it in
+    /// `spawn_blocking` instead.
     pub fn save(&self, path: &str) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        if self.copy_owed.load(Ordering::Relaxed) && Path::new(path).exists() {
-            keep_copy_of(path).map_err(|e| {
-                format!("keep {path}.bak before the file changes version: {e}; not rewritten")
-            })?;
-            self.copy_owed.store(false, Ordering::Relaxed);
-        }
+        self.save_snapshot().write(path)
+    }
+
+    /// What a save would write now. Nothing is written here; the caller
+    /// holds the store's lock (S-132).
+    pub fn save_snapshot(&self) -> DynSaveSnapshot {
         let mut data = PersistData {
             version: PERSIST_VERSION,
             slots: HashMap::new(),
@@ -1021,22 +1069,12 @@ impl DynSlotStore {
                 }
             }
         }
-        let json =
-            serde_json::to_string_pretty(&data).map_err(|e| format!("serialize dyn_slots: {e}"))?;
-
-        // Write atomically: write to temp file then rename.
-        let tmp_path = format!("{path}.tmp");
-        std::fs::write(&tmp_path, json).map_err(|e| format!("write {tmp_path}: {e}"))?;
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("rename {tmp_path} -> {path}: {e}"))?;
-
-        info!(
-            path,
-            total = self.total,
-            components = self.slots.len(),
-            "dyn_slots saved"
-        );
-        Ok(())
+        DynSaveSnapshot {
+            data,
+            copy_owed: self.copy_owed.clone(),
+            total: self.total,
+            components: self.slots.len(),
+        }
     }
 
     /// Load the store from a JSON file.
@@ -2450,6 +2488,54 @@ mod tests {
 
     fn saved_json(path: &str) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_snapshot_of_the_store_holds_what_it_had_when_it_was_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let mut store = DynSlotStore::with_defaults();
+        store.set(300, "note".into(), zone("first")).unwrap();
+        assert!(store.take_dirty());
+        let snapshot = store.save_snapshot();
+        // Nothing is written by taking it.
+        assert!(!Path::new(&path).exists());
+
+        // The store changes while the snapshot waits to be written.
+        store.set(300, "later".into(), zone("second")).unwrap();
+
+        snapshot.write(&path).unwrap();
+        let json = saved_json(&path);
+        assert!(json["slots"]["300"]["note"].is_object());
+        assert!(json["slots"]["300"].get("later").is_none());
+        // The change is still owed to the disk, and the next save has it.
+        assert!(store.take_dirty());
+        store.save_snapshot().write(&path).unwrap();
+        assert!(saved_json(&path)["slots"]["300"]["later"].is_object());
+        assert!(!Path::new(&format!("{path}.tmp")).exists());
+    }
+
+    #[test]
+    fn a_snapshot_of_the_store_is_written_while_the_store_stays_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tags_file(&dir);
+        let mut store = DynSlotStore::with_defaults();
+        store.set(300, "note".into(), zone("mine")).unwrap();
+        let shared = std::sync::Arc::new(std::sync::RwLock::new(store));
+        let guard = shared.write().unwrap();
+        let snapshot = guard.save_snapshot();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let target = path.clone();
+        let writer = std::thread::spawn(move || {
+            let _ = done_tx.send(snapshot.write(&target));
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the write waited for the store's lock");
+        assert_eq!(result, Ok(()));
+        drop(guard);
+        writer.join().unwrap();
+        assert!(saved_json(&path)["slots"]["300"]["note"].is_object());
     }
 
     #[test]
