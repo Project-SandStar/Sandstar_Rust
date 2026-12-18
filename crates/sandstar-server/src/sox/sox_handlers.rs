@@ -225,6 +225,9 @@ pub struct ComponentTree {
     /// File path for persisting user-added components.
     /// Defaults to `sox_components.json` in the config directory.
     persist_path: Option<String>,
+    /// Keeps the saves of this tree in order and one at a time, outside
+    /// the tree's own lock (S-132).
+    save_gate: Arc<SaveGate>,
     /// Per-component execution state for stateful components (timers, counters, ramps).
     component_state: HashMap<u16, ComponentState>,
     /// Channel IDs that are output channels (direction = "out"/"AO"/"DO"/"do"/"ao").
@@ -488,6 +491,117 @@ pub struct PersistData {
     pub parked_links: Vec<ParkedLink>,
 }
 
+/// Keeps the saves of one tree in order and one at a time.
+///
+/// The file is written after the tree's lock is let go (S-132), so the lock
+/// no longer does either. Without the gate two writers would share the one
+/// `.tmp` file, and a snapshot taken earlier could be written after a later
+/// one and put older components back on disk.
+#[derive(Debug, Default)]
+pub struct SaveGate {
+    /// The number the last snapshot took; the next takes one more.
+    next: std::sync::atomic::AtomicU64,
+    /// The number of the newest snapshot on disk. Held for the whole write.
+    written: std::sync::Mutex<u64>,
+}
+
+/// What a save writes: the user's components as they were at one moment.
+///
+/// Taken under the tree's lock ([`ComponentTree::save_snapshot`]) and
+/// written without it ([`SaveSnapshot::write`]).
+pub struct SaveSnapshot {
+    data: PersistData,
+    /// The tree's own path, if it was given one.
+    path: Option<String>,
+    gate: Arc<SaveGate>,
+    /// The place of this snapshot among those of its tree.
+    seq: u64,
+}
+
+/// How a save that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The file now holds this snapshot.
+    Written,
+    /// A snapshot taken later is on disk already; the file was left alone.
+    Superseded,
+}
+
+impl SaveSnapshot {
+    /// How many components the snapshot holds.
+    pub fn components(&self) -> usize {
+        self.data.components.len()
+    }
+
+    /// Write the snapshot to the tree's file.
+    ///
+    /// This is file I/O: on the runtime thread it is run through
+    /// [`write_snapshot`]. It needs no lock of the tree.
+    pub fn write(self) -> Result<SaveOutcome, String> {
+        // One writer at a time, in the order the snapshots were taken.
+        let mut written = self
+            .gate
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *written > self.seq {
+            tracing::debug!(
+                seq = self.seq,
+                on_disk = *written,
+                "SOX: save skipped, a later snapshot is on disk"
+            );
+            return Ok(SaveOutcome::Superseded);
+        }
+        let path = persist_path_for(self.path.as_deref());
+        let json = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| format!("serialize error: {e}"))?;
+
+        // Write atomically: write to tmp file then rename
+        let tmp_path = format!("{path}.tmp");
+        std::fs::write(&tmp_path, &json).map_err(|e| format!("write error ({tmp_path}): {e}"))?;
+        std::fs::rename(&tmp_path, &path)
+            .map_err(|e| format!("rename error ({tmp_path} -> {path}): {e}"))?;
+        *written = self.seq;
+
+        tracing::info!(
+            path,
+            components = self.data.components.len(),
+            "SOX: saved user components to disk"
+        );
+        Ok(SaveOutcome::Written)
+    }
+}
+
+/// Write a snapshot on a blocking thread and wait for the result.
+///
+/// The runtime has one thread: file I/O on it stops REST, SOX, the drivers
+/// and the poll loop together. Call this with no lock held.
+pub async fn write_snapshot(snapshot: SaveSnapshot) -> Result<SaveOutcome, String> {
+    match tokio::task::spawn_blocking(move || snapshot.write()).await {
+        Ok(result) => result,
+        Err(e) => Err(format!("the save task ended early: {e}")),
+    }
+}
+
+/// The file the user's components are kept in.
+///
+/// Priority: environment variable > explicit path > default Linux path > current dir fallback.
+fn persist_path_for(explicit: Option<&str>) -> String {
+    if let Ok(env_path) = std::env::var("SANDSTAR_SOX_PERSIST_PATH") {
+        return env_path;
+    }
+    if let Some(path) = explicit {
+        return path.to_string();
+    }
+    // Default: Linux config dir, or current dir fallback
+    let default_linux = "/home/eacio/sandstar/etc/config/sox_components.json";
+    if Path::new("/home/eacio/sandstar/etc/config").exists() {
+        default_linux.to_string()
+    } else {
+        "sox_components.json".to_string()
+    }
+}
+
 impl ComponentTree {
     /// Create an empty tree (with no manifest database).
     pub fn new() -> Self {
@@ -499,6 +613,7 @@ impl ComponentTree {
             user_added_ids: HashSet::new(),
             dirty: false,
             persist_path: None,
+            save_gate: Arc::new(SaveGate::default()),
             component_state: HashMap::new(),
             output_channel_ids: HashSet::new(),
             channel_comp_by_id: HashMap::new(),
@@ -571,6 +686,7 @@ impl ComponentTree {
             user_added_ids: HashSet::new(),
             dirty: false,
             persist_path: None,
+            save_gate: Arc::new(SaveGate::default()),
             component_state: HashMap::new(),
             name_to_comp: HashMap::new(),
             name_table: super::name_intern::NameInternTable::new(),
@@ -1326,27 +1442,27 @@ impl ComponentTree {
     ///
     /// Priority: environment variable > explicit path > default Linux path > current dir fallback.
     pub fn resolve_persist_path(&self) -> String {
-        if let Ok(env_path) = std::env::var("SANDSTAR_SOX_PERSIST_PATH") {
-            return env_path;
-        }
-        if let Some(ref path) = self.persist_path {
-            return path.clone();
-        }
-        // Default: Linux config dir, or current dir fallback
-        let default_linux = "/home/eacio/sandstar/etc/config/sox_components.json";
-        if Path::new("/home/eacio/sandstar/etc/config").exists() {
-            default_linux.to_string()
-        } else {
-            "sox_components.json".to_string()
-        }
+        persist_path_for(self.persist_path.as_deref())
     }
 
-    /// Save user-added components to disk as JSON.
+    /// Save user-added components to disk as JSON, on the calling thread.
     ///
-    /// Only components tracked in `user_added_ids` are saved.
-    /// Channel-mapped and system components are excluded.
+    /// For tests and for a caller that is not on the runtime thread. On the
+    /// runtime thread, take a [`save_snapshot`](Self::save_snapshot) under
+    /// the lock and hand it to [`write_snapshot`] once the lock is let go.
     pub fn save_user_components(&self) -> Result<(), String> {
-        let path = self.resolve_persist_path();
+        self.save_snapshot().write().map(|_| ())
+    }
+
+    /// What a save would write now: the user's components, and what is kept
+    /// with them, as they are at this moment.
+    ///
+    /// Only components tracked in `user_added_ids` are taken; channel-mapped
+    /// and system components are not. Nothing is written here. The caller
+    /// holds the tree's lock, which is what puts the snapshots of a tree in
+    /// order; the file is written from the snapshot after the lock is let
+    /// go ([`SaveSnapshot::write`], S-132).
+    pub fn save_snapshot(&self) -> SaveSnapshot {
         // In id order: the set has no order of its own, and a file whose
         // order changed on every save could not be compared with its last
         // copy (S-126).
@@ -1410,21 +1526,16 @@ impl ComponentTree {
                 .collect(),
         };
 
-        let json =
-            serde_json::to_string_pretty(&data).map_err(|e| format!("serialize error: {e}"))?;
-
-        // Write atomically: write to tmp file then rename
-        let tmp_path = format!("{path}.tmp");
-        std::fs::write(&tmp_path, &json).map_err(|e| format!("write error ({tmp_path}): {e}"))?;
-        std::fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("rename error ({tmp_path} -> {path}): {e}"))?;
-
-        tracing::info!(
-            path,
-            components = data.components.len(),
-            "SOX: saved user components to disk"
-        );
-        Ok(())
+        SaveSnapshot {
+            data,
+            path: self.persist_path.clone(),
+            seq: self
+                .save_gate
+                .next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1,
+            gate: self.save_gate.clone(),
+        }
     }
 
     /// Load user-added components from disk.
@@ -13539,6 +13650,167 @@ mod tests {
         // mark_user_added sets dirty
         tree.mark_user_added(999);
         assert!(tree.take_dirty());
+    }
+
+    /// A tree with one user component whose only slot holds `value`, saved
+    /// to a file in `dir`.
+    fn tree_saving_to(dir: &tempfile::TempDir, value: i32) -> (ComponentTree, u16, String) {
+        let path = dir
+            .path()
+            .join("sox_components.json")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(path.clone());
+        let id = tree.next_comp_id();
+        tree.add(VirtualComponent {
+            comp_id: id,
+            parent_id: 6,
+            name: "userComp".into(),
+            type_name: "test::Thing".into(),
+            kit_id: 99,
+            type_id: 1,
+            children: Vec::new(),
+            slots: vec![VirtualSlot {
+                name: "val".into(),
+                type_id: SoxValueType::Int as u8,
+                flags: SLOT_FLAG_CONFIG,
+                value: SlotValue::Int(value),
+            }],
+            links: Vec::new(),
+        });
+        tree.mark_user_added(id);
+        (tree, id, path)
+    }
+
+    /// The value the saved file holds for the component of `tree_saving_to`.
+    fn value_on_disk(path: &str) -> SlotValue {
+        let data: PersistData =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse");
+        data.components[0].slots[0].value.clone()
+    }
+
+    #[test]
+    fn a_change_made_after_the_snapshot_is_in_the_next_save_not_in_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, id, path) = tree_saving_to(&dir, 42);
+        assert!(tree.take_dirty());
+        let snapshot = tree.save_snapshot();
+        assert_eq!(snapshot.components(), 1);
+        // Nothing is written by taking it.
+        assert!(!std::path::Path::new(&path).exists());
+
+        // The tree changes while the snapshot waits to be written.
+        tree.get_mut(id).unwrap().slots[0].value = SlotValue::Int(43);
+        tree.mark_dirty();
+
+        assert_eq!(snapshot.write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(42));
+        // The change is still owed to the disk, and the next save has it.
+        assert!(tree.take_dirty());
+        assert_eq!(tree.save_snapshot().write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(43));
+        assert!(!std::path::Path::new(&format!("{path}.tmp")).exists());
+    }
+
+    #[test]
+    fn a_snapshot_written_after_a_later_one_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, id, path) = tree_saving_to(&dir, 1);
+        let first = tree.save_snapshot();
+        tree.get_mut(id).unwrap().slots[0].value = SlotValue::Int(2);
+        let second = tree.save_snapshot();
+        tree.get_mut(id).unwrap().slots[0].value = SlotValue::Int(3);
+        let third = tree.save_snapshot();
+
+        // The later one gets to the disk first.
+        assert_eq!(second.write(), Ok(SaveOutcome::Written));
+        assert_eq!(first.write(), Ok(SaveOutcome::Superseded));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(2));
+        // In order, each one is written.
+        assert_eq!(third.write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(3));
+    }
+
+    #[test]
+    fn a_save_that_fails_does_not_stand_in_the_way_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, _id, path) = tree_saving_to(&dir, 7);
+        // The file's parent is a file, so it cannot be written.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let lost = tree.save_snapshot();
+        assert!(lost.write().is_err());
+
+        tree.set_persist_path(path.clone());
+        assert_eq!(tree.save_snapshot().write(), Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(7));
+    }
+
+    #[test]
+    fn a_snapshot_is_written_while_the_tree_stays_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 5);
+        let shared = Arc::new(std::sync::RwLock::new(tree));
+        // The write lock is held here for the whole write.
+        let guard = shared.write().unwrap();
+        let snapshot = guard.save_snapshot();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _ = done_tx.send(snapshot.write());
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the write waited for the tree's lock");
+        assert_eq!(result, Ok(SaveOutcome::Written));
+        drop(guard);
+        writer.join().unwrap();
+        assert_eq!(value_on_disk(&path), SlotValue::Int(5));
+    }
+
+    #[tokio::test]
+    async fn write_snapshot_does_not_write_on_the_runtime_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, _id, path) = tree_saving_to(&dir, 9);
+        let snapshot = tree.save_snapshot();
+        let gate = tree.save_gate.clone();
+
+        // The gate is held on this, the runtime's only thread. A write on
+        // this thread would wait for it here and never come back.
+        let held = gate.written.lock().unwrap();
+        let mut write = Box::pin(write_snapshot(snapshot));
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(200), &mut write).await;
+        assert!(waited.is_err(), "written while the gate was held");
+        assert!(!std::path::Path::new(&path).exists());
+
+        drop(held);
+        assert_eq!(write.await, Ok(SaveOutcome::Written));
+        assert_eq!(value_on_disk(&path), SlotValue::Int(9));
+    }
+
+    #[tokio::test]
+    async fn write_snapshot_passes_a_failed_write_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, _id, _path) = tree_saving_to(&dir, 9);
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        tree.set_persist_path(
+            blocker
+                .join("sox_components.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        let result = write_snapshot(tree.save_snapshot()).await;
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]
