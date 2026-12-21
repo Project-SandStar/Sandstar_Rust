@@ -176,7 +176,7 @@ struct SoxShared {
 }
 
 pub fn spawn_sox_server(
-    port: u16,
+    addr: std::net::SocketAddr,
     username: String,
     password: String,
     engine_handle: EngineHandle,
@@ -203,7 +203,7 @@ pub fn spawn_sox_server(
 
     let join_handle = tokio::spawn(async move {
         run_sox_server(
-            port,
+            addr,
             username,
             password,
             engine_handle,
@@ -232,7 +232,7 @@ pub fn spawn_sox_server(
 /// 3. Sends COV event payloads to subscribed sessions.
 /// 4. Cleans up expired DASP sessions and their subscriptions.
 async fn run_sox_server(
-    port: u16,
+    addr: std::net::SocketAddr,
     username: String,
     password: String,
     engine_handle: EngineHandle,
@@ -244,15 +244,15 @@ async fn run_sox_server(
         dyn_store: dyn_store_handle,
         mut stop,
     } = shared;
-    let mut transport = match DaspTransport::bind(port, &username, &password) {
+    let mut transport = match DaspTransport::bind(addr, &username, &password) {
         Ok(t) => t,
         Err(e) => {
-            error!("SOX server failed to bind on port {port}: {e}");
+            error!("SOX server failed to bind on {addr}: {e}");
             return;
         }
     };
 
-    info!(port, "SOX/DASP server listening");
+    info!(%addr, port = addr.port(), "SOX/DASP server listening");
 
     // Build initial component tree from current channel data.
     // Values will be corrected on the first `update_from_channels` tick.
@@ -1477,7 +1477,7 @@ mod tests {
     /// A server on a port of the system's choice.
     fn server(engine: EngineHandle, manifests: &tempfile::TempDir) -> SoxServerHandles {
         spawn_sox_server(
-            0,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             "user".into(),
             "pass".into(),
             engine,

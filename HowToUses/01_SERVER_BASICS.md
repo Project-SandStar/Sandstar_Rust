@@ -39,6 +39,7 @@ sandstar-engine-server \
 | `--http-port <port>` | `8085` | HTTP port |
 | `--sox` | off | Enable SOX/DASP protocol on UDP 1876 |
 | `--sox-port <port>` | `1876` | SOX UDP port |
+| `--sox-bind <addr>` | `0.0.0.0` | SOX UDP bind address (an IP address) |
 | `--log-file <path>` | stdout | Log file path |
 | `--log-level <level>` | `info` | Log level (trace, debug, info, warn, error) |
 | `--pid-file <path>` | none | PID file path |

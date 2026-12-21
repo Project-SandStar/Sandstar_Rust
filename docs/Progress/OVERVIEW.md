@@ -238,6 +238,7 @@ Router: `router_with_auth` in `crates/sandstar-server/src/rest/mod.rs`, plus rou
 
 **Security posture:**
 - `--http-bind` defaults to `127.0.0.1`. ⚠ The packaged systemd unit passes `--http-bind 0.0.0.0` and configures no auth, so a fresh install answers every route above on the LAN without credentials. Auth is turned on per device with an `EnvironmentFile` drop-in (DEPLOYMENT_CHECKLIST §7a); the test device has it since S-38 (2026-11-23).
+- The SOX/DASP UDP socket and the roxWarp cluster listener bind to `0.0.0.0` by default; `--sox-bind` / `SANDSTAR_SOX_BIND` and `--cluster-bind` / `SANDSTAR_CLUSTER_BIND` set another IP address (S-135). The packaged unit sets neither. The BACnet socket is fixed to `0.0.0.0`. A listener whose address is not on the host at start-up is logged at ERROR and stays off until a restart; a SOX socket bound to one address gets no broadcast discovery; mDNS advertisement is not narrowed to the bind address.
 - Bearer token (`--auth-token` / `SANDSTAR_AUTH_TOKEN`) and SCRAM-SHA-256 (`--auth-user` / `--auth-pass`, `SANDSTAR_AUTH_USER` / `SANDSTAR_AUTH_PASS`).
 - REST TLS is behind the `tls` cargo feature; the release alias `arm-build-svm` does not enable it.
 - Filter depth cap 32, watch cap 64, max channels per watch 256, body limit 1 MB, rate limit on by default (100 req/s, one counter shared by all clients).

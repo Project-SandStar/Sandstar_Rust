@@ -124,6 +124,11 @@ pub struct ServerArgs {
     #[arg(long, default_value_t = 1876)]
     pub sox_port: u16,
 
+    /// Address the SOX/DASP UDP socket binds to (an IP address, not an
+    /// interface name). The default listens on all IPv4 interfaces.
+    #[arg(long, env = "SANDSTAR_SOX_BIND", default_value = "0.0.0.0")]
+    pub sox_bind: std::net::IpAddr,
+
     /// SOX username (or env SANDSTAR_SOX_USER, default "admin").
     #[arg(long, env = "SANDSTAR_SOX_USER", default_value = "admin")]
     pub sox_user: String,
@@ -154,6 +159,11 @@ pub struct ServerArgs {
     /// roxWarp cluster listener port (default 7443). Separate from the REST API port.
     #[arg(long, env = "SANDSTAR_CLUSTER_PORT", default_value_t = 7443)]
     pub cluster_port: u16,
+
+    /// Address the roxWarp cluster listener binds to (an IP address, not an
+    /// interface name). The default listens on all IPv4 interfaces.
+    #[arg(long, env = "SANDSTAR_CLUSTER_BIND", default_value = "0.0.0.0")]
+    pub cluster_bind: std::net::IpAddr,
 
     /// Path to device certificate (PEM) for roxWarp mTLS authentication.
     #[arg(long, env = "SANDSTAR_CLUSTER_CERT")]
@@ -385,6 +395,42 @@ mod tests {
         assert!(args.cluster_key.is_none());
         assert!(args.cluster_ca.is_none());
         assert!(!args.cluster_insecure);
+    }
+
+    #[test]
+    fn listener_bind_addresses_default_to_all_ipv4_interfaces() {
+        let args = ServerArgs::parse_from(["sandstar-engine-server"]);
+        let any = std::net::IpAddr::from([0, 0, 0, 0]);
+        assert_eq!(args.sox_bind, any);
+        assert_eq!(args.cluster_bind, any);
+    }
+
+    #[test]
+    fn listener_bind_addresses_take_ipv4_and_ipv6() {
+        let args = ServerArgs::parse_from([
+            "sandstar-engine-server",
+            "--sox-bind",
+            "192.168.7.2",
+            "--cluster-bind",
+            "::1",
+        ]);
+        assert_eq!(args.sox_bind, std::net::IpAddr::from([192, 168, 7, 2]));
+        assert_eq!(
+            args.cluster_bind,
+            std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn listener_bind_address_rejects_what_is_not_an_ip_address() {
+        for flag in ["--sox-bind", "--cluster-bind"] {
+            for bad in ["eth0", "", "256.0.0.1", "127.0.0.1:1876", "localhost"] {
+                assert!(
+                    ServerArgs::try_parse_from(["sandstar-engine-server", flag, bad]).is_err(),
+                    "{flag} {bad:?} must be rejected"
+                );
+            }
+        }
     }
 
     #[test]
