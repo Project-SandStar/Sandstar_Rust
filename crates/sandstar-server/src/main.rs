@@ -441,9 +441,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 8b. Start SOX/DASP server BEFORE REST so we can share the tree with REST endpoints.
     let sox_handles = if args.sox {
         let sox_engine_handle = rest::EngineHandle::new(cmd_tx.clone());
-        info!(port = args.sox_port, "SOX/DASP server starting");
+        let sox_addr = std::net::SocketAddr::new(args.sox_bind, args.sox_port);
+        info!(addr = %sox_addr, port = args.sox_port, "SOX/DASP server starting");
         Some(sandstar_server::sox::spawn_sox_server(
-            args.sox_port,
+            sox_addr,
             args.sox_user.clone(),
             args.sox_pass.clone(),
             sox_engine_handle,
@@ -520,6 +521,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         info!(
             node_id = %cluster_config.node_id,
+            bind = %args.cluster_bind,
             port = cluster_config.port,
             peers = cluster_config.peers.len(),
             // Paths only; whether mTLS builds is logged by `roxwarp::transport`.
@@ -543,6 +545,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // --cluster-insecure; a broken mTLS setup keeps the port closed.
         // `server_transport` logs why the listener is off.
         let cluster_port = cluster_config.port;
+        let cluster_bind = args.cluster_bind;
         let transport = sandstar_server::roxwarp::transport::server_transport(&cluster_config);
         let rw_state_for_listener = rw_state.clone();
         tokio::spawn(async move {
@@ -559,38 +562,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .with_state(rw_state_for_listener);
 
-            let bind_addr = std::net::SocketAddr::from(([0, 0, 0, 0], cluster_port));
+            let bind_addr = std::net::SocketAddr::new(cluster_bind, cluster_port);
 
             match transport {
                 Transport::Mtls(server_tls_config) => {
-                    info!(port = cluster_port, "roxWarp: starting mTLS listener");
+                    info!(addr = %bind_addr, port = cluster_port, "roxWarp: starting mTLS listener");
                     let rustls_config =
                         axum_server::tls_rustls::RustlsConfig::from_config(server_tls_config);
                     if let Err(e) = axum_server::bind_rustls(bind_addr, rustls_config)
                         .serve(cluster_app.into_make_service())
                         .await
                     {
-                        error!(port = cluster_port, error = %e, "roxWarp: mTLS listener failed");
+                        error!(addr = %bind_addr, port = cluster_port, error = %e, "roxWarp: mTLS listener failed");
                     }
                 }
                 Transport::Plain => {
                     let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
                         Ok(l) => l,
                         Err(e) => {
-                            error!(port = cluster_port, error = %e, "roxWarp: failed to bind cluster port");
+                            error!(addr = %bind_addr, port = cluster_port, error = %e, "roxWarp: failed to bind cluster port");
                             return;
                         }
                     };
                     info!(
+                        addr = %bind_addr,
                         port = cluster_port,
                         "roxWarp: listening (plain WS, --cluster-insecure)"
                     );
                     if let Err(e) = axum::serve(listener, cluster_app).await {
-                        error!(port = cluster_port, error = %e, "roxWarp: plain WS listener failed");
+                        error!(addr = %bind_addr, port = cluster_port, error = %e, "roxWarp: plain WS listener failed");
                     }
                 }
                 Transport::Off => {
-                    info!(port = cluster_port, "roxWarp: cluster listener not started");
+                    info!(addr = %bind_addr, port = cluster_port, "roxWarp: cluster listener not started");
                 }
             }
         });

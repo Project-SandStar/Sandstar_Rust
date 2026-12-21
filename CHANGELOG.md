@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Added
+- **The address the SOX server and the roxWarp listener bind to can be set** (S-135). Both were fixed to `0.0.0.0`. `--sox-bind` / `SANDSTAR_SOX_BIND` sets the address of the SOX/DASP UDP socket and `--cluster-bind` / `SANDSTAR_CLUSTER_BIND` that of the roxWarp cluster listener. Each takes an IPv4 or IPv6 address, not an interface name; anything else stops the server at start-up with the option named. Both default to `0.0.0.0`, and the packaged unit does not set them, so an installed device listens as before. The start-up log lines of the two listeners now carry the address (`addr`) next to the port. The BACnet socket is unchanged. Three limits of a specific address: the address must be on the host when the service starts (a listener that cannot bind is logged at ERROR and stays off until a restart; nothing retries); a SOX socket bound to one address does not get broadcast discovery packets, so clients must connect by address; an IPv6 link-local address (`fe80::…`) cannot be used, as no scope is taken. With cluster mDNS on (`enable_mdns`) the advertisement is not narrowed to the bind address.
+
 ## [2.28.0] — 2026-12-18
 
 ### Fixed

@@ -86,6 +86,8 @@ Set via `--config-dir` or `SANDSTAR_CONFIG_DIR`; contains:
 | `--config-dir`, `-c` | `SANDSTAR_CONFIG_DIR` | (demo mode) | Config directory path |
 | `--http-port` | `SANDSTAR_HTTP_PORT` | 8085 | HTTP listen port |
 | `--http-bind` | `SANDSTAR_HTTP_BIND` | 127.0.0.1 | HTTP bind address |
+| `--sox-bind` | `SANDSTAR_SOX_BIND` | 0.0.0.0 | SOX/DASP UDP bind address (an IP address) |
+| `--cluster-bind` | `SANDSTAR_CLUSTER_BIND` | 0.0.0.0 | roxWarp listener bind address (an IP address) |
 | `--poll-interval-ms`, `-p` | `SANDSTAR_POLL_INTERVAL_MS` | 1000 | Poll cycle interval |
 | `--auth-token` | `SANDSTAR_AUTH_TOKEN` | (none) | Bearer token for POST endpoints |
 | `--auth-user` | `SANDSTAR_AUTH_USER` | (none) | SCRAM-SHA-256 username |
