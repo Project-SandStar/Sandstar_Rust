@@ -39,6 +39,7 @@ sandstar-engine-server --sox --cluster --node-id sandstar-a-001 \
 | `--cluster` | off | Enable roxWarp cluster mode |
 | `--node-id <id>` | auto (hostname) | Unique node identifier |
 | `--cluster-port <port>` | `7443` | roxWarp listener port |
+| `--cluster-bind <addr>` | `0.0.0.0` | roxWarp listener bind address (an IP address) |
 | `--cluster-config <path>` | none | Path to cluster config JSON |
 | `--cluster-cert <path>` | none | Device certificate (PEM) |
 | `--cluster-key <path>` | none | Device private key (PEM) |

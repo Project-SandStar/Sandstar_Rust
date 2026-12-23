@@ -2,7 +2,7 @@
 
 Embedded IoT control engine for BeagleBone, replacing a C/C++ system.
 
-**Version:** 2.28.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.27.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,573 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
+**Version:** 2.29.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.28.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,583 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
 
 ## Overview
 
@@ -86,6 +86,8 @@ Set via `--config-dir` or `SANDSTAR_CONFIG_DIR`; contains:
 | `--config-dir`, `-c` | `SANDSTAR_CONFIG_DIR` | (demo mode) | Config directory path |
 | `--http-port` | `SANDSTAR_HTTP_PORT` | 8085 | HTTP listen port |
 | `--http-bind` | `SANDSTAR_HTTP_BIND` | 127.0.0.1 | HTTP bind address |
+| `--sox-bind` | `SANDSTAR_SOX_BIND` | 0.0.0.0 | SOX/DASP UDP bind address (an IP address) |
+| `--cluster-bind` | `SANDSTAR_CLUSTER_BIND` | 0.0.0.0 | roxWarp listener bind address (an IP address) |
 | `--poll-interval-ms`, `-p` | `SANDSTAR_POLL_INTERVAL_MS` | 1000 | Poll cycle interval |
 | `--auth-token` | `SANDSTAR_AUTH_TOKEN` | (none) | Bearer token for POST endpoints |
 | `--auth-user` | `SANDSTAR_AUTH_USER` | (none) | SCRAM-SHA-256 username |
@@ -264,7 +266,7 @@ cargo test -p sandstar-server
 cargo test -- --ignored
 ```
 
-3,573 tests across the workspace in 2.28.0 (3,521 in 2.27.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
+3,583 tests across the workspace in 2.29.0 (3,573 in 2.28.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
 
 ## Development
 

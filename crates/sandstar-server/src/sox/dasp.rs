@@ -484,17 +484,16 @@ pub struct DaspTransport {
 }
 
 impl DaspTransport {
-    /// Create a new DASP transport bound to the given port.
+    /// Create a new DASP transport bound to the given address and port.
     ///
     /// The socket is set to non-blocking mode so `poll()` never blocks.
-    pub fn bind(port: u16, username: &str, password: &str) -> std::io::Result<Self> {
-        let addr = format!("0.0.0.0:{port}");
-        let socket = UdpSocket::bind(&addr)?;
+    pub fn bind(addr: SocketAddr, username: &str, password: &str) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
 
         let credentials = compute_credentials(username, password);
 
-        info!(port, "DASP transport bound");
+        info!(%addr, port = addr.port(), "DASP transport bound");
 
         Ok(Self {
             socket,
@@ -1164,6 +1163,22 @@ mod tests {
         let transport = test_transport("admin", "pass");
         let addr = transport.local_addr().expect("local_addr");
         assert_ne!(addr.port(), 0);
+    }
+
+    #[test]
+    fn bind_listens_on_the_address_it_is_given() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let transport = DaspTransport::bind(loopback, "admin", "pass").expect("bind");
+        let addr = transport.local_addr().expect("local_addr");
+        assert_eq!(addr.ip(), loopback.ip());
+        assert_ne!(addr.port(), 0);
+    }
+
+    #[test]
+    fn bind_fails_on_an_address_this_host_does_not_have() {
+        // TEST-NET-1 (RFC 5737): never assigned to a host.
+        let foreign = SocketAddr::from(([192, 0, 2, 1], 0));
+        assert!(DaspTransport::bind(foreign, "admin", "pass").is_err());
     }
 
     // -----------------------------------------------------------------------

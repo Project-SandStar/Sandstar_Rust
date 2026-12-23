@@ -176,7 +176,7 @@ struct SoxShared {
 }
 
 pub fn spawn_sox_server(
-    port: u16,
+    addr: std::net::SocketAddr,
     username: String,
     password: String,
     engine_handle: EngineHandle,
@@ -203,7 +203,7 @@ pub fn spawn_sox_server(
 
     let join_handle = tokio::spawn(async move {
         run_sox_server(
-            port,
+            addr,
             username,
             password,
             engine_handle,
@@ -232,7 +232,7 @@ pub fn spawn_sox_server(
 /// 3. Sends COV event payloads to subscribed sessions.
 /// 4. Cleans up expired DASP sessions and their subscriptions.
 async fn run_sox_server(
-    port: u16,
+    addr: std::net::SocketAddr,
     username: String,
     password: String,
     engine_handle: EngineHandle,
@@ -244,15 +244,15 @@ async fn run_sox_server(
         dyn_store: dyn_store_handle,
         mut stop,
     } = shared;
-    let mut transport = match DaspTransport::bind(port, &username, &password) {
+    let mut transport = match DaspTransport::bind(addr, &username, &password) {
         Ok(t) => t,
         Err(e) => {
-            error!("SOX server failed to bind on port {port}: {e}");
+            error!("SOX server failed to bind on {addr}: {e}");
             return;
         }
     };
 
-    info!(port, "SOX/DASP server listening");
+    info!(%addr, port = addr.port(), "SOX/DASP server listening");
 
     // Build initial component tree from current channel data.
     // Values will be corrected on the first `update_from_channels` tick.
@@ -300,7 +300,8 @@ async fn run_sox_server(
         match tree.load_user_components() {
             Ok(0) => debug!("SOX: no persisted components to load"),
             Ok(n) => info!(count = n, "SOX: restored persisted user components"),
-            Err(e) => warn!("SOX: failed to load persisted components: {e}"),
+            // The tree runs without the user's components from here on.
+            Err(e) => error!("SOX: failed to load persisted components: {e}"),
         }
     }
 
@@ -1022,6 +1023,8 @@ enum LastSave {
     Unchanged,
     Saved,
     Failed,
+    /// The saves of the tree are off for this run (R-86).
+    Off,
 }
 
 impl LastSave {
@@ -1030,6 +1033,7 @@ impl LastSave {
             LastSave::Unchanged => "unchanged",
             LastSave::Saved => "saved",
             LastSave::Failed => "failed",
+            LastSave::Off => "off",
         }
     }
 }
@@ -1069,6 +1073,9 @@ async fn last_tree_save(
 ) -> LastSave {
     if let Some(result) = in_flight.last().await {
         tree_save_ended(tree, result);
+    }
+    if crate::lock::read_or_recover(tree, "SOX component tree").saves_off() {
+        return LastSave::Off;
     }
     let Some(snapshot) = tree_snapshot_if_dirty(tree) else {
         return LastSave::Unchanged;
@@ -1110,8 +1117,14 @@ async fn last_dyn_save(
 /// What the periodic save of the tree writes: a snapshot, if the tree
 /// changed since the last one. The flag is cleared here; a write that fails
 /// sets it again ([`tree_save_ended`]).
+///
+/// With the saves of the tree off (R-86) there is never one: the write
+/// would fail at every pass, and the log line at load has said why.
 fn tree_snapshot_if_dirty(tree: &SharedComponentTree) -> Option<sox_handlers::SaveSnapshot> {
     let mut tree = crate::lock::write_or_recover(tree, "SOX component tree");
+    if tree.saves_off() {
+        return None;
+    }
     tree.take_dirty().then(|| tree.save_snapshot())
 }
 
@@ -1385,6 +1398,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_the_saves_off_no_save_touches_the_file_that_could_not_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sox_components.json");
+        let tags = dir.path().join("dyn_slots.json");
+        // A file that cannot be read, beside an earlier kept one: it cannot
+        // be kept, so the saves of the tree go off at load (R-86).
+        std::fs::write(&file, "{ not json").unwrap();
+        std::fs::write(dir.path().join("sox_components.json.unreadable"), "old").unwrap();
+        let tree = tree_saving_to(file.to_str().unwrap());
+        assert!(tree.write().unwrap().load_user_components().is_err());
+        assert!(tree.read().unwrap().saves_off());
+        let store = store_with_a_tag();
+
+        // The periodic save: nothing is taken, the change stays owed.
+        assert!(tree_snapshot_if_dirty(&tree).is_none());
+        // A client's save is told that it failed.
+        let save = sox_handlers::ClientSave::new(&tree.read().unwrap(), "save");
+        assert!(!save.written().await);
+        // The save at shutdown says so; the tags are saved as always.
+        let did = last_save(&tree, &store, tags.to_str().unwrap(), idle(), idle()).await;
+        assert_eq!(did, (LastSave::Off, LastSave::Saved));
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+        assert!(!dir.path().join("sox_components.json.tmp").exists());
+    }
+
+    #[tokio::test]
     async fn the_last_save_waits_for_a_write_in_flight_and_then_writes_what_changed() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sox_components.json");
@@ -1477,7 +1517,7 @@ mod tests {
     /// A server on a port of the system's choice.
     fn server(engine: EngineHandle, manifests: &tempfile::TempDir) -> SoxServerHandles {
         spawn_sox_server(
-            0,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             "user".into(),
             "pass".into(),
             engine,

@@ -61,6 +61,8 @@ Audited: 2026-03-10
 | Rate limit default | 100 req/s | `sandstar-server/src/args.rs` | 65 | **Configurable** — already via `--rate-limit` / `SANDSTAR_RATE_LIMIT`. |
 | HTTP port default | 8085 | `sandstar-server/src/args.rs` | 43 | **Configurable** — already via `--http-port` / `SANDSTAR_HTTP_PORT`. |
 | HTTP bind default | 127.0.0.1 | `sandstar-server/src/args.rs` | 47 | **Configurable** — already via `--http-bind` / `SANDSTAR_HTTP_BIND`. |
+| SOX/DASP bind default | 0.0.0.0 | `sandstar-server/src/args.rs` | `sox_bind` | **Configurable** via `--sox-bind` / `SANDSTAR_SOX_BIND` (an IP address, S-135). |
+| roxWarp listener bind default | 0.0.0.0 | `sandstar-server/src/args.rs` | `cluster_bind` | **Configurable** via `--cluster-bind` / `SANDSTAR_CLUSTER_BIND` (an IP address, S-135). |
 | CORS max-age | 3600s (1h) | `sandstar-server/src/rest/mod.rs` | 1217 | **Document** — standard value. Keep hardcoded. |
 
 ## WebSocket
