@@ -503,7 +503,15 @@ pub struct SaveGate {
     next: std::sync::atomic::AtomicU64,
     /// The number of the newest snapshot on disk. Held for the whole write.
     written: std::sync::Mutex<u64>,
+    /// Set when the saved file could not be read at load and could not be
+    /// kept beside itself either: nothing is written for the rest of the
+    /// run, so that the file stays as it is (R-86).
+    closed: std::sync::atomic::AtomicBool,
 }
+
+/// What a save answers when the saves of its tree are off (R-86).
+pub const SAVES_OFF: &str =
+    "saving is off for this run: the saved file could not be read and could not be kept";
 
 /// What a save writes: the user's components as they were at one moment.
 ///
@@ -544,6 +552,11 @@ impl SaveSnapshot {
             .written
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The saves are turned off at load, before any snapshot of this
+        // tree is taken; from then on nothing gets past this line.
+        if self.gate.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(SAVES_OFF.to_string());
+        }
         if *written > self.seq {
             tracing::debug!(
                 seq = self.seq,
@@ -1623,46 +1636,104 @@ impl ComponentTree {
         }
     }
 
+    /// Whether the saves of this tree are off for the rest of the run: the
+    /// saved file could not be read at load and could not be kept beside
+    /// itself, so it is left as it is (R-86). A save then fails with
+    /// [`SAVES_OFF`].
+    pub fn saves_off(&self) -> bool {
+        self.save_gate
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Keep a saved file that could not be read as `<path>.unreadable`, so
+    /// that it can be repaired: the tree starts without the user's
+    /// components, and the next save would write the file anew.
+    ///
+    /// A file whose bytes could not be read is moved (a copy would have to
+    /// read it); one that was read and not understood is copied (S-129). An
+    /// earlier kept file is not replaced. When the file cannot be kept, the
+    /// saves of this tree are turned off instead (R-86).
+    fn keep_unreadable(&self, path: &str, by_move: bool) {
+        let kept = format!("{path}.unreadable");
+        // An earlier copy that cannot be looked at counts as being there.
+        let result = if Path::new(&kept).try_exists().unwrap_or(true) {
+            Err("an earlier unreadable file is already kept there".to_string())
+        } else if by_move {
+            std::fs::rename(path, &kept).map_err(|e| e.to_string())
+        } else {
+            std::fs::copy(path, &kept).map(|_| ()).map_err(|e| {
+                // It was not there before this call: a part of a copy must
+                // not pass for the kept file.
+                let _ = std::fs::remove_file(&kept);
+                e.to_string()
+            })
+        };
+        match result {
+            Ok(()) if by_move => tracing::error!(
+                path,
+                kept,
+                "SOX: saved components cannot be read; the file is kept under another name"
+            ),
+            Ok(()) => tracing::error!(
+                path,
+                kept,
+                "SOX: saved components cannot be read; a copy is kept"
+            ),
+            Err(why) => {
+                self.save_gate
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                tracing::error!(
+                    path,
+                    kept,
+                    why,
+                    "SOX: saved components cannot be read and could not be kept; the user's components are not saved in this run, so that the file stays as it is"
+                );
+            }
+        }
+    }
+
     /// Load user-added components from disk.
     ///
     /// Restores components, user_added_ids, and next_comp_id counter.
-    /// If the file doesn't exist, this is a no-op (fresh start).
+    /// If the file doesn't exist, this is a no-op (fresh start). A file
+    /// that is there and cannot be read or understood is kept
+    /// ([`keep_unreadable`](Self::keep_unreadable)) and is an error.
     ///
     /// The saved ids are first fitted to the channels of this start
     /// (`reconcile_loaded`); what that changed is in `last_load`.
     pub fn load_user_components(&mut self) -> Result<usize, String> {
         let path = self.resolve_persist_path();
-        let path_ref = Path::new(&path);
-        if !path_ref.exists() {
-            tracing::debug!(path, "SOX: no persistence file found, starting fresh");
-            return Ok(0);
+        // Said at every start: once a file was moved aside, the start after
+        // it finds no file and would otherwise run without the user's
+        // components and without a word.
+        let kept = format!("{path}.unreadable");
+        if Path::new(&kept).try_exists().unwrap_or(true) {
+            tracing::warn!(
+                kept,
+                "SOX: a saved component file that could not be read is kept from an earlier start; the components it held are not loaded"
+            );
         }
 
-        let json =
-            std::fs::read_to_string(&path).map_err(|e| format!("read error ({path}): {e}"))?;
+        // Read without asking first whether the file is there: a file that
+        // cannot be looked at is not a fresh start (R-86).
+        let json = match std::fs::read_to_string(&path) {
+            Ok(json) => json,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(path, "SOX: no persistence file found, starting fresh");
+                return Ok(0);
+            }
+            Err(e) => {
+                self.keep_unreadable(&path, true);
+                return Err(format!("read error ({path}): {e}"));
+            }
+        };
 
         let mut data: PersistData = match serde_json::from_str(&json) {
             Ok(data) => data,
             Err(e) => {
-                // The tree starts without the user's components, and the
-                // next save writes this file anew: keep what could not be
-                // read beside it, so that it can be repaired (S-129). An
-                // earlier copy is not replaced.
-                let kept = format!("{path}.unreadable");
-                if Path::new(&kept).exists() {
-                    tracing::error!(path, kept, "SOX: saved components cannot be read; an earlier unreadable copy is already kept and is left as it is");
-                } else {
-                    match std::fs::copy(&path, &kept) {
-                        Ok(_) => tracing::error!(
-                            path,
-                            kept,
-                            "SOX: saved components cannot be read; a copy is kept"
-                        ),
-                        Err(copy_err) => {
-                            tracing::error!(path, kept, error = %copy_err, "SOX: saved components cannot be read and no copy could be kept")
-                        }
-                    }
-                }
+                self.keep_unreadable(&path, false);
                 return Err(format!("deserialize error ({path}): {e}"));
             }
         };
@@ -15635,6 +15706,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
 
         // A later save replaces the file; the copy stays.
+        assert!(!tree.saves_off());
         tree.save_user_components().expect("save");
         assert_ne!(
             std::fs::read_to_string(&persist_path).unwrap(),
@@ -15642,12 +15714,92 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
 
-        // A second unreadable file does not replace the first copy.
+        // A second unreadable file does not replace the first copy. It
+        // cannot be kept, so it is not written over either (R-86).
         std::fs::write(&persist_path, "[ other").unwrap();
         let mut again = ComponentTree::from_channels(&[]);
         again.set_persist_path(persist_str);
         assert!(again.load_user_components().is_err());
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
+        assert!(again.saves_off());
+        assert_eq!(again.save_user_components(), Err(SAVES_OFF.to_string()));
+        assert_eq!(again.save_snapshot().write(), Err(SAVES_OFF.to_string()));
+        assert_eq!(std::fs::read_to_string(&persist_path).unwrap(), "[ other");
+        assert!(!dir.path().join("sox_components.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_saved_file_whose_bytes_cannot_be_read_is_moved_aside() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let kept = dir.path().join("sox_components.json.unreadable");
+        // Not UTF-8: reading it as text fails before anything is parsed.
+        let bytes = [b'{', 0xff, 0xfe, b'}'];
+        std::fs::write(&persist_path, bytes).unwrap();
+
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_path.to_str().unwrap().to_string());
+        let loaded = tree.load_user_components();
+        assert!(
+            loaded.as_ref().is_err_and(|e| e.contains("read error")),
+            "{loaded:?}"
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+        assert!(!persist_path.exists(), "moved, not copied");
+
+        // The file is safe: saving goes on, into a new file.
+        assert!(!tree.saves_off());
+        tree.save_user_components().expect("save");
+        assert!(persist_path.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_directory_in_the_place_of_the_saved_file_is_not_a_fresh_start() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let kept = dir.path().join("sox_components.json.unreadable");
+        std::fs::create_dir(&persist_path).unwrap();
+
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_path.to_str().unwrap().to_string());
+        assert!(tree.load_user_components().is_err());
+        assert!(kept.is_dir(), "kept under the other name");
+        assert!(!tree.saves_off());
+    }
+
+    #[test]
+    fn unreadable_bytes_with_an_earlier_kept_file_turn_the_saves_off() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let kept = dir.path().join("sox_components.json.unreadable");
+        let bytes = [0xff, 0xfe];
+        std::fs::write(&persist_path, bytes).unwrap();
+        std::fs::write(&kept, "earlier").unwrap();
+
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_path.to_str().unwrap().to_string());
+        assert!(tree.load_user_components().is_err());
+        // Neither file is touched, and nothing is written from here on.
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "earlier");
+        assert_eq!(std::fs::read(&persist_path).unwrap(), bytes);
+        assert!(tree.saves_off());
+        tree.mark_dirty();
+        assert_eq!(tree.save_user_components(), Err(SAVES_OFF.to_string()));
+        assert_eq!(std::fs::read(&persist_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn no_saved_file_is_a_fresh_start_with_saving_on() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let persist_path = dir.path().join("sox_components.json");
+        let mut tree = ComponentTree::from_channels(&[]);
+        tree.set_persist_path(persist_path.to_str().unwrap().to_string());
+        assert_eq!(tree.load_user_components(), Ok(0));
+        assert!(!tree.saves_off());
+        assert!(!dir.path().join("sox_components.json.unreadable").exists());
+        tree.save_user_components().expect("save");
+        assert!(persist_path.exists());
     }
 
     #[test]
