@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.28.0` (`Cargo.toml`, 2026-12-18); `CHANGELOG.md` covers 2.9.0 to 2.28.0. Latest tag `v2.28.0` (2026-12-18) is on `master`. Earlier tags: `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Current version:** workspace `2.29.0` (`Cargo.toml`, 2026-12-23; not tagged yet); `CHANGELOG.md` covers 2.9.0 to 2.29.0. Latest tag `v2.28.0` (2026-12-18) is on `master`. Earlier tags: `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
 **Deployed:** one field BeagleBone runs `2.28.0+f72441e` (2026-12-18; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3573 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Workspace:** 7 crates. Tests: 3583 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -295,7 +295,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
   3. `cargo test --workspace --no-fail-fast`
   4. `cargo check -p sandstar-server --no-default-features --features linux-hal,svm`
   5. `docs` reminder (not a gate): lists documents from `tools/docs-map.tsv` whose code paths changed on the branch while the document did not (rule: `.claude/rules/workflow.md` "Doküman disiplini").
-- **Tests:** 3573 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+- **Tests:** 3583 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
 - **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
@@ -389,6 +389,7 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-12-16 | 2.24.0 | The system components (app, folders, sox / users / plat services) carry the slot list of their kit type, so a client no longer runs off the end of the app's config event; `byte` and `short` slots are written in one and two bytes (R-83, S-121). |
 | 2026-12-17 | 2.27.0 | A saved component file that holds a float that is not a number loads again, and a file that cannot be read is kept as `sox_components.json.unreadable` (R-84); `setNull` stores the null of the slot's own type and a null keeps its width on the wire; a `bool` of 2 is the null bool (S-129). |
 | 2026-12-18 | 2.28.0 | A slot's value goes out in the form of the slot's type, `set` reads its value by that type, and a value that is not a finite number is not sent to a channel (S-131); the component and tag files are written off the lock and the runtime thread, and a client's save is answered when its write has ended, within 30 s (S-132); what changed since the last save is written when the server stops (R-85, S-133). |
+| 2026-12-23 | 2.29.0 | The SOX and roxWarp listeners can bind to a set address, `--sox-bind` and `--cluster-bind` (S-135); a saved component file that cannot be read is moved aside and never written over, and when it cannot be kept the component file is not saved for the rest of the run (R-86, S-136). |
 | 2026-12-17 | 2.26.0 | A SOX link carries a value only into a slot of the value's own type, and into a `byte` or `short` slot only inside its range; otherwise the target keeps its value and one warning is logged (R-83, S-127); `sox_components.json` is written in id order, so it no longer changes between saves without a change (S-126). |
 | 2026-12-16 | 2.25.0 | An action the server does not carry out (`restart`, `reboot`, `quit`, …) is refused on all three invoke paths instead of being answered as done (R-74, S-123); a JSON or REST write to a `byte` or `short` slot outside its range is refused (R-83, S-124). |
 | 2026-12-09 | 2.20.0 | The plain REST port serves HTTP/1.1 only and the advised crates are updated; a PWM duty outside the hardware range is refused; caller mistakes get 4xx and a negative write duration is refused; a write that does not reach the output is logged (S-98, S-99, S-100, S-101) |
