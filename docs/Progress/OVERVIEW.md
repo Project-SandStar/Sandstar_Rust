@@ -265,9 +265,9 @@ Host addresses, SSH details and site names are deliberately not written in this 
 | Item | State |
 |---|---|
 | Field devices | One BeagleBone (Debian 9, kernel 4.9, armv7). Older device labels in this repo's history refer to the same unit. |
-| Installed build | `2.9.0+1beb2b1` (2026-11-24) |
-| Service | `sandstar-engine.service`: `--http-bind 0.0.0.0 --sox --cluster`, no auth configured. The C service no longer exists. |
-| Drivers | A site-local systemd drop-in enables a BACnet driver; it logs a steady stream of `comm fault` warnings that are not yet explained. No MQTT driver is confirmed. |
+| Installed build | `2.30.0+718701f` (2026-12-24); the header of this document carries the current value |
+| Service | `sandstar-engine.service`: `--http-bind 0.0.0.0 --sox --cluster`. The packaged unit has no auth; this device turns it on with a site-local drop-in (`auth.conf`, since S-38) and has a second one, `file-root.conf`. The C service no longer exists. |
+| Drivers | None configured: local I/O and the control loop only. The BACnet drop-in that was on the device earlier is no longer there (read 2026-12-24: the only drop-ins are `auth.conf` and `file-root.conf`, and the log has no BACnet lines). No MQTT driver. |
 | Logs | `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD`, newest 14 kept. The systemd journal is volatile and holds well under an hour. |
 | Watchdogs | The GPIO60 external watchdog sometimes cannot be opened at start; since S-8 the export is logged and retried. Root cause open. |
 
