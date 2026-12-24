@@ -11,6 +11,7 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ### Fixed
 - **The saved component and tag files are flushed to the disk before they take their name** (S-138). `sox_components.json` and `dyn_slots.json` were written to a `.tmp` file and renamed, with no flush: a power cut shortly after a save could leave the name on a file with no content or a part of it, which the next start keeps as `.unreadable` and starts without the user's components. The new file is now flushed (`fsync`) before the rename and its directory after it, and so are the `.bak` copies and the `.unreadable` copy of a file that could not be understood. A flush of the file that fails fails the save and leaves the old file, and the part that was written is removed; a flush of the directory that fails is logged as a warning. A save takes longer by the time the storage needs for the flush.
+- **A saved alert configuration and a file put over SOX survive a power cut once they are in place** (S-140). Both were flushed before the rename already; the directory is now flushed after it as well, so the rename itself is on the disk. A flush of the directory that fails is logged as a warning.
 
 ## [2.29.0] — 2026-12-23
 
