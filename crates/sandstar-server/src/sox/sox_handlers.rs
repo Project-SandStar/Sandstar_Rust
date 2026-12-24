@@ -7150,7 +7150,8 @@ fn validate_path_in(
 
 /// Write `data` to `path` atomically: a new temp file in the same
 /// directory (never an existing file or link), flushed, then renamed over
-/// the target. A failure leaves the old file as it was.
+/// the target, and the directory flushed after that. A failure leaves the
+/// old file as it was.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let dir = path
@@ -7173,8 +7174,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp); // best effort; the error below is what counts
+    match result {
+        // So that the rename itself survives a power cut (S-140).
+        Ok(()) => super::durable::sync_dir_of(path),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp); // best effort; the error below is what counts
+        }
     }
     result
 }
