@@ -489,6 +489,7 @@ impl DynSaveSnapshot {
         // Write atomically: the new file is whole on the disk before it
         // takes the name, so a power cut leaves the old file or the new one.
         let tmp_path = format!("{path}.tmp");
+        let started = std::time::Instant::now();
         super::durable::write_synced_or_remove(Path::new(&tmp_path), json.as_bytes())
             .map_err(|e| format!("write {tmp_path}: {e}"))?;
         std::fs::rename(&tmp_path, path)
@@ -499,6 +500,7 @@ impl DynSaveSnapshot {
             path,
             total = self.total,
             components = self.components,
+            elapsed_ms = super::durable::elapsed_ms(started),
             "dyn_slots saved"
         );
         Ok(())
