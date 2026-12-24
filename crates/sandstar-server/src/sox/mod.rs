@@ -10,6 +10,7 @@
 //! - [`sox_handlers`] — SOX command dispatch
 
 pub mod dasp;
+pub(crate) mod durable;
 pub mod dyn_slots;
 pub mod name_intern;
 pub mod sox_handlers;
@@ -107,9 +108,12 @@ pub type DynSlotStoreHandle = Arc<std::sync::RwLock<DynSlotStore>>;
 pub type SharedComponentTree = Arc<std::sync::RwLock<ComponentTree>>;
 
 /// How long the SOX server is waited for at shutdown, while it writes what
-/// is not on disk yet (R-85). Writing the two files takes milliseconds. The
-/// service manager's watchdog (`WatchdogSec=10`) is not fed during the wait,
-/// so the wait stays well below it.
+/// is not on disk yet (R-85). Each of the two files is flushed to the disk
+/// before it takes its name (S-138), so the write takes as long as the
+/// storage needs for that; how long that is on the device is not measured.
+/// A write that is not done in time leaves the file of the save before it.
+/// The service manager's watchdog (`WatchdogSec=10`) is not fed during the
+/// wait, so the wait stays well below it.
 pub const LAST_SAVE_WAIT: Duration = Duration::from_secs(3);
 
 /// Result from spawning the SOX server: the join handle, shared tree, and manifest DB.

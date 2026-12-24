@@ -418,15 +418,20 @@ enum SavedRef {
 fn keep_copy_of(path: &str) -> std::io::Result<()> {
     let backup = format!("{path}.bak");
     let fresh = format!("{backup}.tmp");
-    std::fs::copy(path, &fresh)?;
     let placed = (|| {
+        std::fs::copy(path, &fresh)?;
+        // On the disk before it takes the place of the older copy.
+        super::durable::sync_file(Path::new(&fresh))?;
         if Path::new(&backup).exists() {
             std::fs::rename(&backup, format!("{backup}.1"))?;
         }
         std::fs::rename(&fresh, &backup)
     })();
-    if placed.is_err() {
-        let _ = std::fs::remove_file(&fresh);
+    match placed {
+        Ok(()) => super::durable::sync_dir_of(Path::new(&backup)),
+        Err(_) => {
+            let _ = std::fs::remove_file(&fresh);
+        }
     }
     placed
 }
@@ -569,11 +574,14 @@ impl SaveSnapshot {
         let json = serde_json::to_string_pretty(&self.data)
             .map_err(|e| format!("serialize error: {e}"))?;
 
-        // Write atomically: write to tmp file then rename
+        // Write atomically: the new file is whole on the disk before it
+        // takes the name, so a power cut leaves the old file or the new one.
         let tmp_path = format!("{path}.tmp");
-        std::fs::write(&tmp_path, &json).map_err(|e| format!("write error ({tmp_path}): {e}"))?;
+        super::durable::write_synced_or_remove(Path::new(&tmp_path), json.as_bytes())
+            .map_err(|e| format!("write error ({tmp_path}): {e}"))?;
         std::fs::rename(&tmp_path, &path)
             .map_err(|e| format!("rename error ({tmp_path} -> {path}): {e}"))?;
+        super::durable::sync_dir_of(Path::new(&path));
         *written = self.seq;
 
         tracing::info!(
@@ -1662,13 +1670,20 @@ impl ComponentTree {
         } else if by_move {
             std::fs::rename(path, &kept).map_err(|e| e.to_string())
         } else {
-            std::fs::copy(path, &kept).map(|_| ()).map_err(|e| {
-                // It was not there before this call: a part of a copy must
-                // not pass for the kept file.
-                let _ = std::fs::remove_file(&kept);
-                e.to_string()
-            })
+            // The copy is on the disk before it counts as kept: the next
+            // save writes over the file it was made from.
+            std::fs::copy(path, &kept)
+                .and_then(|_| super::durable::sync_file(Path::new(&kept)))
+                .map_err(|e| {
+                    // It was not there before this call: a part of a copy
+                    // must not pass for the kept file.
+                    let _ = std::fs::remove_file(&kept);
+                    e.to_string()
+                })
         };
+        if result.is_ok() {
+            super::durable::sync_dir_of(Path::new(&kept));
+        }
         match result {
             Ok(()) if by_move => tracing::error!(
                 path,
