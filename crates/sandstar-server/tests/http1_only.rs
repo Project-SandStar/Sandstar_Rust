@@ -343,3 +343,303 @@ async fn the_production_timeout_is_thirty_seconds_and_serve_starts_with_it() {
     .await;
     assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
 }
+
+// ── Stopping the listener (S-144) ───────────────────────────
+
+/// Size of the `/big` body: more than the socket buffers of a loopback
+/// connection hold, so a client that does not read keeps the server writing.
+const BIG: usize = 16 * 1024 * 1024;
+
+/// `count` pieces of `size` bytes, with the length announced.
+///
+/// How much of a response is still in hyper when the client does not read
+/// depends on the platform: Windows takes a write of any size into the
+/// socket at once (two of them, measured), Linux takes part of it. One
+/// body in one piece (`/big`) ends up encoded and unwritten on Linux; a
+/// body in several pieces does on Windows, where the last piece waits.
+async fn in_pieces(
+    axum::extract::Path((count, size)): axum::extract::Path<(usize, usize)>,
+) -> axum::response::Response {
+    use axum::body::{Body, Bytes};
+    let pieces =
+        (0..count).map(move |_| Ok::<_, std::convert::Infallible>(Bytes::from(vec![b'x'; size])));
+    axum::response::Response::builder()
+        .header("content-length", count * size)
+        .body(Body::from_stream(futures_util::stream::iter(pieces)))
+        .unwrap()
+}
+
+/// Bodies that do not fit into the socket: (path, length).
+const BIG_BODIES: [(&str, usize); 4] = [
+    ("/big", BIG),
+    ("/pieces/3/4194304", 3 * 4_194_304),
+    ("/pieces/4/4194304", 4 * 4_194_304),
+    ("/pieces/14/65536", 14 * 65_536),
+];
+
+/// A small app: `/slow` answers after 300 ms, `/never` does not answer,
+/// `/big` and `/pieces/{count}/{size}` answer with a big body.
+fn stop_test_app() -> axum::Router {
+    use axum::routing::get;
+    axum::Router::new()
+        .route("/quick", get(|| async { "quick" }))
+        .route("/big", get(|| async { vec![b'x'; BIG] }))
+        .route("/pieces/{count}/{size}", get(in_pieces))
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "slow answer"
+            }),
+        )
+        .route(
+            "/never",
+            get(|| async {
+                std::future::pending::<()>().await;
+                "unreachable"
+            }),
+        )
+}
+
+async fn spawn_stoppable() -> (String, sandstar_server::rest::http1::Server) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let server = sandstar_server::rest::http1::spawn(listener, stop_test_app());
+    (host, server)
+}
+
+/// Long enough for the server task to have read what was just sent.
+async fn let_the_server_run() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn a_request_in_flight_at_the_stop_still_gets_its_whole_response() {
+    let (host, server) = spawn_stoppable().await;
+    let mut stream = TcpStream::connect(&host).await.unwrap();
+    // No `Connection: close`: the client would keep the connection.
+    stream
+        .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let_the_server_run().await;
+
+    let started = tokio::time::Instant::now();
+    let stopping = server.stop();
+    assert!(stopping.ended(Duration::from_secs(5)).await, "not drained");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waited {:?} for a 300 ms handler",
+        started.elapsed()
+    );
+
+    let got = read_until_closed(&mut stream, Duration::from_secs(2))
+        .await
+        .expect("the server kept the connection after the last response");
+    let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 200"), "{text}");
+    assert!(text.ends_with("slow answer"), "{text}");
+    assert!(text.contains("connection: close"), "{text}");
+}
+
+#[tokio::test]
+async fn a_stopped_listener_takes_no_new_connection() {
+    let (host, server) = spawn_stoppable().await;
+    // It does serve before the stop.
+    let reply = exchange(
+        &host,
+        b"GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+
+    assert!(server.stop().ended(Duration::from_secs(5)).await);
+
+    // Refused, or (on Windows) no answer within the wait: not connected.
+    let connected = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&host)).await;
+    assert!(
+        !matches!(connected, Ok(Ok(_))),
+        "the port still accepts connections"
+    );
+}
+
+#[tokio::test]
+async fn idle_and_unused_connections_are_closed_at_once() {
+    let (host, server) = spawn_stoppable().await;
+
+    // One connection between two requests (keep-alive) ...
+    let mut idle = TcpStream::connect(&host).await.unwrap();
+    idle.write_all(b"GET /quick HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    // Read the whole answer, so that nothing of it is left for later.
+    let mut answer = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !answer.ends_with(b"quick") {
+        let n = idle.read(&mut buf).await.unwrap();
+        assert!(n > 0, "closed before the answer was complete");
+        answer.extend_from_slice(&buf[..n]);
+    }
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"));
+    // ... and one that has not sent anything.
+    let mut unused = TcpStream::connect(&host).await.unwrap();
+    let_the_server_run().await;
+
+    let started = tokio::time::Instant::now();
+    assert!(server.stop().ended(Duration::from_secs(5)).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "idle connections held the stop for {:?}",
+        started.elapsed()
+    );
+
+    for stream in [&mut idle, &mut unused] {
+        let got = read_until_closed(stream, Duration::from_secs(2))
+            .await
+            .expect("still open after the stop");
+        assert!(got.is_empty(), "{:?}", String::from_utf8_lossy(&got));
+    }
+}
+
+/// Send `request` for a big body, let the server fill the socket, stop it,
+/// and only then read. Returns the length of the body that arrived.
+async fn big_body_read_after_the_stop(request: &str, length: usize) -> usize {
+    let request = request.as_bytes();
+    let (host, server) = spawn_stoppable().await;
+    let mut stream = TcpStream::connect(&host).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    // The handler has answered; the server is waiting for the client to read.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let stopping = server.stop();
+    let (drained, got) = tokio::join!(stopping.ended(Duration::from_secs(20)), async {
+        // After the stop was asked for.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        read_until_closed(&mut stream, Duration::from_secs(20)).await
+    });
+    assert!(drained, "not drained although the client read everything");
+    let got = got.expect("the connection was still open 20 s later");
+    let head_end = got
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("no end of the response head");
+    let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(
+        head.contains(&format!("content-length: {length}")),
+        "{head}"
+    );
+    got.len() - head_end - 4
+}
+
+#[tokio::test]
+async fn a_response_still_being_written_at_the_stop_arrives_whole() {
+    // The connection would close after this response anyway, and its bytes
+    // are waiting for the client: hyper must not be asked to finish it now.
+    for (path, length) in BIG_BODIES {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let body = big_body_read_after_the_stop(&request, length).await;
+        assert_eq!(body, length, "{path}: the response was cut");
+    }
+}
+
+#[tokio::test]
+async fn a_keep_alive_response_still_being_written_at_the_stop_arrives_whole() {
+    for (path, length) in BIG_BODIES {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+        let body = big_body_read_after_the_stop(&request, length).await;
+        assert_eq!(body, length, "{path}: the response was cut");
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_its_response_does_not_hold_the_stop_past_the_wait() {
+    let (host, server) = spawn_stoppable().await;
+    let mut stream = TcpStream::connect(&host).await.unwrap();
+    stream
+        .write_all(b"GET /pieces/4/4194304 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let wait = Duration::from_millis(300);
+    let started = tokio::time::Instant::now();
+    assert!(!server.stop().ended(wait).await, "reported as drained");
+    let waited = started.elapsed();
+    assert!(
+        waited >= wait && waited < wait + Duration::from_secs(1),
+        "waited {waited:?}"
+    );
+    drop(stream);
+}
+
+#[tokio::test]
+async fn a_handler_that_never_returns_does_not_hold_the_stop_past_the_wait() {
+    let (host, server) = spawn_stoppable().await;
+    let mut stream = TcpStream::connect(&host).await.unwrap();
+    stream
+        .write_all(b"GET /never HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let_the_server_run().await;
+
+    let wait = Duration::from_millis(300);
+    let started = tokio::time::Instant::now();
+    assert!(
+        !server.stop().ended(wait).await,
+        "reported as drained with a request still running"
+    );
+    let waited = started.elapsed();
+    assert!(
+        waited >= wait && waited < wait + Duration::from_secs(1),
+        "waited {waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_upgraded_connection_does_not_count_as_open() {
+    // A WebSocket is cut at process exit as before; it must not make every
+    // stop wait for the whole bound.
+    let (app, _t) = common::full_app(AuthStore::new(), false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let server = sandstar_server::rest::http1::spawn(listener, app);
+
+    let mut stream = TcpStream::connect(&host).await.unwrap();
+    stream
+        .write_all(
+            b"GET /api/ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1024];
+    let n = stream.read(&mut buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&buf[..n])
+    );
+    let_the_server_run().await;
+
+    let started = tokio::time::Instant::now();
+    assert!(server.stop().ended(Duration::from_secs(5)).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the upgraded connection held the stop for {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_server_dropped_without_stop_keeps_serving() {
+    let (host, server) = spawn_stoppable().await;
+    drop(server);
+    let_the_server_run().await;
+    let reply = exchange(
+        &host,
+        b"GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+}

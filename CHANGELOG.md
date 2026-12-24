@@ -9,6 +9,9 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **A request in flight when the service stops gets its response** (S-144). The REST port was served until the process exited, so a request whose answer was being written at that moment was cut, and the client did not learn whether its write had been done. At shutdown the port now stops accepting connections, connections between two requests are closed, and a request in flight sends its response (with `Connection: close`) before its connection is closed. This is waited for at most 2 s, at the same time as the last SOX save; after that the process leaves as before. The log has `REST: connections closed at shutdown` with `open` and `waited_ms`, or the WARN `REST: connections still open at shutdown; not waiting for them`. A request that reaches the engine after the loop has ended is answered with an error (500) and was not carried out, as before; the client now receives that answer. Not covered: WebSocket connections (cut as before; the editor reconnects), the TLS listener, and a client that does not read its response or has sent only part of a request (cut when the wait runs out).
+
 ## [2.30.0] — 2026-12-24
 
 ### Fixed
