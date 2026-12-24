@@ -134,7 +134,8 @@ fn readable_by_others(path: &Path) -> bool {
 }
 
 /// Write `data` to `path` atomically, readable by the owner only (0600 on
-/// Unix): a new temp file next to it, synced, then renamed over it.
+/// Unix): a new temp file next to it, synced, then renamed over it, and the
+/// directory synced after that.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp_name = path.as_os_str().to_owned();
@@ -156,8 +157,12 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         drop(f);
         std::fs::rename(&tmp, path)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    match result {
+        // So that the rename itself survives a power cut (S-140).
+        Ok(()) => crate::sox::durable::sync_dir_of(path),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
     result
 }

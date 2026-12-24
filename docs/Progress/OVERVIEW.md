@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.29.0` (`Cargo.toml`, 2026-12-23; not tagged yet); `CHANGELOG.md` covers 2.9.0 to 2.29.0. Latest tag `v2.28.0` (2026-12-18) is on `master`. Earlier tags: `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.28.0+f72441e` (2026-12-18; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3583 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Current version:** workspace `2.30.0` (`Cargo.toml`, 2026-12-24; not tagged yet); `CHANGELOG.md` covers 2.9.0 to 2.30.0. Latest tag `v2.29.0` (2026-12-23) is on `master`. Earlier tags: `v2.28.0` (2026-12-18), `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.29.0+690bd29` (2026-12-23; version + git hash, readable from `/api/about` `buildInfo`).
+**Workspace:** 7 crates. Tests: 3590 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -46,7 +46,7 @@ This is the single-read status tracker for the Sandstar Rust project. It consoli
 | MQTT driver | ✅ Complete — Project C, 4 phases, live-validated | [IMPLEMENTATION_PLAN_MQTT.md](IMPLEMENTATION_PLAN_MQTT.md), [MQTT_SETUP.md](MQTT_SETUP.md) |
 | Poll integration (driver → engine channels) | ✅ Complete — shared tick task in rest/mod.rs | [IMPLEMENTATION_PLAN_FILTER_AND_BACNET.md](IMPLEMENTATION_PLAN_FILTER_AND_BACNET.md) Stage 1/2 |
 | REST API + WebSocket | ✅ 30+ routes (see §3), bearer + SCRAM auth, rate limit, WS push. Since S-31 every HTTP write route is behind the auth layer and since S-32 the editor endpoints (`/live`, `/api/rows`, `/live/sedonaState`) are too (bearer header or session cookie, plus an Origin check). `/roxwarp` on the REST port has no auth and is mounted only with `--cluster-insecure` (S-36) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 1, [DRIVER_REST_API.md](DRIVER_REST_API.md) |
-| Security hardening | 🟡 Partial. Open: the packaged unit binds `0.0.0.0` with no auth (the test device turns it on with a drop-in since S-38); `/roxwarp` outside `check_auth` when `--cluster-insecure` is given (§3, S-36); SIGTERM not handled (no graceful shutdown) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 5.7, §Phase 6.5 |
+| Security hardening | 🟡 Partial. Open: the packaged unit binds `0.0.0.0` with no auth (the test device turns it on with a drop-in since S-38); `/roxwarp` outside `check_auth` when `--cluster-insecure` is given (§3, S-36); the HTTP server does not drain its open connections at shutdown (SIGTERM itself stops the loop and runs the shutdown steps since S-43) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 5.7, §Phase 6.5 |
 | Visual DDC editor | 🟡 14.0A REST complete. 14.0B–F were superseded by 14.0G (native backend for the external Vue editor): about 75%, G-6 open, G-7/G-8 partial | [IMPLEMENTATION_PLAN_NATIVE_EDITOR_BACKEND.md](IMPLEMENTATION_PLAN_NATIVE_EDITOR_BACKEND.md) |
 | Driver Framework v2 (Phase 12) | ✅ All sub-phases complete (12.0A–G + 12.0D.WS). Caveats: MQTT never reconnects; BACnet COV subscriptions never start in production; REST-created drivers get no poll tick; Modbus is not loadable | [IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md](IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md) |
 | Clustering — roxWarp (Phase 9) | 🟡 9.0a + 9.0b + 9.0c shipped; 9.0d SkySpark Fantom pod open. The typed binary-Trio format exists in code but is not what goes over the wire | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 9, [research/16](../research/16_ROXWARP_PROTOCOL.md) |
@@ -295,11 +295,11 @@ Host addresses, SSH details and site names are deliberately not written in this 
   3. `cargo test --workspace --no-fail-fast`
   4. `cargo check -p sandstar-server --no-default-features --features linux-hal,svm`
   5. `docs` reminder (not a gate): lists documents from `tools/docs-map.tsv` whose code paths changed on the branch while the document did not (rule: `.claude/rules/workflow.md` "Doküman disiplini").
-- **Tests:** 3583 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+- **Tests:** 3590 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
 - **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
-- **Security audit (Phase 5.7 + 6.5):** the 10 issues found then were resolved. A later full review found new open items: no auth in the field configuration, write routes outside auth, panic paths on network input in release builds (`panic = "abort"`), and SIGTERM handling.
+- **Security audit (Phase 5.7 + 6.5):** the 10 issues found then were resolved. A later full review found new open items: no auth in the field configuration, write routes outside auth, panic paths on network input in release builds (`panic = "abort"`), and SIGTERM handling (handled since S-43; see §6).
 
 **Coverage highlights (hand-inspection, not formal tool):**
 - Frame codecs (BACnet, MQTT) have round-trip + wire-snapshot tests pinning exact byte sequences
@@ -322,7 +322,7 @@ Rewritten 2026-11-18. Ranked by risk first, then value.
 ### 🔴 Security and robustness (field device affected)
 1. **Auth in the field configuration.** The packaged unit binds `0.0.0.0` with no auth; each device needs the auth drop-in (DEPLOYMENT_CHECKLIST §7a; on the test device since S-38). With `--cluster-insecure`, `/roxwarp` bypasses auth (§3, S-36). HTTP write routes are behind it since S-31, the editor endpoints since S-32, and the editor logs in since S-32b.
 2. **Panic paths on network input.** Release builds abort on panic; known cases include a short BACnet BVLL frame and some lock-poison `unwrap`s on REST paths.
-3. **Graceful shutdown.** Handle SIGTERM and wire `with_graceful_shutdown`.
+3. **Graceful shutdown of the HTTP server.** SIGTERM is handled (S-43): it stops the event loop and runs the shutdown steps, with the last save of the SOX files (S-133). Still open: `rest/http1.rs` stops serving without draining its open connections (`with_graceful_shutdown` is not wired), so a request in flight at shutdown is cut.
 4. **Numeric output guards.** Not every value leaving the process is checked with `is_finite` (engine outputs, roxWarp feed).
 
 ### 🟡 Correctness gaps in shipped features
@@ -390,6 +390,7 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-12-17 | 2.27.0 | A saved component file that holds a float that is not a number loads again, and a file that cannot be read is kept as `sox_components.json.unreadable` (R-84); `setNull` stores the null of the slot's own type and a null keeps its width on the wire; a `bool` of 2 is the null bool (S-129). |
 | 2026-12-18 | 2.28.0 | A slot's value goes out in the form of the slot's type, `set` reads its value by that type, and a value that is not a finite number is not sent to a channel (S-131); the component and tag files are written off the lock and the runtime thread, and a client's save is answered when its write has ended, within 30 s (S-132); what changed since the last save is written when the server stops (R-85, S-133). |
 | 2026-12-23 | 2.29.0 | The SOX and roxWarp listeners can bind to a set address, `--sox-bind` and `--cluster-bind` (S-135); a saved component file that cannot be read is moved aside and never written over, and when it cannot be kept the component file is not saved for the rest of the run (R-86, S-136). |
+| 2026-12-24 | 2.30.0 | The saved component and tag files, their `.bak` copies and the `.unreadable` copy are flushed to the disk before they take their name, and the directory after it, so a power cut does not leave an empty or half-written file (R-88, S-138); the alert configuration and a file put over SOX flush their directory too (S-140); the save log lines carry `elapsed_ms` (S-141). |
 | 2026-12-17 | 2.26.0 | A SOX link carries a value only into a slot of the value's own type, and into a `byte` or `short` slot only inside its range; otherwise the target keeps its value and one warning is logged (R-83, S-127); `sox_components.json` is written in id order, so it no longer changes between saves without a change (S-126). |
 | 2026-12-16 | 2.25.0 | An action the server does not carry out (`restart`, `reboot`, `quit`, …) is refused on all three invoke paths instead of being answered as done (R-74, S-123); a JSON or REST write to a `byte` or `short` slot outside its range is refused (R-83, S-124). |
 | 2026-12-09 | 2.20.0 | The plain REST port serves HTTP/1.1 only and the advised crates are updated; a PWM duty outside the hardware range is refused; caller mistakes get 4xx and a negative write duration is refused; a write that does not reach the output is logged (S-98, S-99, S-100, S-101) |

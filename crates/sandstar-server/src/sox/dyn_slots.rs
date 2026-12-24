@@ -486,16 +486,21 @@ impl DynSaveSnapshot {
         let json = serde_json::to_string_pretty(&self.data)
             .map_err(|e| format!("serialize dyn_slots: {e}"))?;
 
-        // Write atomically: write to temp file then rename.
+        // Write atomically: the new file is whole on the disk before it
+        // takes the name, so a power cut leaves the old file or the new one.
         let tmp_path = format!("{path}.tmp");
-        std::fs::write(&tmp_path, json).map_err(|e| format!("write {tmp_path}: {e}"))?;
+        let started = std::time::Instant::now();
+        super::durable::write_synced_or_remove(Path::new(&tmp_path), json.as_bytes())
+            .map_err(|e| format!("write {tmp_path}: {e}"))?;
         std::fs::rename(&tmp_path, path)
             .map_err(|e| format!("rename {tmp_path} -> {path}: {e}"))?;
+        super::durable::sync_dir_of(Path::new(path));
 
         info!(
             path,
             total = self.total,
             components = self.components,
+            elapsed_ms = super::durable::elapsed_ms(started),
             "dyn_slots saved"
         );
         Ok(())
@@ -1212,10 +1217,15 @@ impl DynSlotStore {
 fn keep_copy_of(path: &str) -> std::io::Result<()> {
     let backup = format!("{path}.bak");
     let fresh = format!("{backup}.tmp");
-    std::fs::copy(path, &fresh)?;
-    let placed = std::fs::rename(&fresh, &backup);
-    if placed.is_err() {
-        let _ = std::fs::remove_file(&fresh);
+    // On the disk before it takes the place of the older copy.
+    let placed = std::fs::copy(path, &fresh)
+        .and_then(|_| super::durable::sync_file(Path::new(&fresh)))
+        .and_then(|()| std::fs::rename(&fresh, &backup));
+    match placed {
+        Ok(()) => super::durable::sync_dir_of(Path::new(&backup)),
+        Err(_) => {
+            let _ = std::fs::remove_file(&fresh);
+        }
     }
     placed
 }
