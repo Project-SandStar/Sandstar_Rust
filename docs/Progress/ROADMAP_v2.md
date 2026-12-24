@@ -13,6 +13,7 @@
 >   - "Research coverage ~99.75%": the 2026-11-18 audit found many docs implemented differently or partially; see [PROGRESS_REPORT_2026_11_18.md](../research/PROGRESS_REPORT_2026_11_18.md).
 >   - Phase 14.0A is complete; 14.0B-F were superseded by 14.0G. Phase 12 is complete.
 >   - Device addresses, SSH details and site names were removed from this file (2026-11-18); older device labels refer to the same unit.
+> - **This block is a snapshot of 2026-11-18.** Fixed since then: auth on the HTTP write routes and the editor endpoints, SIGTERM, MQTT reconnect. The current state is in [OVERVIEW.md](OVERVIEW.md) and `CHANGELOG.md`.
 
 **Status:** PRODUCTION DEPLOYED — Rust v2.8.1 on BeagleBone 1-11 (v2.0.0 still on 1-3 site A). **Pure Rust VM complete** (240 opcodes, 131 native methods, zero C). **Three drivers live-validated end-to-end against real peer speakers**: Modbus TCP (pre-existing), BACnet/IP (v2.1.0–v2.7.0, 11 phases), MQTT (v2.8.0, 4 phases). **Phase 12.0A shipped** — generic `DriverLoader` trait collapses ~400 lines of driver-loader duplication (v2.8.1). **Visual DDC programming working** — 35 executable component types with dataflow engine, values propagate through links in real-time. **20/20 SOX commands complete**. **Full DDC loop verified with real hardware** — real sensor (121F) through Tstat to heating output. **Phase 14.0A IN PROGRESS** — Web-based Visual DDC Editor REST endpoints (paused while driver work shipped).
 **Version:** 2.8.1 (7 crates, 2,643 tests, ~40,000+ lines of pure Rust)
