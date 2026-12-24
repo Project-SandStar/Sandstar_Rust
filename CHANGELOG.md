@@ -9,9 +9,14 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.30.0] — 2026-12-24
+
 ### Fixed
 - **The saved component and tag files are flushed to the disk before they take their name** (S-138). `sox_components.json` and `dyn_slots.json` were written to a `.tmp` file and renamed, with no flush: a power cut shortly after a save could leave the name on a file with no content or a part of it, which the next start keeps as `.unreadable` and starts without the user's components. The new file is now flushed (`fsync`) before the rename and its directory after it, and so are the `.bak` copies and the `.unreadable` copy of a file that could not be understood. A flush of the file that fails fails the save and leaves the old file, and the part that was written is removed; a flush of the directory that fails is logged as a warning. A save takes longer by the time the storage needs for the flush.
 - **A saved alert configuration and a file put over SOX survive a power cut once they are in place** (S-140). Both were flushed before the rename already; the directory is now flushed after it as well, so the rename itself is on the disk. A flush of the directory that fails is logged as a warning.
+
+### Changed
+- **The log says how long a save took** (S-141). `SOX: saved user components to disk`, `dyn_slots saved` and `SOX: last save at shutdown` carry `elapsed_ms`. For the first two it is the time of the write to the disk with its flushes; for the last it is the whole of the last save, with the wait for a save that was under way. The save at shutdown is waited for 3 s, so a value near that needs a look.
 
 ## [2.29.0] — 2026-12-23
 

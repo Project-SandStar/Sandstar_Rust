@@ -70,6 +70,13 @@ pub(crate) fn sync_dir_of(path: &Path) {
     }
 }
 
+/// The whole milliseconds since `started`, for the log lines that say how
+/// long a save took: with the flush a save takes as long as the storage
+/// needs, and the wait at shutdown is bounded (`LAST_SAVE_WAIT`).
+pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +129,18 @@ mod tests {
         sync_file(&to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"content");
         assert!(sync_file(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn elapsed_ms_counts_whole_milliseconds_from_the_start() {
+        let started = std::time::Instant::now();
+        assert!(elapsed_ms(started) < 60_000);
+        let earlier = started.checked_sub(std::time::Duration::from_millis(250));
+        // A clock that cannot go back that far has nothing to check.
+        if let Some(earlier) = earlier {
+            let ms = elapsed_ms(earlier);
+            assert!((250..60_000).contains(&ms), "{ms}");
+        }
     }
 
     #[test]

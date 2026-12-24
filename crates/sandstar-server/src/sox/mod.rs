@@ -1059,6 +1059,7 @@ async fn last_save(
     tree_save: PeriodicSave<sox_handlers::SaveOutcome>,
     dyn_save: PeriodicSave<()>,
 ) -> (LastSave, LastSave) {
+    let started = std::time::Instant::now();
     let (components, tags) = tokio::join!(
         last_tree_save(tree, tree_save),
         last_dyn_save(store, dyn_path, dyn_save),
@@ -1066,6 +1067,7 @@ async fn last_save(
     info!(
         components = components.as_str(),
         tags = tags.as_str(),
+        elapsed_ms = durable::elapsed_ms(started),
         "SOX: last save at shutdown"
     );
     (components, tags)
