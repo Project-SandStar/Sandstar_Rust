@@ -54,14 +54,17 @@ hmac = "0.12"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 base64 = "0.22"
 rand = "0.9"
-quick-xml = "0.37"
+quick-xml = "0.41"
 rmp-serde = { workspace = true }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
-rumqttc = "0.24"
+# No TLS: the driver refuses `tls: true` (S-51), and the default `use-rustls`
+# feature pulls in rustls 0.22 with open advisories (R-72, S-146). MQTT over
+# TLS needs the feature back, on a rumqttc that uses a patched rustls.
+rumqttc = { version = "0.24", default-features = false }
 # Phase 9.0b: mDNS peer discovery for roxWarp (opt-in via
 # ClusterConfig.enable_mdns). Pure Rust, works cross-platform and
 # cross-compiles cleanly under Zig CC.

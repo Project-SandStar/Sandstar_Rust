@@ -3,21 +3,8 @@
 # CI runs `cargo audit` in warning mode: an advisory that is not listed here
 # gives a warning annotation on the run, it does not fail the build.
 #
-# The list below is what was known and accepted on 2026-12-15. Remove an entry
-# when its crate is updated; do not add one without recording why.
+# The list is empty since S-146 (2026-12-25): quick-xml went to 0.41, and the
+# rustls 0.22 chain left with rumqttc's default TLS feature. Do not add an
+# entry without recording why.
 [advisories]
-ignore = [
-    # quick-xml 0.37.5: parses kit manifests, which come from disk or an
-    # authenticated upload. Open in R-72.
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-    # rustls 0.22.4 and rustls-webpki 0.102.8: pulled in by rumqttc 0.24 and
-    # used only for MQTT over TLS. Open in R-72.
-    "RUSTSEC-2026-0346",
-    "RUSTSEC-2026-0349",
-    "RUSTSEC-2026-0049",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
-    "RUSTSEC-2026-0382",
-]
+ignore = []

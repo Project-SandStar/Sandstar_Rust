@@ -93,6 +93,9 @@ impl SaxConverter {
     pub fn parse_str(xml: &str) -> Result<Self, String> {
         let mut conv = SaxConverter::new();
         let mut reader = Reader::from_str(xml);
+        // Text is not read here; a `&` in it that starts no reference is
+        // skipped with the rest of the text, as before quick-xml 0.38.
+        reader.config_mut().allow_dangling_amp = true;
 
         // Stack of (name, path) for tracking nesting.
         let mut path_stack: Vec<String> = Vec::new();
@@ -1066,6 +1069,34 @@ mod tests {
             toml.contains("feedback_channel = 4"),
             "should follow through WriteFloat to find AnalogInput ch=4"
         );
+    }
+
+    /// quick-xml 0.38 and later refuse a `&` in text that does not start a
+    /// reference unless told otherwise; 0.37 passed it as text (S-146).
+    #[test]
+    fn a_bare_ampersand_in_text_does_not_stop_the_conversion() {
+        let with_text = r#"
+<sedonaApp>
+<app> R&D
+  <comp name="LP" id="4" type="control::LP">
+    <prop name="kp" val="1.0"/> a & b
+  </comp> &
+</app>
+<links/>
+</sedonaApp>"#;
+        let plain = r#"
+<sedonaApp>
+<app>
+  <comp name="LP" id="4" type="control::LP">
+    <prop name="kp" val="1.0"/>
+  </comp>
+</app>
+<links/>
+</sedonaApp>"#;
+
+        let mut conv = SaxConverter::parse_str(with_text).expect("the text is skipped");
+        let mut expected = SaxConverter::parse_str(plain).unwrap();
+        assert_eq!(conv.convert().toml, expected.convert().toml);
     }
 
     #[test]
