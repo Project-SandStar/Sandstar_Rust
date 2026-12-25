@@ -469,6 +469,21 @@ pub fn reload_config<H: HalRead + HalWrite + HalDiagnostics>(
 
     summary.polls_after = engine.polls.count();
 
+    // The range or the conversion of an output may have changed under the
+    // levels written before the reload (R-77). A level the output cannot
+    // take any more is named in the log and counted as a warning of this
+    // reload; nothing is dropped or written here, so that a typing error in
+    // database.zinc does not cost the levels. The engine drops such a level
+    // when it would become the effective one.
+    let stale = engine.report_unwritable_levels();
+    if stale > 0 {
+        summary.errors.push(format!(
+            "{stale} write level(s) hold a value the output cannot take any more"
+        ));
+    }
+    // A removed channel must not stay in the engine's write bookkeeping.
+    engine.forget_removed_channels();
+
     if summary.errors.is_empty() {
         info!(%summary, "config reload complete");
     } else {
@@ -1507,6 +1522,160 @@ mod tests {
         assert_eq!(
             poll_item.unchanged_count, 1,
             "poll unchanged_count must survive granular reload"
+        );
+    }
+
+    /// A PWM output on channel 40, as points.csv would create it.
+    fn engine_with_pwm_output() -> Engine<MockHal> {
+        let mut engine = Engine::new(MockHal::new());
+        let mut ch = Channel::new(
+            40,
+            ChannelType::Pwm,
+            ChannelDirection::Out,
+            0,
+            1,
+            false,
+            ValueConv::default(),
+            "pwm",
+        );
+        ch.enabled = true;
+        engine.channels.add(ch).unwrap();
+        engine
+    }
+
+    /// A database.zinc with channel 40 and, if given, a `scale` for it.
+    fn write_pwm_database(dir: &TempDir, scale: Option<f64>) {
+        let text = match scale {
+            Some(scale) => {
+                format!("ver:\"3.0\"\nchannel,enabled,navName,scale\n40,M,\"pwm\",{scale:?}\n")
+            }
+            None => "ver:\"3.0\"\nchannel,enabled,navName\n40,M,\"pwm\"\n".to_string(),
+        };
+        std::fs::write(dir.path().join("database.zinc"), text).unwrap();
+    }
+
+    fn level(engine: &Engine<MockHal>, channel: u32, level: usize) -> Option<f64> {
+        engine
+            .get_write_levels(channel)
+            .unwrap()
+            .and_then(|pa| pa.levels()[level - 1].value)
+    }
+
+    #[test]
+    fn a_reload_counts_the_level_the_output_cannot_take_any_more_and_drops_nothing() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = engine_with_pwm_output();
+        write_pwm_database(&dir, None);
+        reload_config(&mut engine, dir.path()).unwrap();
+
+        // Both are duties the output takes as it is configured now.
+        engine
+            .channel_write_level(40, 8, Some(1000.0), "loop", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(40, 10, Some(2_000_000.0), "rest", 0.0)
+            .unwrap();
+        let writes = engine.hal.pwm_writes().len();
+
+        // The new scale turns 2,000,000 into a duty above the hardware range.
+        write_pwm_database(&dir, Some(0.000_001));
+        let summary = reload_config(&mut engine, dir.path()).unwrap();
+
+        assert_eq!(level(&engine, 40, 8), Some(1000.0));
+        assert_eq!(level(&engine, 40, 10), Some(2_000_000.0), "not dropped");
+        assert_eq!(engine.hal.pwm_writes().len(), writes, "nothing written");
+        assert!(
+            summary.errors.iter().any(|e| e.contains("1 write level")),
+            "the summary does not count the stale level: {:?}",
+            summary.errors
+        );
+
+        // The level above it can be released: this used to be refused. The
+        // stale level goes when it would become the effective one.
+        let result = engine
+            .channel_write_level(40, 8, None, "loop", 0.0)
+            .unwrap();
+        assert_eq!(result.effective_value, None);
+        assert_eq!(level(&engine, 40, 10), None);
+
+        // With the first configuration back nothing is counted any more.
+        write_pwm_database(&dir, None);
+        let summary = reload_config(&mut engine, dir.path()).unwrap();
+        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+    }
+
+    #[test]
+    fn levels_survive_a_configuration_that_is_corrected_by_the_next_reload() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = engine_with_pwm_output();
+        write_pwm_database(&dir, None);
+        reload_config(&mut engine, dir.path()).unwrap();
+        engine
+            .channel_write_level(40, 8, Some(1000.0), "loop", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(40, 17, Some(500.0), "logic", 0.0)
+            .unwrap();
+
+        // A typing error: every stored value becomes a negative duty.
+        write_pwm_database(&dir, Some(-1.0));
+        let summary = reload_config(&mut engine, dir.path()).unwrap();
+        assert!(
+            summary.errors.iter().any(|e| e.contains("2 write level")),
+            "{:?}",
+            summary.errors
+        );
+        write_pwm_database(&dir, None);
+        let summary = reload_config(&mut engine, dir.path()).unwrap();
+
+        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+        assert_eq!(level(&engine, 40, 8), Some(1000.0));
+        assert_eq!(level(&engine, 40, 17), Some(500.0));
+    }
+
+    #[test]
+    fn a_reload_that_changes_no_range_counts_no_level() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = engine_with_pwm_output();
+        write_pwm_database(&dir, None);
+        reload_config(&mut engine, dir.path()).unwrap();
+        engine
+            .channel_write_level(40, 8, Some(1000.0), "loop", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(40, 10, Some(2_000_000.0), "rest", 0.0)
+            .unwrap();
+        let writes = engine.hal.pwm_writes().len();
+
+        let summary = reload_config(&mut engine, dir.path()).unwrap();
+
+        assert_eq!(level(&engine, 40, 8), Some(1000.0));
+        assert_eq!(level(&engine, 40, 10), Some(2_000_000.0));
+        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+        assert_eq!(engine.hal.pwm_writes().len(), writes, "nothing is written");
+    }
+
+    #[test]
+    fn a_reload_forgets_the_refused_write_of_a_channel_it_removed() {
+        let dir = TempDir::new().unwrap();
+        let mut engine = make_engine_with_channel(1100);
+        write_database_zinc(
+            &dir,
+            &[(1100, "temp", false, true), (3000, "v", true, false)],
+        );
+        reload_config(&mut engine, dir.path()).unwrap();
+        assert!(engine.channels.contains(3000));
+        engine.refused_writes.insert(3000);
+        engine.refused_writes.insert(1100);
+
+        write_database_zinc(&dir, &[(1100, "temp", false, true)]);
+        reload_config(&mut engine, dir.path()).unwrap();
+
+        assert!(!engine.channels.contains(3000));
+        assert!(!engine.refused_writes.contains(&3000));
+        assert!(
+            engine.refused_writes.contains(&1100),
+            "a channel that stays"
         );
     }
 
