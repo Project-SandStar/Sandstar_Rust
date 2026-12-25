@@ -1,8 +1,8 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.32.0` (`Cargo.toml`, 2026-12-25); `CHANGELOG.md` covers 2.9.0 to 2.32.0. Latest tag `v2.31.0` (2026-12-25) is on `master`. Earlier tags: `v2.30.0` (2026-12-24), `v2.29.0` (2026-12-23), `v2.28.0` (2026-12-18), `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.31.0+92349d1` (2026-12-25; version + git hash, readable from `/api/about` `buildInfo`).
+**Current version:** workspace `2.32.0` (`Cargo.toml`, 2026-12-25); `CHANGELOG.md` covers 2.9.0 to 2.32.0. Latest tag `v2.32.0` (2026-12-25) is on `master`. Earlier tags: `v2.31.0` (2026-12-25), `v2.30.0` (2026-12-24), `v2.29.0` (2026-12-23), `v2.28.0` (2026-12-18), `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.32.0+8448213` (2026-12-25; version + git hash, readable from `/api/about` `buildInfo`).
 **Workspace:** 7 crates. Tests: 3633 passed on Windows, 0 failed (34 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
@@ -265,7 +265,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
 | Item | State |
 |---|---|
 | Field devices | One BeagleBone (Debian 9, kernel 4.9, armv7). Older device labels in this repo's history refer to the same unit. |
-| Installed build | `2.31.0+92349d1` (2026-12-25); the header of this document carries the current value |
+| Installed build | `2.32.0+8448213` (2026-12-25); the header of this document carries the current value |
 | Service | `sandstar-engine.service`: `--http-bind 0.0.0.0 --sox --cluster`. The packaged unit has no auth; this device turns it on with a site-local drop-in (`auth.conf`, since S-38) and has a second one, `file-root.conf`. The C service no longer exists. |
 | Drivers | None configured: local I/O and the control loop only. The BACnet drop-in that was on the device earlier is no longer there (read 2026-12-24: the only drop-ins are `auth.conf` and `file-root.conf`, and the log has no BACnet lines). No MQTT driver. |
 | Logs | `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD`, newest 14 kept. The systemd journal is volatile and holds well under an hour. |
