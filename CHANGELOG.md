@@ -9,6 +9,11 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.32.0] — 2026-12-25
+
+### Changed
+- **A WebSocket session is closed with a close frame when the service stops** (S-149). A session on `/live`, `/api/rows` or `/api/ws` was cut with the process, which a client sees as close code 1006 (no close frame); the editor then asks the login gate over HTTP why, while the service is down. At shutdown each session on the plain REST port is now sent a close frame with code 1001 and the reason `server shutting down`, after the answer to what it was working on: a `/live` or `/api/rows` message being handled, or an `/api/ws` request the engine already has (if the engine answers within 1 s; at process shutdown its loop has ended and it does not). No further message is read once the session has seen the stop. A client that does not read, or does not answer the close frame, keeps its session for at most 1 s. The sessions are waited for in the same 2 s as the HTTP connections, so a stop takes no longer than before unless such a client is connected. The log has `REST: WebSocket sessions closed at shutdown` with `open` and `waited_ms`, or the WARN `REST: WebSocket sessions still open at shutdown; not waiting for them`. The messages of the three endpoints are unchanged; a client that reconnects on any close code other than 1000 (the editor does) needs no change. Not covered: `/roxwarp`, the TLS listener, a handler that does not return.
+
 ## [2.31.0] — 2026-12-25
 
 ### Security

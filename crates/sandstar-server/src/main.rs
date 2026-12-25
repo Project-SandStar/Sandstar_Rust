@@ -732,8 +732,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sox_ending = sox_handles.map(|h| h.stop());
 
     // 12b. The REST port stops accepting; a request in flight may still
-    // send its response (S-144). Told now and waited for below, for the
-    // same reason as the SOX server. A handler that needs the engine from
+    // send its response (S-144), and the WebSocket sessions are told to
+    // close with a close frame (S-149). Told now and waited for below, for
+    // the same reason as the SOX server. A handler that needs the engine from
     // here on answers with an error (500, "engine stopped" or "engine
     // dropped reply"): the loop has ended and nothing was done.
     let rest_stopping = rest_server.map(rest::http1::Server::stop);
@@ -750,8 +751,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         async {
             match rest_stopping {
-                // Connections still open are cut when the process exits,
-                // as all of them were before; `ended` has logged it.
+                // Connections and WebSocket sessions still open are cut
+                // when the process exits, as all of them were before;
+                // `ended` has logged it.
                 Some(stopping) => stopping.ended(rest::http1::DRAIN_WAIT).await,
                 None => true,
             }

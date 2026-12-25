@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use sandstar_server::auth::AuthStore;
+use sandstar_server::rest::ws_sessions::CLOSE_WAIT;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -597,9 +598,11 @@ async fn a_handler_that_never_returns_does_not_hold_the_stop_past_the_wait() {
 }
 
 #[tokio::test]
-async fn an_upgraded_connection_does_not_count_as_open() {
-    // A WebSocket is cut at process exit as before; it must not make every
-    // stop wait for the whole bound.
+async fn an_upgraded_connection_does_not_hold_the_stop_for_the_whole_bound() {
+    // An upgraded connection is a WebSocket session: it is sent a close
+    // frame and waited for (S-149). This client never answers it, so the
+    // session gives up after `ws_sessions::CLOSE_WAIT`; the stop must not
+    // wait for the whole bound.
     let (app, _t) = common::full_app(AuthStore::new(), false);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
@@ -625,7 +628,7 @@ async fn an_upgraded_connection_does_not_count_as_open() {
     let started = tokio::time::Instant::now();
     assert!(server.stop().ended(Duration::from_secs(5)).await);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < CLOSE_WAIT + Duration::from_secs(1),
         "the upgraded connection held the stop for {:?}",
         started.elapsed()
     );

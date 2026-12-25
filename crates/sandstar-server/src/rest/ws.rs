@@ -12,13 +12,15 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt};
+use axum::Extension;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 use super::engine_round::EngineRound;
+use super::ws_sessions::{self, Session, WsSessions};
 use super::{is_engine_timeout, EngineHandle, WatchResponse, ENGINE_REPLY_TIMEOUT};
 use crate::auth::AuthState;
 use crate::drivers::actor::DriverHandle;
@@ -480,6 +482,7 @@ pub async fn ws_upgrade(
     ws: WebSocketUpgrade,
     Query(params): Query<WsParams>,
     State(state): State<WsState>,
+    sessions: Option<Extension<WsSessions>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     // Check connection limit
@@ -520,19 +523,11 @@ pub async fn ws_upgrade(
         },
     };
 
+    // Counted from here, before the upgrade, until the session ends.
+    let session = Session::open(sessions);
     ws.max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| {
-            ws_connection_task(
-                socket,
-                state.engine,
-                state.auth_token,
-                state.auth_state,
-                state.driver_handle,
-                state.cleanup,
-                pre_authed,
-            )
-        })
+        .on_upgrade(move |socket| ws_connection_task(socket, state, pre_authed, session))
 }
 
 // ── Connection task ────────────────────────────────
@@ -543,15 +538,14 @@ enum SlotDone {
     Client(OpDone),
 }
 
-async fn ws_connection_task(
-    ws: WebSocket,
-    engine: EngineHandle,
-    auth_token: Option<String>,
-    auth_state: Option<AuthState>,
-    driver_handle: Option<DriverHandle>,
-    cleanup: WatchCleanup,
-    pre_authed: bool,
-) {
+async fn ws_connection_task(ws: WebSocket, state: WsState, pre_authed: bool, mut session: Session) {
+    let WsState {
+        engine,
+        auth_token,
+        auth_state,
+        driver_handle,
+        cleanup,
+    } = state;
     let metrics = crate::metrics::metrics();
     metrics
         .ws_active
@@ -581,16 +575,45 @@ async fn ws_connection_task(
     // in flight. It runs beside this loop, so pings, client messages and
     // close are handled while the engine is slow (S-22).
     let mut slot: EngineRound<SlotDone> = EngineRound::new();
+    // Whether the slot holds a client's request (not a push round).
+    let mut client_in_flight = false;
     // Client requests waiting for the slot, answered in order.
     let mut pending: VecDeque<EngineOp> = VecDeque::new();
 
     loop {
+        // The listener was told to stop (S-149). Looked at before every
+        // wait and before a queued request is started. A client's request
+        // the engine already has is answered if it comes back by the
+        // sessions' deadline (at process shutdown the engine's loop has
+        // ended and it does not). A push round in flight is not waited
+        // for. Requests still queued were never sent to the engine and
+        // are not answered.
+        if session.is_stopped() {
+            if client_in_flight {
+                let in_flight = session.before_close(slot.next()).await;
+                if let Some(SlotDone::Client(op_done)) = in_flight {
+                    if let Some(reply_json) = finish_engine_op(op_done, &mut watches) {
+                        metrics
+                            .ws_messages_out
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let reply = Message::Text(reply_json.into());
+                        if !ws_sessions::send(&mut session, &mut ws_tx, reply).await {
+                            break;
+                        }
+                    }
+                }
+            }
+            ws_sessions::close_going_away(&mut session, &mut ws_tx, &mut ws_rx).await;
+            break;
+        }
+
         // Client requests go first: they do not wait for a push round's
         // back-off, only for the command in flight.
         if !slot.is_running() {
             if let Some(op) = pending.pop_front() {
                 let engine = engine.clone();
                 slot.start(async move { SlotDone::Client(run_engine_op(engine, op).await) });
+                client_in_flight = true;
             }
         }
 
@@ -613,14 +636,14 @@ async fn ws_connection_task(
                         };
                         if let Some(reply_json) = reply {
                             metrics.ws_messages_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if ws_tx.send(Message::Text(reply_json.into())).await.is_err() {
+                            if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(reply_json.into())).await {
                                 break; // client gone
                             }
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
                         last_client_msg = Instant::now();
-                        if ws_tx.send(Message::Pong(data)).await.is_err() { break; }
+                        if !ws_sessions::send(&mut session, &mut ws_tx, Message::Pong(data)).await { break; }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     // A read error (e.g. a message over MAX_CLIENT_MESSAGE_BYTES)
@@ -679,6 +702,7 @@ async fn ws_connection_task(
                 }
             }
             done = slot.next() => {
+                client_in_flight = false;
                 let outcomes = match done {
                     SlotDone::Push(outcomes) => outcomes,
                     SlotDone::Client(op_done) => {
@@ -687,7 +711,7 @@ async fn ws_connection_task(
                         }
                         if let Some(reply_json) = finish_engine_op(op_done, &mut watches) {
                             metrics.ws_messages_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if ws_tx.send(Message::Text(reply_json.into())).await.is_err() {
+                            if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(reply_json.into())).await {
                                 break; // client gone
                             }
                         }
@@ -708,7 +732,7 @@ async fn ws_connection_task(
                     };
                     if let Ok(json) = serde_json::to_string(&msg) {
                         metrics.ws_messages_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                        if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(json.into())).await {
                             disconnected = true;
                             break;
                         }
@@ -716,6 +740,8 @@ async fn ws_connection_task(
                 }
                 if disconnected { break; }
             }
+            // Wakes the loop for the stop; the top of the loop acts on it.
+            () = session.stopped() => {}
         }
     }
 

@@ -23,9 +23,10 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Value as JsonValue};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info};
@@ -39,6 +40,7 @@ use crate::sox::sox_ops::{
 use crate::sox::SharedComponentTree;
 
 use super::sox_api::slot_value_to_json;
+use super::ws_sessions::{self, Session, WsSessions};
 
 // ── State alias ────────────────────────────────────
 
@@ -74,7 +76,11 @@ fn log_preview(s: &str, max: usize) -> &str {
 
 // ── Upgrade handler ────────────────────────────────
 
-pub async fn live_ws_handler(ws: WebSocketUpgrade, State(state): State<LiveState>) -> Response {
+pub async fn live_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<LiveState>,
+    sessions: Option<Extension<WsSessions>>,
+) -> Response {
     let current = crate::metrics::metrics()
         .rows_active
         .load(Ordering::Relaxed);
@@ -85,12 +91,14 @@ pub async fn live_ws_handler(ws: WebSocketUpgrade, State(state): State<LiveState
         )
             .into_response();
     }
-    ws.on_upgrade(|socket| handle_live_session(socket, state))
+    // Counted from here, before the upgrade, until the session ends.
+    let session = Session::open(sessions);
+    ws.on_upgrade(|socket| handle_live_session(socket, state, session))
 }
 
 // ── Session handler ────────────────────────────────
 
-async fn handle_live_session(ws: WebSocket, state: LiveState) {
+async fn handle_live_session(ws: WebSocket, state: LiveState, mut session: Session) {
     let metrics = crate::metrics::metrics();
     metrics.rows_active.fetch_add(1, Ordering::Relaxed);
     metrics.rows_total.fetch_add(1, Ordering::Relaxed);
@@ -111,6 +119,13 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
     cov_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
+        // The listener was told to stop (S-149). Looked at before every
+        // wait, so what was being worked on is answered and nothing more
+        // is read.
+        if session.is_stopped() {
+            ws_sessions::close_going_away(&mut session, &mut ws_tx, &mut ws_rx).await;
+            break;
+        }
         tokio::select! {
             msg = ws_rx.next() => {
                 match msg {
@@ -141,7 +156,7 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
                             let r: &str = reply_json.as_str();
                             let rpreview = log_preview(r, LOG_PREVIEW_BYTES);
                             info!(outbound = %rpreview, "/live TX");
-                            if ws_tx.send(Message::Text(reply_json.into())).await.is_err() {
+                            if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(reply_json.into())).await {
                                 break;
                             }
                         } else {
@@ -150,7 +165,7 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
                     }
                     Some(Ok(Message::Ping(data))) => {
                         last_client_msg = Instant::now();
-                        if ws_tx.send(Message::Pong(data)).await.is_err() { break; }
+                        if !ws_sessions::send(&mut session, &mut ws_tx, Message::Pong(data)).await { break; }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => { last_client_msg = Instant::now(); }
@@ -173,13 +188,15 @@ async fn handle_live_session(ws: WebSocket, state: LiveState) {
                 let mut disconnected = false;
                 for frame in frames {
                     metrics.rows_messages_out.fetch_add(1, Ordering::Relaxed);
-                    if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                    if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(frame.into())).await {
                         disconnected = true;
                         break;
                     }
                 }
                 if disconnected { break; }
             }
+            // Wakes the loop for the stop; the top of the loop acts on it.
+            () = session.stopped() => {}
         }
     }
 
