@@ -604,6 +604,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // The plain-HTTP listener, kept so that shutdown can stop it (S-144).
+    // `None` with `--no-rest` and for the TLS listener, which has no drain.
+    let mut rest_server: Option<rest::http1::Server> = None;
     if !args.no_rest {
         let handle = EngineHandle::new(cmd_tx.clone());
         let auth_state = sandstar_server::auth::AuthState::new(config.auth_store.clone());
@@ -674,12 +677,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
         } else {
-            start_http_server(addr, app, config.rate_limit).await?;
+            rest_server = Some(start_http_server(addr, app, config.rate_limit).await?);
         }
 
         #[cfg(not(feature = "tls"))]
         {
-            start_http_server(addr, app, config.rate_limit).await?;
+            rest_server = Some(start_http_server(addr, app, config.rate_limit).await?);
         }
     }
 
@@ -728,12 +731,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // outputs are not kept waiting for a file.
     let sox_ending = sox_handles.map(|h| h.stop());
 
+    // 12b. The REST port stops accepting; a request in flight may still
+    // send its response (S-144). Told now and waited for below, for the
+    // same reason as the SOX server. A handler that needs the engine from
+    // here on answers with an error (500, "engine stopped" or "engine
+    // dropped reply"): the loop has ended and nothing was done.
+    let rest_stopping = rest_server.map(rest::http1::Server::stop);
+
     // 13. Graceful shutdown
     let poll_stuck = run_loop::shutdown(end, &config).await;
-    let sox_stuck = match sox_ending {
-        Some(ending) => !ending.ended(sandstar_server::sox::LAST_SAVE_WAIT).await,
-        None => false,
-    };
+    // The two waits run at the same time; the longer one bounds both.
+    let (sox_stuck, _rest_closed) = tokio::join!(
+        async {
+            match sox_ending {
+                Some(ending) => !ending.ended(sandstar_server::sox::LAST_SAVE_WAIT).await,
+                None => false,
+            }
+        },
+        async {
+            match rest_stopping {
+                // Connections still open are cut when the process exits,
+                // as all of them were before; `ended` has logged it.
+                Some(stopping) => stopping.ended(rest::http1::DRAIN_WAIT).await,
+                None => true,
+            }
+        },
+    );
     if poll_stuck || sox_stuck {
         // Dropping the runtime would wait for the stuck poll, or for a
         // write to the disk that does not end, without limit (tokio:
@@ -760,7 +783,7 @@ async fn start_http_server(
     addr: std::net::SocketAddr,
     app: axum::Router,
     rate_limit: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<rest::http1::Server, Box<dyn std::error::Error>> {
     let tcp_listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = tcp_listener.local_addr()?;
     if rate_limit > 0 {
@@ -779,8 +802,7 @@ async fn start_http_server(
     }
     // HTTP/1.1 only: the HTTP/2 parser stays out of reach of unauthenticated
     // clients (R-72). WebSocket upgrades still work.
-    tokio::spawn(rest::http1::serve(tcp_listener, app));
-    Ok(())
+    Ok(rest::http1::spawn(tcp_listener, app))
 }
 
 /// The process signals the event loop acts on.

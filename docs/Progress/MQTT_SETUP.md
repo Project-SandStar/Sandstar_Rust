@@ -4,7 +4,7 @@
 > - **No ConnAck wait and no reconnect.** `open()` sets status `Ok` right after queuing the subscribes; it does not wait for ConnAck, so `"status":"Ok"` does not prove a broker connection. The event loop exits on the first error (`mqtt event loop error`) and status stays `Ok`. Check with `POST /api/drivers/{id}/ping`: a dead loop returns 503 `mqtt event loop dead`. Recover with `close` then `open`, or restart the service.
 > - `objects` is optional (defaults to an empty list).
 > - `learn` names each point after `subscribe_topic` (falling back to `publish_topic`) with `kind: "Number"`, wrapped in `{"driverId": …, "points": [...]}`. `GET /api/drivers` reports `pollMode: "Manual"` for MQTT.
-> - TLS is not implemented. A config with `tls: true` is refused at `open()` (`mqtt TLS is not supported in this build`, S-51) instead of connecting in plain text; connections are plain TCP.
+> - TLS is not implemented. A config with `tls: true` is refused at `open()` (`mqtt TLS is not supported in this build`, S-51) instead of connecting in plain text; connections are plain TCP. Since S-146 `rumqttc` is built with `default-features = false`, so no TLS code is in the binary; adding MQTT over TLS means turning a TLS feature back on, with a `rumqttc` that uses a patched `rustls`.
 > - Outbound TCP 1883 to public brokers may be blocked on site networks; a local mosquitto is the tested path.
 > - Logs: prefer `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD` over `journalctl` on the device (volatile journal).
 

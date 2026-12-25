@@ -9,6 +9,15 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.31.0] — 2026-12-25
+
+### Security
+- **No known advisory is left in the dependencies** (S-146, R-72). `cargo audit` reported nothing only because nine advisories were on its ignore list; the list is now empty. `rumqttc` is built without its default TLS feature, which takes `rustls 0.22.4` and `rustls-webpki 0.102.8` (seven advisories) out of the binary: the MQTT driver refuses `tls: true` and never used them. `quick-xml` goes from 0.37.5 to 0.41.0 (two advisories). From 0.38 on it refuses a `&` in text that starts no reference; the two parsers that use it (kit manifests, `.sax` conversion) keep taking such text as they did. Both versions were run over the 64 XML and `.sax` files of the repository and gave the same elements and attributes. Four "unmaintained" notices remain (`bincode`, `chrono`, `pin-utils`, `rustls-pemfile`).
+
+### Fixed
+- **A binary SOX client that watches a component is told when an action changes it** (S-145, R-16). After an `invoke` (for example `set` on a `ConstFloat`) the component's config slots were not sent to the clients subscribed to it, although they were after a `write`: the code compared the command with the letter `k`, and the parser turns both `k` and `i` into one command whose value is `i`. The event has the form it always had (`e`, what `c`); it is now also sent after an invoke. An invoke is also logged at `info` (`SOX write/invoke received`), as a write is. The Vue editor uses `/live` and is not affected.
+- **A request in flight when the service stops gets its response** (S-144). The REST port was served until the process exited, so a request whose answer was being written at that moment was cut, and the client did not learn whether its write had been done. At shutdown the port now stops accepting connections, connections between two requests are closed, and a request in flight sends its response (with `Connection: close`) before its connection is closed. This is waited for at most 2 s, at the same time as the last SOX save; after that the process leaves as before. The log has `REST: connections closed at shutdown` with `open` and `waited_ms`, or the WARN `REST: connections still open at shutdown; not waiting for them`. A request that reaches the engine after the loop has ended is answered with an error (500) and was not carried out, as before; the client now receives that answer. Not covered: WebSocket connections (cut as before; the editor reconnects), the TLS listener, and a client that does not read its response or has sent only part of a request (cut when the wait runs out).
+
 ## [2.30.0] — 2026-12-24
 
 ### Fixed

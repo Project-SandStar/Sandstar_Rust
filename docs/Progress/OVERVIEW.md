@@ -1,9 +1,9 @@
 # Sandstar Rust — Progress Overview
 
 **Last updated:** 2026-11-18 (audited against `master` `b48484b`; earlier text last updated 2026-04-20)
-**Current version:** workspace `2.30.0` (`Cargo.toml`, 2026-12-24; not tagged yet); `CHANGELOG.md` covers 2.9.0 to 2.30.0. Latest tag `v2.29.0` (2026-12-23) is on `master`. Earlier tags: `v2.28.0` (2026-12-18), `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
-**Deployed:** one field BeagleBone runs `2.29.0+690bd29` (2026-12-23; version + git hash, readable from `/api/about` `buildInfo`).
-**Workspace:** 7 crates. Tests: 3590 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+**Current version:** workspace `2.31.0` (`Cargo.toml`, 2026-12-25); `CHANGELOG.md` covers 2.9.0 to 2.31.0. Latest tag `v2.30.0` (2026-12-24) is on `master`. Earlier tags: `v2.29.0` (2026-12-23), `v2.28.0` (2026-12-18), `v2.27.0` (2026-12-17), `v2.26.0` (2026-12-17), `v2.25.0` (2026-12-16), `v2.24.0` (2026-12-16), `v2.23.0` (2026-12-16), `v2.22.0` (2026-12-13), `v2.21.0` (2026-12-13), `v2.20.0` (2026-12-09), `v2.19.0` and `v2.18.0` (both 2026-12-07), `v2.17.0`, `v2.16.0` and `v2.15.0` (all 2026-12-04), `v2.14.0`, `v2.13.0`, `v2.12.0` and `v2.11.0` (all 2026-12-03), `v2.10.0` (2026-11-26), `v2.9.0` (2026-04-25) and `v2.9.1` (2026-04-29; that tag had no `Cargo.toml` bump).
+**Deployed:** one field BeagleBone runs `2.30.0+718701f` (2026-12-24; version + git hash, readable from `/api/about` `buildInfo`).
+**Workspace:** 7 crates. Tests: 3604 passed on Windows, 0 failed (32 suites; Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 **Quality gate:** `bash tools/gates.sh` (fmt, clippy `-D warnings`, `test --no-fail-fast`, `linux-hal,svm` check). CI is green on `master`.
 **GitHub:** https://github.com/Project-SandStar/Sandstar_Rust
 **Research docs:** each `../research/NN_*.md` now starts with a "Status (2026-11-18)" block; the doc-by-doc summary is [`../research/PROGRESS_REPORT_2026_11_18.md`](../research/PROGRESS_REPORT_2026_11_18.md).
@@ -46,9 +46,9 @@ This is the single-read status tracker for the Sandstar Rust project. It consoli
 | MQTT driver | ✅ Complete — Project C, 4 phases, live-validated | [IMPLEMENTATION_PLAN_MQTT.md](IMPLEMENTATION_PLAN_MQTT.md), [MQTT_SETUP.md](MQTT_SETUP.md) |
 | Poll integration (driver → engine channels) | ✅ Complete — shared tick task in rest/mod.rs | [IMPLEMENTATION_PLAN_FILTER_AND_BACNET.md](IMPLEMENTATION_PLAN_FILTER_AND_BACNET.md) Stage 1/2 |
 | REST API + WebSocket | ✅ 30+ routes (see §3), bearer + SCRAM auth, rate limit, WS push. Since S-31 every HTTP write route is behind the auth layer and since S-32 the editor endpoints (`/live`, `/api/rows`, `/live/sedonaState`) are too (bearer header or session cookie, plus an Origin check). `/roxwarp` on the REST port has no auth and is mounted only with `--cluster-insecure` (S-36) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 1, [DRIVER_REST_API.md](DRIVER_REST_API.md) |
-| Security hardening | 🟡 Partial. Open: the packaged unit binds `0.0.0.0` with no auth (the test device turns it on with a drop-in since S-38); `/roxwarp` outside `check_auth` when `--cluster-insecure` is given (§3, S-36); the HTTP server does not drain its open connections at shutdown (SIGTERM itself stops the loop and runs the shutdown steps since S-43) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 5.7, §Phase 6.5 |
+| Security hardening | 🟡 Partial. Open: the packaged unit binds `0.0.0.0` with no auth (the test device turns it on with a drop-in since S-38); `/roxwarp` outside `check_auth` when `--cluster-insecure` is given (§3, S-36); at shutdown a WebSocket is cut without a close, and the TLS listener does not let a request in flight finish (the plain REST port does since S-144; SIGTERM stops the loop and runs the shutdown steps since S-43) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 5.7, §Phase 6.5 |
 | Visual DDC editor | 🟡 14.0A REST complete. 14.0B–F were superseded by 14.0G (native backend for the external Vue editor): about 75%, G-6 open, G-7/G-8 partial | [IMPLEMENTATION_PLAN_NATIVE_EDITOR_BACKEND.md](IMPLEMENTATION_PLAN_NATIVE_EDITOR_BACKEND.md) |
-| Driver Framework v2 (Phase 12) | ✅ All sub-phases complete (12.0A–G + 12.0D.WS). Caveats: MQTT never reconnects; BACnet COV subscriptions never start in production; REST-created drivers get no poll tick; Modbus is not loadable | [IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md](IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md) |
+| Driver Framework v2 (Phase 12) | ✅ All sub-phases complete (12.0A–G + 12.0D.WS). Caveats: BACnet COV subscriptions never start in production; REST-created drivers get no poll tick; Modbus is not loadable; MQTT has no TLS (it reconnects since S-51, 2.10.0) | [IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md](IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md) |
 | Clustering — roxWarp (Phase 9) | 🟡 9.0a + 9.0b + 9.0c shipped; 9.0d SkySpark Fantom pod open. The typed binary-Trio format exists in code but is not what goes over the wire | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 9, [research/16](../research/16_ROXWARP_PROTOCOL.md) |
 | Dynamic Slots (Phase 13) | ✅ All 7 sub-phases complete — `DynSlotStore`, REST `/api/tags/{id}`, ROX `readTags`/`setTags`/`deleteTag`, SOX `readComp` extension, filter engine integration, atomic persistence | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 13 |
 | Field sensor validation | 🟡 The field device has live HVAC channels; one table-converted reading looks implausible and is under investigation | — |
@@ -221,7 +221,7 @@ Router: `router_with_auth` in `crates/sandstar-server/src/rest/mod.rs`, plus rou
 | `POST /api/drivers`, `DELETE /api/drivers/{id}`, `POST /api/drivers/{id}/open\|close\|ping\|message\|write`, `POST /api/syncCur` | **yes** | Driver lifecycle ([DRIVER_REST_API.md](DRIVER_REST_API.md)) |
 | `GET /api/sox/tree`, `/api/sox/comp/{id}`, `/api/sox/palette`, `/api/sox/names` | **yes** (S-33, `check_upgrade_auth`) | SOX component tree (with `--sox`). Bearer or `sandstar_session` cookie, plus Origin check |
 | `POST/DELETE/PUT /api/sox/comp*`, `/api/sox/link` | **yes** (S-31) | SOX component edits (with `--sox`) |
-| `GET /api/rows`, `GET /live`, `GET /live/sedonaState` | **yes** (S-32, `check_upgrade_auth`) | Editor endpoints (with `--sox`). Accept `Authorization: Bearer` or the `sandstar_session` cookie from `POST /api/auth`; with auth on a browser `Origin` must be the same host or in `--ws-allowed-origins` (else 403). The editor does not log in yet (S-32b), so it cannot connect while auth is on |
+| `GET /api/rows`, `GET /live`, `GET /live/sedonaState` | **yes** (S-32, `check_upgrade_auth`) | Editor endpoints (with `--sox`). Accept `Authorization: Bearer` or the `sandstar_session` cookie from `POST /api/auth`; with auth on a browser `Origin` must be the same host or in `--ws-allowed-origins` (else 403). The editor logs in since S-32b and connects with auth on (seen on the device, last on 2026-12-24) |
 | `GET /file/*` | **yes** (S-33, `check_upgrade_auth`) | File download (with `--sox`); the editor fetches kit files same-origin with the session cookie |
 | `/library/`, `GET /tags` | no | Editor library stubs (with `--sox`) |
 | `PUT /file/*` | **yes** (S-31; `check_write_auth` since S-37) | File upload (with `--sox`). Bearer, or the session cookie with a required `Origin` that matches the `Host` or `--ws-allowed-origins` (missing or foreign `Origin`: 403); the editor uploads kits with its cookie. The other write routes stay bearer-only |
@@ -265,9 +265,9 @@ Host addresses, SSH details and site names are deliberately not written in this 
 | Item | State |
 |---|---|
 | Field devices | One BeagleBone (Debian 9, kernel 4.9, armv7). Older device labels in this repo's history refer to the same unit. |
-| Installed build | `2.9.0+1beb2b1` (2026-11-24) |
-| Service | `sandstar-engine.service`: `--http-bind 0.0.0.0 --sox --cluster`, no auth configured. The C service no longer exists. |
-| Drivers | A site-local systemd drop-in enables a BACnet driver; it logs a steady stream of `comm fault` warnings that are not yet explained. No MQTT driver is confirmed. |
+| Installed build | `2.30.0+718701f` (2026-12-24); the header of this document carries the current value |
+| Service | `sandstar-engine.service`: `--http-bind 0.0.0.0 --sox --cluster`. The packaged unit has no auth; this device turns it on with a site-local drop-in (`auth.conf`, since S-38) and has a second one, `file-root.conf`. The C service no longer exists. |
+| Drivers | None configured: local I/O and the control loop only. The BACnet drop-in that was on the device earlier is no longer there (read 2026-12-24: the only drop-ins are `auth.conf` and `file-root.conf`, and the log has no BACnet lines). No MQTT driver. |
 | Logs | `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD`, newest 14 kept. The systemd journal is volatile and holds well under an hour. |
 | Watchdogs | The GPIO60 external watchdog sometimes cannot be opened at start; since S-8 the export is logged and retried. Root cause open. |
 
@@ -295,7 +295,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
   3. `cargo test --workspace --no-fail-fast`
   4. `cargo check -p sandstar-server --no-default-features --features linux-hal,svm`
   5. `docs` reminder (not a gate): lists documents from `tools/docs-map.tsv` whose code paths changed on the branch while the document did not (rule: `.claude/rules/workflow.md` "Doküman disiplini").
-- **Tests:** 3590 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
+- **Tests:** 3604 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
 - **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
@@ -321,12 +321,12 @@ Rewritten 2026-11-18. Ranked by risk first, then value.
 
 ### 🔴 Security and robustness (field device affected)
 1. **Auth in the field configuration.** The packaged unit binds `0.0.0.0` with no auth; each device needs the auth drop-in (DEPLOYMENT_CHECKLIST §7a; on the test device since S-38). With `--cluster-insecure`, `/roxwarp` bypasses auth (§3, S-36). HTTP write routes are behind it since S-31, the editor endpoints since S-32, and the editor logs in since S-32b.
-2. **Panic paths on network input.** Release builds abort on panic; known cases include a short BACnet BVLL frame and some lock-poison `unwrap`s on REST paths.
-3. **Graceful shutdown of the HTTP server.** SIGTERM is handled (S-43): it stops the event loop and runs the shutdown steps, with the last save of the SOX files (S-133). Still open: `rest/http1.rs` stops serving without draining its open connections (`with_graceful_shutdown` is not wired), so a request in flight at shutdown is cut.
-4. **Numeric output guards.** Not every value leaving the process is checked with `is_finite` (engine outputs, roxWarp feed).
+2. **Panic paths on network input.** Release builds abort on panic. The cases known in 2026-11 were fixed in 2.10.0: malformed BACnet, MQTT and Modbus input is rejected (S-24), poisoned locks are recovered (S-16 to S-19), numbers that do not fit their field are refused on `/live`, RoWS and the SOX REST API. No open case is on record; the rule for new parsers and handlers is `.claude/rules/panic-safety.md`.
+3. **Graceful shutdown of the HTTP server.** SIGTERM is handled (S-43): it stops the event loop and runs the shutdown steps, with the last save of the SOX files (S-133). Since S-144 the plain REST port stops accepting at shutdown and a request in flight still sends its response (`rest/http1.rs`, waited for at most 2 s). A request that needs the engine by then is answered with an error (500, `engine stopped`) and was not carried out. Still open: a WebSocket (`/live`, `/api/ws`, `/api/rows`) is cut without a close frame, and the TLS listener (`axum_server`) is not stopped this way.
+4. **Numeric output guards.** Done for the paths known so far: NaN and infinities are refused on writes and before the HAL (S-25), fault the channel on reads (S-27), are refused in driver reads and writes (S-28), are not replicated by roxWarp (S-14) and are not sent from a SOX slot into a channel (S-131). A new output path needs the same check (`.claude/rules/numeric-output.md`).
 
 ### 🟡 Correctness gaps in shipped features
-5. **MQTT reconnect.** The event loop exits on the first error and the driver status stays `Ok`.
+5. **MQTT.** Reconnect is fixed (S-51, 2.10.0): the driver reconnects with a backoff of 1 s doubling to 60 s, subscribes again, and is `Down` meanwhile. Still open: no TLS (a config with `tls: true` is refused), and the driver has not run in the field.
 6. **BACnet COV in production.** `add_watch` has no production caller, so COV subscriptions never start; values arrive by the 5 s poll.
 7. **REST-created drivers** get no poll tick and are lost on restart.
 8. **Zinc request bodies.** Every POST handler takes JSON; `/api/formats` says so since S-95 (`text/zinc`: `receive` false, `send` true).
@@ -336,7 +336,7 @@ Rewritten 2026-11-18. Ranked by risk first, then value.
 10. **14.0G remainder:** G-6 `.sab` → `.sax` endpoint, G-7 packaging and auth, G-8 tests and guide.
 11. **roxWarp 9.0d** (Fantom pod) and putting the typed binary-Trio format on the wire, if a non-Rust peer is planned.
 12. **Haystack ops not implemented:** `watchList`, `hisWrite`, `commit`, `root`, `xeto`.
-13. **Field validation:** 24-48 h soak test; vendor BACnet device; resolve the BACnet `comm fault` stream and the implausible table-converted reading.
+13. **Field validation:** 24-48 h soak test; vendor BACnet device; the implausible table-converted reading. (The BACnet `comm fault` stream came from a simulator drop-in whose device was absent; the drop-in was removed on 2026-11-24.)
 14. **Housekeeping:** `clippy --all-targets`. (Version, `CHANGELOG.md` and README were aligned in 2.10.0, S-53.)
 
 ---
@@ -391,6 +391,7 @@ One-week sprint 2026-04-10 → 2026-04-17:
 | 2026-12-18 | 2.28.0 | A slot's value goes out in the form of the slot's type, `set` reads its value by that type, and a value that is not a finite number is not sent to a channel (S-131); the component and tag files are written off the lock and the runtime thread, and a client's save is answered when its write has ended, within 30 s (S-132); what changed since the last save is written when the server stops (R-85, S-133). |
 | 2026-12-23 | 2.29.0 | The SOX and roxWarp listeners can bind to a set address, `--sox-bind` and `--cluster-bind` (S-135); a saved component file that cannot be read is moved aside and never written over, and when it cannot be kept the component file is not saved for the rest of the run (R-86, S-136). |
 | 2026-12-24 | 2.30.0 | The saved component and tag files, their `.bak` copies and the `.unreadable` copy are flushed to the disk before they take their name, and the directory after it, so a power cut does not leave an empty or half-written file (R-88, S-138); the alert configuration and a file put over SOX flush their directory too (S-140); the save log lines carry `elapsed_ms` (S-141). |
+| 2026-12-25 | 2.31.0 | A request in flight when the service stops gets its response, and idle REST connections are closed at once; shutdown waits up to 2 s for the rest (S-144); a binary SOX client that watches a component is sent its config slots after an `invoke`, as after a `write` (R-16, S-145); no known advisory is left in the dependencies: `rumqttc` is built without TLS and `quick-xml` is 0.41 (R-72, S-146). |
 | 2026-12-17 | 2.26.0 | A SOX link carries a value only into a slot of the value's own type, and into a `byte` or `short` slot only inside its range; otherwise the target keeps its value and one warning is logged (R-83, S-127); `sox_components.json` is written in id order, so it no longer changes between saves without a change (S-126). |
 | 2026-12-16 | 2.25.0 | An action the server does not carry out (`restart`, `reboot`, `quit`, …) is refused on all three invoke paths instead of being answered as done (R-74, S-123); a JSON or REST write to a `byte` or `short` slot outside its range is refused (R-83, S-124). |
 | 2026-12-09 | 2.20.0 | The plain REST port serves HTTP/1.1 only and the advised crates are updated; a PWM duty outside the hardware range is refused; caller mistakes get 4xx and a negative write duration is refused; a write that does not reach the output is logged (S-98, S-99, S-100, S-101) |

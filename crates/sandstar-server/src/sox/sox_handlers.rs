@@ -6198,6 +6198,10 @@ impl ManifestDb {
         use quick_xml::Reader;
 
         let mut reader = Reader::from_str(xml);
+        // Text is not read here; a `&` in it that starts no reference is
+        // skipped with the rest of the text, as before quick-xml 0.38.
+        // Refused, it would end the manifest and lose the types after it.
+        reader.config_mut().allow_dangling_amp = true;
         let mut count = 0;
 
         // Track current type being parsed
@@ -9778,6 +9782,23 @@ mod tests {
         // bool (no base, no slots)
         let slots = db.get_slots(0, 1).unwrap();
         assert_eq!(slots.len(), 0);
+    }
+
+    /// quick-xml 0.38 and later refuse a `&` in text that does not start a
+    /// reference unless told otherwise; 0.37 passed it as text. Stopping
+    /// there would lose every type after it (S-146).
+    #[test]
+    fn a_bare_ampersand_in_text_does_not_end_the_manifest() {
+        let xml = r#"<?xml version='1.0'?>
+<kitManifest name="sys" checksum="d3984c51" version="1.2.28"> R&D
+<type id="0" name="void" sizeof="0"/> a & b
+<type id="1" name="bool" sizeof="1"/> &
+<type id="2" name="byte" sizeof="1"/>
+</kitManifest>"#;
+
+        let mut db = ManifestDb::new();
+        assert_eq!(db.parse_kit_manifest(xml, 0), 3);
+        assert!(db.get_slots(0, 2).is_some());
     }
 
     #[test]
