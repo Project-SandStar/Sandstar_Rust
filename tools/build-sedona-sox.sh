@@ -8,9 +8,12 @@
 # Output: Compiled kits, manifests, scode → SedonaRepo/<datetime>/
 #
 # Usage:
-#   ./tools/build-sedona-sox.sh [--clean]
+#   ./tools/build-sedona-sox.sh [--clean] [--listen=ADDR]
 #
-#   --clean   Remove Docker image and rebuild from scratch
+#   --clean         Remove Docker image and rebuild from scratch
+#   --listen=ADDR   Listen address written into a minimal svm.properties.
+#                   Only needed when the EacIo tree has no svm.properties;
+#                   the build stops and asks for it in that case.
 #
 
 set -euo pipefail
@@ -35,12 +38,20 @@ CONTAINER_NAME="sedona-sox-build-$$"
 # Parse args
 ###############################################################################
 CLEAN=0
+LISTEN=""
 for arg in "$@"; do
     case "$arg" in
         --clean) CLEAN=1 ;;
+        --listen=*) LISTEN="${arg#--listen=}" ;;
         *) echo "Unknown arg: $arg"; exit 1 ;;
     esac
 done
+
+# The value ends up in a properties file: accept an address or host name only.
+if [ -n "$LISTEN" ] && ! [[ "$LISTEN" =~ ^[A-Za-z0-9.:-]+$ ]]; then
+    echo "Invalid --listen value (expected an address or host name)"
+    exit 1
+fi
 
 ###############################################################################
 # Colors
@@ -141,12 +152,17 @@ if [ -f "$SVM_PROPS" ]; then
     echo "  sedona=$(grep '^sedona=' "$SVM_PROPS" | cut -d= -f2)"
     echo "  haystack=$(grep '^haystack=' "$SVM_PROPS" | cut -d= -f2)"
 else
+    if [ -z "${SVM_LISTEN:-}" ]; then
+        echo "[1/5] ERROR: svm.properties not found and no listen address given." >&2
+        echo "      Run the build again with --listen=<address>." >&2
+        exit 1
+    fi
     echo "[1/5] WARNING: svm.properties not found, creating minimal config"
     cat > "$SVM_PROPS" <<EOF
 engine=false
 sedona=true
 haystack=true
-listen=0.0.0.0
+listen=${SVM_LISTEN}
 port=8085
 level=DEBUG
 filter=ALL
@@ -391,6 +407,7 @@ log "  OUTPUT_DIR (Docker mount): $OUTPUT_DIR_WIN"
 # MSYS_NO_PATHCONV prevents Git Bash from mangling the container paths
 MSYS_NO_PATHCONV=1 docker run --rm \
     --name "$CONTAINER_NAME" \
+    -e SVM_LISTEN="$LISTEN" \
     -v "$WORK_DIR_WIN:/sedona" \
     -v "$OUTPUT_DIR_WIN:/output" \
     "$DOCKER_IMAGE:$DOCKER_TAG"
@@ -426,13 +443,13 @@ fi
 echo ""
 log "To test SOX communication:"
 log "  1. Deploy kits.scode to device:"
-log "     scp $OUTPUT_DIR/app/kits.scode eacio@172.28.211.135:/home/eacio/sandstar/data/"
+log "     scp $OUTPUT_DIR/app/kits.scode <user>@<device-ip>:/home/eacio/sandstar/data/"
 log ""
 log "  2. Deploy patched svm.properties:"
-log "     scp $OUTPUT_DIR/config/svm.properties eacio@172.28.211.135:/home/eacio/sandstar/data/"
+log "     scp $OUTPUT_DIR/config/svm.properties <user>@<device-ip>:/home/eacio/sandstar/data/"
 log ""
 log "  3. Restart sandstar on device:"
-log "     ssh -p 1919 eacio@172.28.211.135 'sudo systemctl restart sandstar'"
+log "     ssh -p <ssh-port> <user>@<device-ip> 'sudo systemctl restart sandstar'"
 log ""
 log "  4. Test SOX connection (port 1876):"
 log "     # From Java client:"
