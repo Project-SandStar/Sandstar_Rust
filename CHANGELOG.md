@@ -9,6 +9,10 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **A write level the output cannot take any more no longer blocks the other levels of its channel** (R-77, S-151). A level of the priority array could hold a value that had become unwritable: a reload changed the range or the conversion of a PWM output under it. Once that level became the effective one, every release and every write on the channel was refused (`write refused: output unchanged`), so the level above it could never be released, and after a timed write expired the array named a value the output never got. Such a level is now dropped when it would become the effective one (on a release, on an expiry, or when a level below it is written), with the WARN `priority level dropped: the output cannot take its value; the other levels of the channel stay` (channel, level, writer, value, reason); the next level is written, or with none left the output keeps its last hardware value. A reload drops nothing: it logs each such level with `priority level holds a value the output cannot take any more` and counts them in its summary (`errors=`), so a typing error in `database.zinc` that the next reload corrects costs no level. No level is dropped either when the output takes none of the channel's known values (the configuration is what is wrong) or when the refusal is not about the value (invalid limits, a table that is not loaded); the request is refused as before. A value that is being written is still refused to its writer, unchanged. In practice this concerns PWM outputs; digital and triac outputs do not refuse a value for its range. A request that used to fail in this state now succeeds: `pointWrite` and the other writers get the effective level after the drop.
+- A channel removed by a reload is no longer kept in the engine's bookkeeping of refused and failed writes.
+
 ## [2.32.0] — 2026-12-25
 
 ### Changed
