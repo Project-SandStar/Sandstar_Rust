@@ -1,33 +1,33 @@
 #!/bin/bash
-# deploy-baha.sh - Deploy Rust Sandstar to Baha BeagleBone (211-135)
+# deploy-baha.sh - Deploy Rust Sandstar to site B BeagleBone (<device-id>)
 #
 # Usage:
-#   ./deploy-baha.sh                    # Direct mode to 172.28.211.135
-#   ./deploy-baha.sh 172.28.211.135     # Explicit IP (direct)
-#   ./deploy-baha.sh 10.1.10.229        # Explicit IP (e.g. internal NAT IP)
+#   ./deploy-baha.sh                    # Direct mode to <device-ip>
+#   ./deploy-baha.sh <device-ip>     # Explicit IP (direct)
+#   ./deploy-baha.sh <device-ip>        # Explicit IP (e.g. internal NAT IP)
 #
 # Modes:
 #   Direct mode:     No jump host, SSH/SCP directly to device
-#   Jump host mode:  Set SANDSTAR_JUMP_HOST=solidyne@172.28.109.221
+#   Jump host mode:  Set SANDSTAR_JUMP_HOST=<user>@<jump-host>
 #
 # Environment variables:
 #   SANDSTAR_SUDO_PASS  (required) - sudo password on device
 #   SANDSTAR_SSH_KEY     (optional) - SSH key path (default: ~/.ssh/id_ed25519)
 #   SANDSTAR_JUMP_HOST   (optional) - Jump host for proxied access
-#                                     e.g. solidyne@172.28.109.221
-#   SANDSTAR_SSH_PORT    (optional) - SSH port on device (default: 1919)
-#   SANDSTAR_USER        (optional) - SSH user on device (default: eacio)
+#                                     e.g. <user>@<jump-host>
+#   SANDSTAR_SSH_PORT    (optional) - SSH port on device (default: <ssh-port>)
+#   SANDSTAR_USER        (optional) - SSH user on device (default: <user>)
 #   SANDSTAR_API_PORT    (optional) - Sandstar HTTP port (default: 8085)
 #
-# Note: Both Todd and Baha share the same EacIo config. No device-specific
+# Note: Both site A and site B share the same EacIo config. No device-specific
 # config preparation is needed.
 
 set -euo pipefail
 
 # ---------- Configuration ----------
-DEVICE_IP="${1:-172.28.211.135}"
-SSH_PORT="${SANDSTAR_SSH_PORT:-1919}"
-SSH_USER="${SANDSTAR_USER:-eacio}"
+DEVICE_IP="${1:-<device-ip>}"
+SSH_PORT="${SANDSTAR_SSH_PORT:-<ssh-port>}"
+SSH_USER="${SANDSTAR_USER:-<user>}"
 SSH_KEY="${SANDSTAR_SSH_KEY:-$HOME/.ssh/id_ed25519}"
 JUMP_HOST="${SANDSTAR_JUMP_HOST:-}"
 API_PORT="${SANDSTAR_API_PORT:-8085}"
@@ -74,7 +74,7 @@ info() { echo "  $1"; }
 
 # ---------- Main deployment ----------
 echo "=========================================================="
-echo "  Sandstar Rust Deployment — Baha (211-135)"
+echo "  Sandstar Rust Deployment — site B (<device-id>)"
 echo "=========================================================="
 echo "  Target:     ${SSH_USER}@${DEVICE_IP}:${SSH_PORT}"
 echo "  Mode:       ${MODE}"
@@ -111,7 +111,7 @@ else
     if [ "$MODE" = "direct" ]; then
         echo ""
         echo "  Hint: If this device requires a jump host, set:"
-        echo "    export SANDSTAR_JUMP_HOST=solidyne@172.28.109.221"
+        echo "    export SANDSTAR_JUMP_HOST=<user>@<jump-host>"
         echo "  Then re-run this script."
         echo ""
         echo "  Or try from a machine on the same network."

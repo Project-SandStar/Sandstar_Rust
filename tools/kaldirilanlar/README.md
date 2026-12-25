@@ -16,3 +16,5 @@ Do not run them against a device as they are.
 Current tools: `tools/soak-monitor.sh` and `tools/health-monitor.sh` (both
 shipped in the package) and the deploy procedure in
 `docs/Progress/DEPLOYMENT_CHECKLIST.md`.
+
+Site data in these files (device and jump-host addresses, SSH port, login user, device ids, site names) was replaced by placeholders such as `<device-ip>` and `<ssh-port>` (R-24). The scripts were already out of use; with the placeholders they do not run as they are. The file names are unchanged.

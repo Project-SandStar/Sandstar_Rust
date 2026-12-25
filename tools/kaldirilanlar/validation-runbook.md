@@ -124,11 +124,11 @@ From your build machine (host with ARM cross-compiled binary):
 
 ```bash
 # Option A: Using the installSandstar.sh tool
-/home/parallels/code/ssCompile/tools/installSandstar.sh BahaHost2Device
+<repo>/tools/installSandstar.sh <connection-name>
 
 # Option B: Manual scp
 scp target/armv7-unknown-linux-gnueabihf/release/sandstar-engine-server \
-    eacio@172.28.211.135:/home/eacio/sandstar/bin/sandstar-engine-server
+    <user>@<device-ip>:/home/eacio/sandstar/bin/sandstar-engine-server
 ```
 
 On the BeagleBone, set permissions:
@@ -146,8 +146,8 @@ sudo cp /home/eacio/sandstar/etc/sandstar-rust-validate.service \
 
 # If the service file is not already on the device, scp it from your host:
 # scp etc/sandstar-rust-validate.service \
-#     eacio@172.28.211.135:/tmp/sandstar-rust-validate.service
-# ssh eacio@172.28.211.135 "echo <password> | sudo -S cp /tmp/sandstar-rust-validate.service /etc/systemd/system/"
+#     <user>@<device-ip>:/tmp/sandstar-rust-validate.service
+# ssh <user>@<device-ip> "echo <password> | sudo -S cp /tmp/sandstar-rust-validate.service /etc/systemd/system/"
 
 # Reload systemd
 sudo systemctl daemon-reload
@@ -201,7 +201,7 @@ Both should report `channels=138, tables=16`.
 For all tests below, the device IP is represented as `$DEVICE`. Set it once:
 
 ```bash
-DEVICE=172.28.211.135
+DEVICE=<device-ip>
 # Or, if running on the BeagleBone directly:
 DEVICE=localhost
 ```
@@ -307,7 +307,7 @@ print(f'Total: {len(polls)} polled channels')
 python3 - <<'PYEOF'
 import json, urllib.request, sys
 
-DEVICE = "172.28.211.135"
+DEVICE = "<device-ip>"
 CUR_TOLERANCE = 0.5  # engineering units
 
 c_data = json.loads(urllib.request.urlopen(f"http://{DEVICE}:8085/api/polls").read())
@@ -601,10 +601,10 @@ discrepancies.
 
 ```bash
 # Default: 2-second interval, run forever
-./tools/validate-engines.sh 172.28.211.135
+./tools/validate-engines.sh <device-ip>
 
 # Custom: 1-second interval, stop after 60 minutes
-./tools/validate-engines.sh 172.28.211.135 1 60
+./tools/validate-engines.sh <device-ip> 1 60
 
 # Local testing (on the BeagleBone itself)
 ./tools/validate-engines.sh localhost 2 0
@@ -667,7 +667,7 @@ To run a 24-hour validation and email results:
 
 ```bash
 # On a machine with network access to the BeagleBone
-nohup ./tools/validate-engines.sh 172.28.211.135 2 1440 > /dev/null 2>&1 &
+nohup ./tools/validate-engines.sh <device-ip> 2 1440 > /dev/null 2>&1 &
 echo "PID: $!"
 
 # The script writes to /tmp/sandstar_validate/validate_TIMESTAMP.log
@@ -693,7 +693,7 @@ tail -f /tmp/sandstar_validate/validate_*.log
 
 ```bash
 # Quick spot-check match rate
-./tools/validate-engines.sh 172.28.211.135 1 5
+./tools/validate-engines.sh <device-ip> 1 5
 # Run for 5 minutes, check final summary
 ```
 
