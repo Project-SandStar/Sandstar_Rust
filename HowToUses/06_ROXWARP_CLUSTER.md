@@ -58,8 +58,8 @@ sandstar-engine-server --sox --cluster --node-id sandstar-a-001 \
   "keyPath": "/etc/sandstar/certs/device.key",
   "caPath": "/etc/sandstar/certs/ca.pem",
   "peers": [
-    { "nodeId": "sandstar-b-002", "address": "192.168.1.4:7443", "enabled": true },
-    { "nodeId": "sandstar-c-003", "address": "192.168.1.5:7443", "enabled": true }
+    { "nodeId": "sandstar-b-002", "address": "192.0.2.12:7443", "enabled": true },
+    { "nodeId": "sandstar-c-003", "address": "192.0.2.13:7443", "enabled": true }
   ]
 }
 ```

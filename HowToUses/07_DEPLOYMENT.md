@@ -32,31 +32,34 @@ rtk cargo arm-deb --no-strip
 
 ## Deploy to BeagleBone
 
-### Todd Air Flow (192.168.1.3)
+The current runbook is [`docs/Progress/DEPLOYMENT_CHECKLIST.md`](../docs/Progress/DEPLOYMENT_CHECKLIST.md): pre-check, mandatory backup, install and verification. The commands below are the manual equivalent of its install step.
+
+Device addresses, SSH ports, users and passwords are not kept in this repository. They live in the machine-local connection files, which are git-ignored (see the checklist).
+
+### Manual install
 ```bash
 # Transfer
-scp -P 1919 -o StrictHostKeyChecking=no \
+scp -P <ssh-port> -o StrictHostKeyChecking=no \
   target/debian/sandstar_1.6.0-1_armhf.deb \
-  eacio@192.168.1.3:/home/eacio/
+  <user>@<device-ip>:/home/<user>/
 
 # Install (stops service, installs, restarts)
-ssh -p 1919 eacio@192.168.1.3 \
-  "echo 'PASSWORD' | sudo -S dpkg -i /home/eacio/sandstar_1.6.0-1_armhf.deb"
+ssh -p <ssh-port> <user>@<device-ip> \
+  "echo 'PASSWORD' | sudo -S dpkg -i /home/<user>/sandstar_1.6.0-1_armhf.deb"
 
 # Verify
-ssh -p 1919 eacio@192.168.1.3 \
+ssh -p <ssh-port> <user>@<device-ip> \
   "echo 'PASSWORD' | sudo -S systemctl status sandstar-engine.service"
 ```
 
 ### Using Deploy Script
 ```bash
-SANDSTAR_SUDO_PASS="PASSWORD" bash tools/installSandstarRust.sh 30-113
+bash tools/installSandstar.sh <connection-name>
 ```
+The script and the connection files are machine-local and not in git.
 
 ### Validate Deployment
-```bash
-bash tools/validate-engines.sh 192.168.1.3
-```
+Follow the verification step of the checklist (§7). The older `tools/validate-engines.sh` compared the Rust engine with the C engine, which is no longer on the device.
 
 ## Systemd Service
 
@@ -96,7 +99,4 @@ journalctl -u sandstar-engine -f
 
 ## BeagleBone Devices
 
-| Device | IP | Port | User |
-|--------|-----|------|------|
-| Todd Air Flow (30-113) | 192.168.1.3 | 1919 | eacio |
-| Baha (211-135) | 10.1.10.229 | 1919 | eacio (via jump host) |
+Device names, addresses, SSH ports and users are not kept in this repository. Use the machine-local connection files (see `docs/Progress/DEPLOYMENT_CHECKLIST.md`).
