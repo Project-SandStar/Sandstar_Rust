@@ -25,6 +25,7 @@ pub mod tags;
 pub mod trio;
 mod types;
 pub mod ws;
+pub mod ws_sessions;
 pub mod zinc_format;
 pub mod zinc_grid;
 

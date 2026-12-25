@@ -15,7 +15,8 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt};
+use axum::Extension;
+use futures_util::StreamExt;
 use serde_json::Value as JsonValue;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info};
@@ -25,6 +26,7 @@ use crate::sox::sox_ops::{apply_op, save_response, OpOutcome, SessionState, SoxO
 use crate::sox::{DynSlotStoreHandle, SharedComponentTree};
 
 use super::sox_api::slot_value_to_json;
+use super::ws_sessions::{self, Session, WsSessions};
 
 // ── State ──────────────────────────────────────────
 
@@ -40,19 +42,25 @@ const CLIENT_TIMEOUT_SECS: u64 = 120;
 
 // ── Upgrade handler ────────────────────────────────
 
-pub async fn rows_ws_handler(ws: WebSocketUpgrade, State(state): State<RowsState>) -> Response {
+pub async fn rows_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<RowsState>,
+    sessions: Option<Extension<WsSessions>>,
+) -> Response {
     let current = crate::metrics::metrics()
         .rows_active
         .load(Ordering::Relaxed);
     if current >= MAX_ROWS_CONNECTIONS {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many RoWS connections").into_response();
     }
-    ws.on_upgrade(|socket| handle_rows_session(socket, state))
+    // Counted from here, before the upgrade, until the session ends.
+    let session = Session::open(sessions);
+    ws.on_upgrade(|socket| handle_rows_session(socket, state, session))
 }
 
 // ── Session handler ────────────────────────────────
 
-async fn handle_rows_session(ws: WebSocket, state: RowsState) {
+async fn handle_rows_session(ws: WebSocket, state: RowsState, mut session: Session) {
     let metrics = crate::metrics::metrics();
     metrics.rows_active.fetch_add(1, Ordering::Relaxed);
     metrics.rows_total.fetch_add(1, Ordering::Relaxed);
@@ -76,6 +84,13 @@ async fn handle_rows_session(ws: WebSocket, state: RowsState) {
     cov_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
+        // The listener was told to stop (S-149). Looked at before every
+        // wait, so what was being worked on is answered and nothing more
+        // is read.
+        if session.is_stopped() {
+            ws_sessions::close_going_away(&mut session, &mut ws_tx, &mut ws_rx).await;
+            break;
+        }
         tokio::select! {
             msg = ws_rx.next() => {
                 match msg {
@@ -96,14 +111,14 @@ async fn handle_rows_session(ws: WebSocket, state: RowsState) {
                         let reply = reply.settled().await;
                         if let Some(reply_json) = reply {
                             metrics.rows_messages_out.fetch_add(1, Ordering::Relaxed);
-                            if ws_tx.send(Message::Text(reply_json.into())).await.is_err() {
+                            if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(reply_json.into())).await {
                                 break;
                             }
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
                         last_client_msg = Instant::now();
-                        if ws_tx.send(Message::Pong(data)).await.is_err() { break; }
+                        if !ws_sessions::send(&mut session, &mut ws_tx, Message::Pong(data)).await { break; }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => { last_client_msg = Instant::now(); }
@@ -134,13 +149,15 @@ async fn handle_rows_session(ws: WebSocket, state: RowsState) {
                 let mut disconnected = false;
                 for msg_json in messages {
                     metrics.rows_messages_out.fetch_add(1, Ordering::Relaxed);
-                    if ws_tx.send(Message::Text(msg_json.into())).await.is_err() {
+                    if !ws_sessions::send(&mut session, &mut ws_tx, Message::Text(msg_json.into())).await {
                         disconnected = true;
                         break;
                     }
                 }
                 if disconnected { break; }
             }
+            // Wakes the loop for the stop; the top of the loop acts on it.
+            () = session.stopped() => {}
         }
     }
 

@@ -32,6 +32,12 @@
 //! [`Stopping::ended`] waits for that, for a bounded time
 //! ([`DRAIN_WAIT`] at process shutdown).
 //!
+//! A connection that was upgraded (WebSocket) is no longer hyper's. Its
+//! session is told to stop through [`super::ws_sessions`]: the listener
+//! puts a `WsSessions` into the extensions of every request, the session
+//! closes with a close frame (1001), and [`Stopping::ended`] waits for the
+//! sessions in the same bounded time (S-149).
+//!
 //! hyper is asked to finish a connection only while none of its bytes are
 //! waiting for the socket ([`WriteWatch`]). `graceful_shutdown` on a
 //! connection whose last response is encoded but not yet written closes
@@ -42,8 +48,9 @@
 //! is still reading it.
 //!
 //! Not covered:
-//! - a connection that was upgraded (WebSocket) is no longer hyper's, is
-//!   not counted and is cut when the process exits;
+//! - a WebSocket session whose handler does not take the `WsSessions`
+//!   extension (`/roxwarp`) is not counted and is cut when the process
+//!   exits;
 //! - a handler that does not return, a client that does not read its
 //!   response, and a client that has sent part of the head of its first
 //!   request keep their connection open until the wait runs out;
@@ -61,12 +68,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::Router;
+use axum::{Extension, Router};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+
+use super::ws_sessions::{self, WsSessionsStop};
 
 /// How long a client may take to send the complete head of a request.
 ///
@@ -74,7 +83,8 @@ use tokio::sync::watch;
 /// builder is given a timer; without one there is no limit at all.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long process shutdown waits for the open connections to finish.
+/// How long process shutdown waits for the open connections to finish and
+/// for the WebSocket sessions to close.
 ///
 /// Shorter than the wait for the last SOX save (`sox::LAST_SAVE_WAIT`), with
 /// which it runs at the same time, so with `--sox` it adds nothing to the
@@ -105,17 +115,25 @@ pub async fn serve_with_header_timeout(
 #[derive(Debug)]
 pub struct Server {
     stop: watch::Sender<bool>,
+    ws: WsSessionsStop,
 }
 
 /// Start serving `app` on `listener` on a task of its own.
 pub fn spawn(listener: TcpListener, app: Router) -> Server {
     let (stop, stopped) = watch::channel(false);
+    // Every request carries the sessions' side, so a WebSocket handler can
+    // have its session told when this listener stops (S-149). The layer
+    // only adds a request extension; it goes on after the caller's own
+    // layers and changes nothing for a handler that does not take it.
+    let (ws, sessions) = ws_sessions::channel();
+    let app = app.layer(Extension(sessions));
     tokio::spawn(accept_loop(listener, app, HEADER_READ_TIMEOUT, stopped));
-    Server { stop }
+    Server { stop, ws }
 }
 
 impl Server {
-    /// Stop accepting connections and ask the open ones to finish.
+    /// Stop accepting connections, ask the open ones to finish and tell
+    /// the WebSocket sessions to close.
     ///
     /// Does not wait: [`Stopping::ended`] does.
     pub fn stop(self) -> Stopping {
@@ -123,9 +141,12 @@ impl Server {
         // that hyper still drives.
         let open = self.stop.receiver_count().saturating_sub(1);
         self.stop.send_replace(true);
+        let ws_open = self.ws.stop();
         Stopping {
             stop: self.stop,
             open,
+            ws: self.ws,
+            ws_open,
         }
     }
 }
@@ -136,19 +157,52 @@ pub struct Stopping {
     stop: watch::Sender<bool>,
     /// Connections open when the stop was asked for.
     open: usize,
+    ws: WsSessionsStop,
+    /// WebSocket sessions open when the stop was asked for.
+    ws_open: usize,
 }
 
 impl Stopping {
-    /// Wait until every connection is closed, at most `wait`, and log the
-    /// outcome. `false` if some were still open when the wait ran out.
+    /// Wait until every connection and every WebSocket session is closed,
+    /// at most `wait` for both together, and log the outcome of each.
+    /// `false` if some were still open when the wait ran out.
     pub async fn ended(self, wait: Duration) -> bool {
-        // `closed` resolves when the accept loop and every connection task
-        // have dropped their receiver.
         let started = Instant::now();
-        let ended = tokio::time::timeout(wait, self.stop.closed()).await.is_ok();
         // The time spent in this wait, not the time since `stop`: the
         // caller may have done other work in between.
-        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let waited_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let deadline = tokio::time::Instant::now() + wait;
+        // `closed` resolves when the accept loop and every connection task
+        // have dropped their receiver.
+        let ended = tokio::time::timeout_at(deadline, self.stop.closed())
+            .await
+            .is_ok();
+        let waited_ms = (ended, waited_ms());
+        // The sessions after the connections, against the same deadline: a
+        // connection that is still open can become a session, and a session
+        // is counted before its connection stops being one. Looked at the
+        // other way round, or at the same time, a session opened during
+        // the wait would be missed. The sessions close meanwhile.
+        let ws_ended = tokio::time::timeout_at(deadline, self.ws.all_closed())
+            .await
+            .is_ok();
+        let ws_waited_ms = started.elapsed().as_millis();
+        let ws_waited_ms = u64::try_from(ws_waited_ms).unwrap_or(u64::MAX);
+        if ws_ended {
+            tracing::info!(
+                open = self.ws_open,
+                waited_ms = ws_waited_ms,
+                "REST: WebSocket sessions closed at shutdown"
+            );
+        } else {
+            tracing::warn!(
+                open = self.ws_open,
+                still_open = self.ws.open_now(),
+                waited_ms = ws_waited_ms,
+                "REST: WebSocket sessions still open at shutdown; not waiting for them"
+            );
+        }
+        let (ended, waited_ms) = waited_ms;
         if ended {
             tracing::info!(
                 open = self.open,
@@ -163,7 +217,7 @@ impl Stopping {
                 "REST: connections still open at shutdown; not waiting for them"
             );
         }
-        ended
+        ended && ws_ended
     }
 }
 

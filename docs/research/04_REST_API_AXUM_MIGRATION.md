@@ -12,7 +12,7 @@
 > **Known inaccuracies in the text below** (section: current fact):
 > - *2.1 Cargo Dependencies*: axum 0.8 with `ws`, a reduced tokio feature set, no `notify`; `reqwest` is a dev-dependency only.
 > - *2.2 Complete Router Setup*: all routes are under `/api/`; each op is GET-only or POST-only.
-> - *2.3 Server Startup with Graceful Shutdown*, *Rust (Built-in to Axum + Tokio)*: graceful shutdown was not wired on 2026-11-18 (R-13). Since then: SIGTERM runs the shutdown steps (S-43), and the plain REST port lets a request in flight finish (S-144, `rest/http1.rs`; hyper's connection API, not `with_graceful_shutdown`). WebSockets and the TLS listener are still cut.
+> - *2.3 Server Startup with Graceful Shutdown*, *Rust (Built-in to Axum + Tokio)*: graceful shutdown was not wired on 2026-11-18 (R-13). Since then: SIGTERM runs the shutdown steps (S-43), and the plain REST port lets a request in flight finish (S-144, `rest/http1.rs`; hyper's connection API, not `with_graceful_shutdown`) and closes its WebSocket sessions with a close frame (S-149, `rest/ws_sessions.rs`). `/roxwarp` sessions and the TLS listener are still cut.
 > - *4.2 Rust State (Arc<AppState> + Fine-Grained Locks)*: there is no `AppState`. Handlers get `State<EngineHandle>`.
 > - *Rust (notify crate + tokio channel)*: no file watcher (see above).
 > - *6.2 POST Request Parsing*: bodies are `Json<T>`, not `ZincBody`.
