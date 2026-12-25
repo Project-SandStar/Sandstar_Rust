@@ -152,7 +152,7 @@ BACnet broadcasts only cross switches, not routers. If your BACnet devices are o
 ```json
 {
   "id": "bacnet-remote",
-  "bbmd": "192.168.2.1:47808",
+  "bbmd": "192.0.2.1:47808",
   "broadcast": "192.168.1.255",
   "port": 47808,
   "objects": [ ... ]

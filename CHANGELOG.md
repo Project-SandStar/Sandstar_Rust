@@ -431,7 +431,7 @@ Phase 14.0G: native editor backend, tagged `v2.9.0` (`03b4979`).
 - **Phase 9.0b** — mDNS peer discovery for roxWarp clusters via `mdns-sd`. Opt-in through `ClusterConfig.enable_mdns`; static peer list preserved.
 
 ### Changed
-- Deployed to production BeagleBone (new DHCP IP 192.168.1.4).
+- Deployed to production BeagleBone (new DHCP IP <device-ip>).
 - ROADMAP audit pass 2: reconciled every `<100%` research-doc row; research coverage ~72% → ~99.75%. Only Doc 04 retains `<100%` (Xeto/Commit/Root Haystack ops, deferred).
 
 ## [2.8.8] — 2026-04-17
