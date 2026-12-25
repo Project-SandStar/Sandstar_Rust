@@ -410,7 +410,7 @@ async fn run_sox_server(
 
                         if let Some(request) = SoxRequest::parse(&payload) {
                             // Log write/invoke at info level, everything else at debug
-                            if request.cmd as u8 == b'w' || request.cmd as u8 == b'k' {
+                            if sets_slot_values(request.cmd) {
                                 info!(
                                     session = session_id,
                                     cmd = request.cmd as u8,
@@ -515,13 +515,11 @@ async fn run_sox_server(
                                 }
                             }
 
-                            // After invoke ('k') or write ('w') on a non-channel component:
+                            // After an invoke or a write on a non-channel component:
                             // push a CONFIG COV event so the editor updates displayed values.
                             // This is needed for components like ConstFloat where "out" is a
                             // config slot — the editor's applyProps for 'c' reads config slots.
-                            if (request.cmd as u8 == b'k' || request.cmd as u8 == b'w')
-                                && request.payload.len() >= 2
-                            {
+                            if sets_slot_values(request.cmd) && request.payload.len() >= 2 {
                                 let target_comp =
                                     u16::from_be_bytes([request.payload[0], request.payload[1]]);
                                 if !tree.is_channel_comp(target_comp) {
@@ -1175,9 +1173,50 @@ fn dyn_save_ended(store: &DynSlotStoreHandle, result: Result<(), String>) {
     }
 }
 
+/// Whether a request can set a slot's value: a write, or an invoke.
+///
+/// An invoke arrives as `k` or as `i`, and the parser makes both
+/// [`SoxCmd::Invoke`]. After such a request the loop logs it at `info`
+/// and sends the config slots of a component that is not a channel to the
+/// clients that watch it. Both used to compare the command with `b'k'`,
+/// which no parsed request carries, so neither happened after an invoke
+/// (R-16).
+fn sets_slot_values(cmd: SoxCmd) -> bool {
+    matches!(cmd, SoxCmd::Write | SoxCmd::Invoke)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command of a request as the loop sees it: parsed from the wire.
+    fn parsed_cmd(byte: u8) -> SoxCmd {
+        SoxRequest::parse(&[byte, 1, 0, 9, 0])
+            .unwrap_or_else(|| panic!("{:?} is a request", byte as char))
+            .cmd
+    }
+
+    #[test]
+    fn an_invoke_sets_slot_values_whichever_letter_it_arrives_as() {
+        assert!(sets_slot_values(parsed_cmd(b'k')));
+        assert!(sets_slot_values(parsed_cmd(b'i')));
+    }
+
+    #[test]
+    fn a_write_sets_slot_values() {
+        assert!(sets_slot_values(parsed_cmd(b'w')));
+    }
+
+    #[test]
+    fn no_other_request_sets_slot_values() {
+        for byte in *b"vycrlsuadnofghzqbe" {
+            assert!(
+                !sets_slot_values(parsed_cmd(byte)),
+                "{:?} does not set a slot's value",
+                byte as char
+            );
+        }
+    }
 
     /// A path that cannot be written: its parent is a file.
     fn unwritable(dir: &tempfile::TempDir, name: &str) -> String {
