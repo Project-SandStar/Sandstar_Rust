@@ -2,7 +2,7 @@
 # installSandstarRust.sh - Deploy Rust sandstar to BeagleBone device
 #
 # Usage: ./installSandstarRust.sh [DEVICE]
-#   DEVICE defaults to "30-113" (Todd Air Flow)
+#   DEVICE defaults to "<connection-name>" (site A)
 #
 # Prerequisites:
 #   - ARM .deb built: cargo arm-build && cargo arm-deb --no-strip
@@ -11,7 +11,7 @@
 
 set -e
 
-DEVICE="${1:-30-113}"
+DEVICE="${1:-<connection-name>}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RUST_ROOT="$(dirname "$SCRIPT_DIR")"
 DEB_DIR="${RUST_ROOT}/target/debian"
@@ -49,7 +49,7 @@ if [ ! -f "$CONNECTION_FILE" ]; then
 fi
 
 # Extract IP and port from connection file
-IP=$(grep -oP 'eacio@\K[0-9.]+' "$CONNECTION_FILE" | head -1)
+IP=$(grep -oP '<user>@\K[0-9.]+' "$CONNECTION_FILE" | head -1)
 PORT=$(grep -oP '\-p\s+\K[0-9]+' "$CONNECTION_FILE" | head -1)
 PORT="${PORT:-22}"
 
@@ -57,18 +57,18 @@ if [ -z "$IP" ]; then
     echo "ERROR: Could not extract IP from $CONNECTION_FILE"
     exit 1
 fi
-echo "Target: eacio@${IP}:${PORT}"
+echo "Target: <user>@${IP}:${PORT}"
 
 # Step 3: Transfer .deb
 echo ""
 echo "[3/5] Transferring $DEB_FILENAME..."
-scp -P "$PORT" $SSH_OPTS "$LATEST_DEB" "eacio@${IP}:/home/eacio/"
+scp -P "$PORT" $SSH_OPTS "$LATEST_DEB" "<user>@${IP}:/home/eacio/"
 echo "Transfer complete"
 
 # Step 4: Install on device
 echo ""
 echo "[4/5] Installing on device..."
-ssh -p "$PORT" $SSH_OPTS "eacio@${IP}" "
+ssh -p "$PORT" $SSH_OPTS "<user>@${IP}" "
     echo '$SUDO_PASS' | sudo -S systemctl stop sandstar-engine.service 2>/dev/null || true;
     echo '$SUDO_PASS' | sudo -S systemctl stop sandstar.service 2>/dev/null || true;
     echo '$SUDO_PASS' | sudo -S dpkg -i /home/eacio/$DEB_FILENAME 2>&1;
@@ -81,7 +81,7 @@ echo "Installation complete"
 echo ""
 echo "[5/5] Verifying deployment..."
 sleep 3
-ssh -p "$PORT" $SSH_OPTS "eacio@${IP}" "
+ssh -p "$PORT" $SSH_OPTS "<user>@${IP}" "
     echo '=== Service Status ===';
     systemctl is-active sandstar-engine.service 2>&1;
     echo;
