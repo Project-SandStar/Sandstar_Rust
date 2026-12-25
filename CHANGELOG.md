@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.31.0] — 2026-12-25
+
 ### Security
 - **No known advisory is left in the dependencies** (S-146, R-72). `cargo audit` reported nothing only because nine advisories were on its ignore list; the list is now empty. `rumqttc` is built without its default TLS feature, which takes `rustls 0.22.4` and `rustls-webpki 0.102.8` (seven advisories) out of the binary: the MQTT driver refuses `tls: true` and never used them. `quick-xml` goes from 0.37.5 to 0.41.0 (two advisories). From 0.38 on it refuses a `&` in text that starts no reference; the two parsers that use it (kit manifests, `.sax` conversion) keep taking such text as they did. Both versions were run over the 64 XML and `.sax` files of the repository and gave the same elements and attributes. Four "unmaintained" notices remain (`bincode`, `chrono`, `pin-utils`, `rustls-pemfile`).
 
