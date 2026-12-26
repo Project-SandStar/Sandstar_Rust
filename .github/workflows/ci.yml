@@ -39,8 +39,25 @@ jobs:
       - name: Clippy lints
         run: cargo clippy --workspace -- -D warnings
 
+      # --no-fail-fast: without it cargo stops at the first failing test
+      # binary and the pass/fail count is incomplete.
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
+
+      # The device runs linux-hal,svm; the steps above use the default
+      # features (mock-hal, no svm). Same check as the `hal` gate in
+      # tools/gates.sh, with the tests on top.
+      - name: Clippy with the device features (linux-hal,svm)
+        run: >
+          cargo clippy -p sandstar-server
+          --no-default-features --features linux-hal,svm
+          -- -D warnings
+
+      - name: Run server tests with the device features (linux-hal,svm)
+        run: >
+          cargo test -p sandstar-server
+          --no-default-features --features linux-hal,svm
+          --no-fail-fast
 
   audit:
     # Warning mode (R-72, S-116): an advisory that is not in .cargo/audit.toml
@@ -86,8 +103,7 @@ jobs:
   build-arm:
     name: Build ARM
     runs-on: ubuntu-latest
-    needs: test
-    if: github.event_name == 'push'
+    # PROBE ONLY: runs on the pull request and does not wait for Test.
     steps:
       - uses: actions/checkout@v5
 
@@ -122,6 +138,6 @@ jobs:
           --target armv7-unknown-linux-gnueabihf
           --release
           --no-default-features
-          --features linux-hal
+          --features linux-hal,svm
           -p sandstar-server
           -p sandstar-cli
