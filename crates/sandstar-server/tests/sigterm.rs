@@ -3,7 +3,11 @@
 //! Starts the real server binary, sends SIGTERM, and checks the exit code,
 //! the shutdown log line and the cleanup of the PID file and IPC socket.
 //! Unix only: there is no SIGTERM on Windows.
-#![cfg(unix)]
+//!
+//! Not built with `linux-hal`: the server is started without `--config-dir`,
+//! which only the demo binary accepts. The `linux-hal` binary needs a
+//! configuration and the board's sysfs, neither of which a CI runner has.
+#![cfg(all(unix, not(feature = "linux-hal")))]
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
