@@ -92,8 +92,6 @@ const ROUTES: &[(&str, &str, Gate)] = &[
     ("GET", "/api/drivers", Public),
     ("GET", "/api/drivers/{id}/status", Public),
     ("GET", "/api/drivers/{id}/learn", Bearer),
-    ("POST", "/api/drivers", Bearer),
-    ("DELETE", "/api/drivers/{id}", Bearer),
     ("POST", "/api/drivers/{id}/open", Bearer),
     ("POST", "/api/drivers/{id}/close", Bearer),
     ("POST", "/api/drivers/{id}/ping", Bearer),

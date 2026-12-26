@@ -72,11 +72,6 @@ pub enum DriverCmd {
         driver: AnyDriver,
         reply: oneshot::Sender<Result<(), DriverError>>,
     },
-    /// Remove a driver by ID (calls close first).
-    Remove {
-        id: String,
-        reply: oneshot::Sender<bool>,
-    },
     /// Open (initialize) all registered drivers.
     OpenAll {
         reply: oneshot::Sender<Vec<(DriverId, Result<DriverMeta, DriverError>)>>,
@@ -218,20 +213,6 @@ impl DriverHandle {
             .map_err(|_| DriverError::Internal("actor response dropped".into()))?
     }
 
-    /// Remove a driver by ID.
-    pub async fn remove(&self, id: &str) -> Result<bool, DriverError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(DriverCmd::Remove {
-                id: id.to_string(),
-                reply,
-            })
-            .await
-            .map_err(|_| DriverError::Internal("actor channel closed".into()))?;
-        rx.await
-            .map_err(|_| DriverError::Internal("actor response dropped".into()))
-    }
-
     /// Open all registered drivers.
     pub async fn open_all(
         &self,
@@ -273,10 +254,9 @@ impl DriverHandle {
             .map_err(|_| DriverError::Internal("actor response dropped".into()))?
     }
 
-    /// Close a single registered driver by id WITHOUT removing it.
-    ///
-    /// Use [`DriverHandle::remove`] instead if you want to fully deregister
-    /// the driver (that variant also closes it first).
+    /// Close a single registered driver by id. It stays registered, so
+    /// [`DriverHandle::open_driver`] can bring it back; there is no command
+    /// that removes a driver (R-26).
     pub async fn close_driver(&self, id: &str) -> Result<(), DriverError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -585,17 +565,6 @@ impl DriverManagerInner {
         }
         self.drivers.insert(id, driver);
         Ok(())
-    }
-
-    async fn remove(&mut self, id: &str) -> bool {
-        if let Some(mut driver) = self.drivers.remove(id) {
-            driver.close().await;
-            self.poll_scheduler.remove_driver(id);
-            self.point_driver_map.retain(|_, did| did != id);
-            true
-        } else {
-            false
-        }
     }
 
     async fn open_all(&mut self) -> Vec<(DriverId, Result<DriverMeta, DriverError>)> {
@@ -941,10 +910,6 @@ pub fn spawn_driver_actor(buffer: usize) -> DriverHandle {
                     let result = inner.register(driver);
                     let _ = reply.send(result);
                 }
-                DriverCmd::Remove { id, reply } => {
-                    let removed = inner.remove(&id).await;
-                    let _ = reply.send(removed);
-                }
                 DriverCmd::OpenAll { reply } => {
                     let results = inner.open_all().await;
                     let _ = reply.send(results);
@@ -1175,22 +1140,6 @@ mod tests {
 
         let status = handle.get_driver_status("x").await.unwrap();
         assert_eq!(status, Some(DriverStatus::Down));
-    }
-
-    #[tokio::test]
-    async fn actor_remove() {
-        let handle = spawn_driver_actor(16);
-        handle.register(test_driver("rm")).await.unwrap();
-        handle.open_all().await.unwrap();
-
-        let removed = handle.remove("rm").await.unwrap();
-        assert!(removed);
-
-        let removed_again = handle.remove("rm").await.unwrap();
-        assert!(!removed_again);
-
-        let ids = handle.list_ids().await.unwrap();
-        assert!(ids.is_empty());
     }
 
     #[tokio::test]

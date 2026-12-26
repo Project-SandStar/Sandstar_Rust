@@ -139,12 +139,10 @@ Driver framework (Phase 12.0G — runtime driver lifecycle, auth-gated):
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/drivers` | GET | List registered drivers |
-| `/api/drivers` | POST | Create a driver from `{driver_type, config}` JSON |
-| `/api/drivers/{id}` | DELETE | Deregister + close a driver |
 | `/api/drivers/{id}/status` | GET | Driver + per-point status |
 | `/api/drivers/{id}/learn` | GET | Discover points |
 | `/api/drivers/{id}/open` | POST | Bring the driver up |
-| `/api/drivers/{id}/close` | POST | Shut down without removing |
+| `/api/drivers/{id}/close` | POST | Shut the driver down; `open` brings it back |
 | `/api/drivers/{id}/ping` | POST | Health check |
 | `/api/drivers/{id}/write` | POST | Batch write values |
 | `/api/drivers/{id}/message` | POST | Driver-specific custom message (12.0E `on_receive`) |
