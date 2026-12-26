@@ -298,7 +298,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
 - **Tests:** 3650 passed on Windows, 0 failed (Linux CI also runs the platform-gated tests). `test_sys_ticks` is flaky.
 - **Toolchain:** pinned to 1.99.1 (`rust-toolchain.toml`, CI); MSRV 1.82.
 - **Not clean yet:** `cargo clippy --all-targets` (lints in test code).
-- **CI:** fmt, clippy, tests, then an ARM build on push. The ARM build uses `linux-hal` without `svm` and produces no `.deb`.
+- **CI:** fmt, clippy and tests with the default features; then clippy and the server tests with the device features (`linux-hal,svm`); then an ARM build on push, also with `linux-hal,svm`. No `.deb` is produced. `tests/sigterm.rs` is not built with `linux-hal` (it starts the server without a configuration directory); it runs in the default-feature test step.
 - **Security audit (Phase 5.7 + 6.5):** the 10 issues found then were resolved. A later full review found new open items: no auth in the field configuration, write routes outside auth, panic paths on network input in release builds (`panic = "abort"`), and SIGTERM handling (handled since S-43; see §6).
 
 **Coverage highlights (hand-inspection, not formal tool):**
