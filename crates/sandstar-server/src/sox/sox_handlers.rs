@@ -206,6 +206,28 @@ pub const CONTROL_FOLDER_COMP_ID: u16 = 6;
 /// Base comp_id for channel-mapped components.
 pub const CHANNEL_COMP_BASE: u16 = 100;
 
+/// Why a component cannot be deleted ([`ComponentTree::delete_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteRefusal {
+    /// One of the system components (`id < FIRST_USER_COMP_ID`).
+    System,
+    /// A component that stands for an engine channel.
+    Channel,
+    /// A channel component sits somewhere below it.
+    HoldsChannel,
+}
+
+impl DeleteRefusal {
+    /// The reason as the client reads it.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::System => "cannot delete system components (id < 7)",
+            Self::Channel => "cannot delete a channel component",
+            Self::HoldsChannel => "cannot delete a component that holds a channel component",
+        }
+    }
+}
+
 /// The virtual component tree builder.
 pub struct ComponentTree {
     components: HashMap<u16, VirtualComponent>,
@@ -1516,6 +1538,33 @@ impl ComponentTree {
 
     pub fn is_channel_comp(&self, comp_id: u16) -> bool {
         comp_id >= CHANNEL_COMP_BASE && comp_id < self.channel_comp_end
+    }
+
+    /// Whether a delete request for `comp_id` has to be refused, and why.
+    /// Every delete path asks here before [`Self::remove_subtree`].
+    ///
+    /// A channel component is built from the engine's channel list and comes
+    /// back at the next start, but the links that went with it do not: they
+    /// are removed from the other end and the tree is saved without them.
+    /// So a channel component is not deleted, alone or as part of a subtree
+    /// (R-18). The range is the one of the start that built the tree: the
+    /// component of a channel that a reload removed stays in it, and is
+    /// refused too, until the next start. A component that does not exist
+    /// is not refused here; the caller reports it as not found.
+    pub fn delete_refusal(&self, comp_id: u16) -> Option<DeleteRefusal> {
+        if comp_id < FIRST_USER_COMP_ID {
+            return Some(DeleteRefusal::System);
+        }
+        if !self.components.contains_key(&comp_id) {
+            return None;
+        }
+        if self.is_channel_comp(comp_id) {
+            return Some(DeleteRefusal::Channel);
+        }
+        self.subtree_ids(comp_id)
+            .iter()
+            .any(|id| self.is_channel_comp(*id))
+            .then_some(DeleteRefusal::HoldsChannel)
     }
 
     /// Check if a comp_id was added by the editor (user-added, not from channel config).
@@ -8332,9 +8381,15 @@ fn handle_delete(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         None => return error_msg(req.cmd, req.req_id, "missing compId"),
     };
 
-    // Don't allow deleting the root app (comp 0) or service nodes
-    if comp_id < 7 {
-        return error_msg(req.cmd, req.req_id, "cannot delete system component");
+    // The root app, the service nodes and the channel components stay.
+    if let Some(refusal) = tree.delete_refusal(comp_id) {
+        tracing::info!(comp_id, reason = ?refusal, "SOX: delete refused");
+        let msg = match refusal {
+            // The text this path has always sent.
+            DeleteRefusal::System => "cannot delete system component",
+            other => other.message(),
+        };
+        return error_msg(req.cmd, req.req_id, msg);
     }
 
     if let Some(removed) = tree.remove_subtree(comp_id) {
@@ -19316,6 +19371,145 @@ mod tests {
         assert!(tree.get(301).unwrap().links.is_empty());
         assert!(tree.dirty);
         assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    /// A tree whose channel component (id 100) feeds 301 and has the user
+    /// component 310 below it. Nothing is waiting to be saved.
+    fn tree_with_a_channel_component() -> ComponentTree {
+        let mut tree = s55_tree();
+        tree.add(s55_comp(CHANNEL_COMP_BASE, 0, 3));
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 1;
+        tree.add(s55_comp(310, CHANNEL_COMP_BASE, 3));
+        tree.mark_user_added(310);
+        assert!(tree.add_link(CHANNEL_COMP_BASE, 1, 301, 1));
+        let _ = tree.take_dirty();
+        tree
+    }
+
+    /// What a refused delete has to leave behind.
+    fn assert_channel_component_untouched(tree: &mut ComponentTree) {
+        assert!(tree.get(CHANNEL_COMP_BASE).is_some(), "channel component");
+        assert!(tree.get(310).is_some(), "the component below it");
+        assert!(tree.is_user_added(310));
+        assert_eq!(tree.get(301).unwrap().links.len(), 1, "the link it feeds");
+        assert_eq!(tree.get(CHANNEL_COMP_BASE).unwrap().links.len(), 1);
+        assert!(!tree.take_dirty(), "nothing to save after a refused delete");
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+    }
+
+    #[test]
+    fn delete_refusal_names_each_reason() {
+        let mut tree = tree_with_a_channel_component();
+        // System ids are refused whether or not the component exists.
+        for id in 0..FIRST_USER_COMP_ID {
+            assert_eq!(tree.delete_refusal(id), Some(DeleteRefusal::System));
+        }
+        assert_eq!(
+            tree.delete_refusal(CHANNEL_COMP_BASE),
+            Some(DeleteRefusal::Channel)
+        );
+        // User components, one of them below the channel component.
+        assert_eq!(tree.delete_refusal(300), None);
+        assert_eq!(tree.delete_refusal(310), None);
+        // Missing ids are the caller's "not found", also inside the range.
+        assert_eq!(tree.delete_refusal(999), None);
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 2;
+        assert_eq!(tree.delete_refusal(CHANNEL_COMP_BASE + 1), None);
+
+        // A user component with a channel component below it.
+        tree.add(s55_comp(320, 0, 3));
+        tree.add(s55_comp(CHANNEL_COMP_BASE + 1, 320, 3));
+        assert_eq!(tree.delete_refusal(320), Some(DeleteRefusal::HoldsChannel));
+    }
+
+    /// The first id after the channel range is a user component.
+    #[test]
+    fn the_component_after_the_channel_range_can_be_deleted() {
+        let mut tree = tree_with_a_channel_component();
+        let first_user = tree.channel_comp_end;
+        tree.add(s55_comp(first_user, 0, 3));
+        assert_eq!(tree.delete_refusal(first_user), None);
+        assert!(tree.remove_subtree(first_user).is_some());
+    }
+
+    /// The UDP SOX delete leaves a channel component, its links and what
+    /// is below it where they are.
+    #[test]
+    fn sox_delete_refuses_a_channel_component() {
+        let mut tree = tree_with_a_channel_component();
+        let req = SoxRequest {
+            cmd: SoxCmd::Delete,
+            req_id: 1,
+            payload: CHANNEL_COMP_BASE.to_be_bytes().to_vec(),
+        };
+        let resp = handle_delete(&req, &mut tree);
+        assert_eq!(resp.cmd, b'!');
+        assert_channel_component_untouched(&mut tree);
+
+        // The component below it is the user's and still goes.
+        let req = SoxRequest {
+            cmd: SoxCmd::Delete,
+            req_id: 2,
+            payload: 310u16.to_be_bytes().to_vec(),
+        };
+        let resp = handle_delete(&req, &mut tree);
+        assert_ne!(resp.cmd, b'!');
+        assert!(tree.get(310).is_none());
+        assert!(tree.get(CHANNEL_COMP_BASE).is_some());
+    }
+
+    /// The tree as a start builds it from the engine's channels: every
+    /// channel component is refused, the first and the last too, and so is
+    /// the folder they hang under. The id after the range is the user's.
+    #[test]
+    fn no_component_of_a_tree_built_from_channels_can_be_deleted() {
+        let mut tree = ComponentTree::from_channels(&[
+            chan(2100, "In", 3.0),
+            chan(1113, "In", 1.0),
+            chan(1713, "Out", 2.0),
+        ]);
+        let end = tree.channel_comp_end;
+        assert_eq!(end, CHANNEL_COMP_BASE + 3);
+        let before = tree.len();
+        let _ = tree.take_dirty();
+
+        let delete = |tree: &mut ComponentTree, comp_id: u16| {
+            let req = SoxRequest {
+                cmd: SoxCmd::Delete,
+                req_id: 1,
+                payload: comp_id.to_be_bytes().to_vec(),
+            };
+            handle_delete(&req, tree).cmd
+        };
+        for comp_id in (CHANNEL_COMP_BASE..end).chain(0..FIRST_USER_COMP_ID) {
+            assert_eq!(delete(&mut tree, comp_id), b'!', "component {comp_id}");
+        }
+        assert_eq!(tree.len(), before);
+        assert!(!tree.take_dirty());
+
+        tree.add(s55_comp(end, CONTROL_FOLDER_COMP_ID, 3));
+        assert_ne!(delete(&mut tree, end), b'!');
+        assert_eq!(tree.len(), before);
+        assert!((CHANNEL_COMP_BASE..end).all(|id| tree.get(id).is_some()));
+    }
+
+    /// A system id keeps the answer this path has always given.
+    #[test]
+    fn sox_delete_still_refuses_a_system_component() {
+        let mut tree = tree_with_a_channel_component();
+        let req = SoxRequest {
+            cmd: SoxCmd::Delete,
+            req_id: 1,
+            payload: 0u16.to_be_bytes().to_vec(),
+        };
+        let resp = handle_delete(&req, &mut tree);
+        assert_eq!(resp.cmd, b'!');
+        let bytes = resp.to_bytes();
+        assert_eq!(
+            &bytes[2..bytes.len() - 1],
+            b"cannot delete system component"
+        );
+        assert_channel_component_untouched(&mut tree);
     }
 
     #[test]

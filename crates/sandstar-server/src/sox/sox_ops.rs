@@ -399,11 +399,13 @@ fn handle_add_comp(
 }
 
 fn handle_delete_comp(state: &SoxState, comp_id: u16) -> SoxResponse {
-    if comp_id < 7 {
-        return SoxResponse::error("FORBIDDEN", "cannot delete system components (id < 7)");
-    }
-
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
+
+    // System and channel components stay (R-18).
+    if let Some(refusal) = tree.delete_refusal(comp_id) {
+        tracing::info!(comp_id, reason = ?refusal, "SOX: delete refused");
+        return SoxResponse::error("FORBIDDEN", refusal.message());
+    }
 
     // The whole subtree goes, with its links (R-61).
     match tree.remove_subtree(comp_id) {
@@ -1338,6 +1340,83 @@ mod tests {
             "NOT_FOUND"
         );
         assert_eq!(state.tree.read().unwrap().len(), 3);
+    }
+
+    /// A channel component (id 100) that feeds compA, with a user
+    /// component below it. Nothing is waiting to be saved.
+    const CHANNEL: u16 = crate::sox::sox_handlers::CHANNEL_COMP_BASE;
+    const BELOW_CHANNEL: u16 = 150;
+
+    fn state_with_a_channel_component() -> SoxState {
+        let state = make_state();
+        {
+            let mut tree = state.tree.write().unwrap();
+            tree.add(comp(CHANNEL, ROOT, "ch_1113"));
+            tree.channel_comp_end = CHANNEL + 1;
+            tree.add(comp(BELOW_CHANNEL, CHANNEL, "below"));
+            tree.mark_user_added(BELOW_CHANNEL);
+            assert!(tree.add_link(CHANNEL, S_FLOAT as u8, A, S_FLOAT as u8));
+            let _ = tree.take_dirty();
+        }
+        state
+    }
+
+    #[test]
+    fn delete_comp_refuses_a_channel_component() {
+        let state = state_with_a_channel_component();
+        ok(apply(&state, set_tags(CHANNEL, json!({ "a": 1 }))));
+        ok(apply(&state, set_tags(BELOW_CHANNEL, json!({ "b": 2 }))));
+        let _ = state.tree.write().unwrap().take_dirty();
+        let resp = apply(&state, SoxOp::DeleteComp { comp_id: CHANNEL });
+        match &resp {
+            SoxResponse::Error { code, message } => {
+                assert_eq!(*code, "FORBIDDEN");
+                assert_eq!(message, "cannot delete a channel component");
+            }
+            _ => panic!("expected an error"),
+        }
+
+        // Its tags, and those of what is below it, are still there.
+        let tags = |id| ok(apply(&state, SoxOp::ReadTags { comp_id: id }))["tags"].clone();
+        assert!(tags(CHANNEL).as_object().unwrap().contains_key("a"));
+        assert!(tags(BELOW_CHANNEL).as_object().unwrap().contains_key("b"));
+
+        let mut tree = state.tree.write().unwrap();
+        assert!(tree.get(CHANNEL).is_some());
+        assert!(tree.get(BELOW_CHANNEL).is_some());
+        assert!(tree.is_user_added(BELOW_CHANNEL));
+        assert_eq!(tree.get(A).unwrap().links.len(), 1, "the link it feeds");
+        assert!(!tree.take_dirty(), "nothing to save after a refused delete");
+    }
+
+    /// What the user added below a channel component is still theirs to
+    /// delete, and so is the first id after the channel range.
+    #[test]
+    fn delete_comp_still_takes_user_components_next_to_a_channel() {
+        let state = state_with_a_channel_component();
+        ok(apply(
+            &state,
+            SoxOp::DeleteComp {
+                comp_id: BELOW_CHANNEL,
+            },
+        ));
+        let first_user = CHANNEL + 1;
+        state
+            .tree
+            .write()
+            .unwrap()
+            .add(comp(first_user, ROOT, "user1"));
+        ok(apply(
+            &state,
+            SoxOp::DeleteComp {
+                comp_id: first_user,
+            },
+        ));
+        let tree = state.tree.read().unwrap();
+        assert!(tree.get(BELOW_CHANNEL).is_none());
+        assert!(tree.get(first_user).is_none());
+        assert!(tree.get(CHANNEL).is_some());
+        assert_eq!(tree.get(A).unwrap().links.len(), 1);
     }
 
     #[test]

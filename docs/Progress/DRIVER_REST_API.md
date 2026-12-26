@@ -1,14 +1,14 @@
 # Driver REST API Guide
 
-> **Status (2026-11-18)**: verified against `master` `b48484b`. Routes, the public/protected split, body shapes, status codes (201/400/404/409/501/503) and the Prometheus metric names match the code. Corrections:
+> **Status (2026-11-18)**: verified against `master` `b48484b`. Routes, the public/protected split, body shapes, status codes (400/404/501/503; 201 and 409 belonged to the removed create route) and the Prometheus metric names match the code. Corrections:
 > - **Auth options:** `--auth-token` / `SANDSTAR_AUTH_TOKEN` (bearer) or SCRAM-SHA-256 via `--auth-user` / `--auth-pass` (`SANDSTAR_AUTH_USER` / `SANDSTAR_AUTH_PASS`). With neither configured, the auth gate lets every request through. The packaged service binds `0.0.0.0` with no auth, so on the field device the "auth-gated" routes below are open.
 > - Other write surfaces (`/api/sox/*`, `/live`, `/file/*`, `/api/tags*`, `/api/alerts/*`, `/api/cluster/query`) stay unauthenticated even when auth is configured.
-> - **REST-created drivers** (`POST /api/drivers`) get no poll tick task, so their values never reach engine channels, and they are lost on restart. Only drivers loaded from the environment at startup are polled.
+> - **No driver is created or removed over REST** (from 2.33.0, S-157). `POST /api/drivers` and `DELETE /api/drivers/{id}` were removed: a driver created that way got no poll tick task, so its values never reached engine channels, it was lost on restart, and its target address was not checked (R-26). Drivers come from the environment at startup only. `POST /api/drivers` now answers 405 and `DELETE /api/drivers/{id}` 404.
 > - Rate limiting is on by default (100 req/s, `--rate-limit` / `SANDSTAR_RATE_LIMIT`; 0 disables).
 > - The sample build info in §7 shows 2.8.10; current builds report `2.9.0` with the git hash.
 > - Device addresses in the examples were replaced with `<device-ip>` (2026-11-18).
 
-Sandstar v2.8.5+ exposes runtime driver management through a REST surface. You can **list, create, open, close, ping, delete, write, batch-read, and send custom messages** to any registered driver (BACnet, MQTT, LocalIoDriver, or future types) without restarting the service.
+Sandstar v2.8.5+ exposes runtime driver management through a REST surface. You can **list, open, close, ping, write, batch-read, and send custom messages** to any registered driver (BACnet, MQTT, LocalIoDriver, or future types) without restarting the service.
 
 This guide covers:
 
@@ -34,7 +34,7 @@ All endpoints below are mounted under the main HTTP listener (port **8085** by d
 | Endpoint type | Auth required? |
 |---|---|
 | `GET /api/drivers`, `GET /api/drivers/{id}/status` | **No** (public read) |
-| `GET /api/drivers/{id}/learn` and all `POST` and `DELETE` endpoints below | **Yes, when a bearer token or SCRAM auth is configured** (see below) |
+| `GET /api/drivers/{id}/learn` and all `POST` endpoints below | **Yes, when a bearer token or SCRAM auth is configured** (see below) |
 
 When the server is started without any auth configuration (dev mode), even the mutating endpoints are open. In production the `--auth-token <token>` flag (legacy) or a SCRAM store enables auth. Authenticated requests include one of:
 
@@ -48,7 +48,7 @@ Return codes for auth:
 
 ### What drivers are there?
 
-Every running Sandstar registers a `localIo` driver automatically (the engine-channel façade added in Phase 12.0F). BACnet and MQTT drivers appear when their respective env vars are set at startup (`SANDSTAR_BACNET_CONFIGS`, `SANDSTAR_MQTT_CONFIGS` — see [BACNET_SETUP.md](BACNET_SETUP.md) + [MQTT_SETUP.md](MQTT_SETUP.md)). Additional drivers can be created at runtime via `POST /api/drivers` (§3).
+Every running Sandstar registers a `localIo` driver automatically (the engine-channel façade added in Phase 12.0F). BACnet and MQTT drivers appear when their respective env vars are set at startup (`SANDSTAR_BACNET_CONFIGS`, `SANDSTAR_MQTT_CONFIGS` — see [BACNET_SETUP.md](BACNET_SETUP.md) + [MQTT_SETUP.md](MQTT_SETUP.md)). There is no way to add a driver at runtime: change the environment and restart the service.
 
 ---
 
@@ -119,29 +119,6 @@ curl -s -H "Authorization: Bearer $TOKEN" http://<device-ip>:8085/api/drivers/ba
 
 ## 3. Lifecycle endpoints (auth-gated)
 
-### `POST /api/drivers` — create a driver
-
-Body: `{"driver_type": "bacnet"|"mqtt", "config": { ... }}`. The `config` must match the corresponding driver's JSON schema (see [BACNET_SETUP.md §2](BACNET_SETUP.md) / [MQTT_SETUP.md §2](MQTT_SETUP.md)).
-
-The driver is registered but **not auto-opened**. Call `POST /api/drivers/{id}/open` to bring it up.
-
-```bash
-curl -s -X POST http://<device-ip>:8085/api/drivers \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{
-    "driver_type": "bacnet",
-    "config": {
-      "id": "bac-shop",
-      "broadcast": "192.168.1.255",
-      "port": 47808,
-      "objects": [{"point_id": 9001, "device_id": 77, "object_type": 0, "instance": 0}]
-    }
-  }'
-```
-
-Response: `{"ok": true, "id": "bac-shop"}` (HTTP 201) or `{"ok": false, "error": "..."}` (409 on duplicate id, 400 on bad config).
-
 ### `POST /api/drivers/{id}/open`
 
 Bring the driver up. For network drivers this runs their discovery/handshake (e.g. BACnet Who-Is, MQTT CONNECT). Returns driver meta:
@@ -166,7 +143,7 @@ Response:
 
 ### `POST /api/drivers/{id}/close`
 
-Shut the driver down without removing it from the registry. The driver keeps its config, so `open` can bring it back.
+Shut the driver down. It stays registered and keeps its config, so `open` can bring it back.
 
 ```bash
 curl -s -X POST http://<device-ip>:8085/api/drivers/bacnet-local/close \
@@ -182,16 +159,6 @@ Health-check the driver. Returns the same meta shape as `open`. `503 Service Una
 curl -s -X POST http://<device-ip>:8085/api/drivers/localIo/ping \
   -H "Authorization: Bearer $TOKEN"
 # {"ok": true, "id": "localIo", "model": "BeagleBone Black", ...}
-```
-
-### `DELETE /api/drivers/{id}`
-
-Close and deregister. The driver is gone until next startup or another `POST /api/drivers`.
-
-```bash
-curl -s -X DELETE http://<device-ip>:8085/api/drivers/bac-shop \
-  -H "Authorization: Bearer $TOKEN"
-# {"ok": true, "id": "bac-shop"}
 ```
 
 ---
@@ -358,11 +325,10 @@ The older `GET /api/metrics` endpoint continues to return the same counters in J
 
 | Status | Meaning |
 |---|---|
-| `200 OK` / `201 Created` | Success |
-| `400 Bad Request` | Malformed body, unknown `driver_type`, missing required field |
+| `200 OK` | Success |
+| `400 Bad Request` | Malformed body, missing required field |
 | `401 Unauthorized` | Auth required but missing/invalid `Authorization: Bearer ...` |
 | `404 Not Found` | Driver id doesn't exist |
-| `409 Conflict` | Duplicate driver id on `POST /api/drivers` |
 | `500 Internal Server Error` | Generic driver / actor error with message |
 | `501 Not Implemented` | `learn` or `on_receive` called on a driver that doesn't support it |
 | `503 Service Unavailable` | `ping` failed with a comm fault — remote isn't reachable |
@@ -372,24 +338,6 @@ Error responses are always `{"error": "<message>"}` with a human-readable reason
 ---
 
 ## 9. End-to-end recipes
-
-### Recreate a BACnet driver at runtime
-
-```bash
-# remove the current one
-curl -X DELETE http://<device-ip>:8085/api/drivers/bacnet-local \
-  -H "Authorization: Bearer $TOKEN"
-
-# create a new config
-curl -X POST http://<device-ip>:8085/api/drivers \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d @new-bacnet-config.json
-
-# bring it up
-curl -X POST http://<device-ip>:8085/api/drivers/bacnet-local/open \
-  -H "Authorization: Bearer $TOKEN"
-```
 
 ### Recover from "sim started after Sandstar" (common dev flow)
 
@@ -424,7 +372,6 @@ The write goes to `engine.write_channel(5000, Some(1.0), level=16, who="localIo:
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `POST /api/drivers/{id}/open` returns `Address already in use (os error 98)` | The driver is currently registered and its socket is bound. `open` tries to re-bind the same port. | `close` first, then `open`. See §9. |
-| `POST /api/drivers` returns `409 Conflict` | A driver with that id is already registered. | `DELETE` first, or pick a new id. |
 | `POST /api/drivers/{id}/message` always returns `501` | The driver doesn't implement `on_receive` for that message id. This is expected for all shipping drivers today — the infrastructure is there, opt-in per driver. | Wait for a driver to add support, or implement custom messages in your own out-of-tree driver. |
 | Long-pollInterval WS client misses value changes | The server doesn't have a `driver_handle` in its `WsState` (shouldn't happen in production; occurs in some test harnesses). | Check that `rest::mod.rs` passes `Some(driver_handle.clone())` to `WsState`. |
 | `POST /api/syncCur` returns empty `results` despite requesting valid points | The driver id doesn't match a registered driver — the actor silently skips unknown ids. | `GET /api/drivers` first to confirm the id, check spelling. |

@@ -16,9 +16,9 @@ we should see ~9 updates in 45 s instead of ~4 — a clear signal that
 the bridge is live.
 
 Usage:
-    py tools/ws_latency_test.py [host:port] [channel] [duration_s]
+    py tools/ws_latency_test.py <host:port> [channel] [duration_s]
 
-Defaults: 192.168.1.11:8085, channel 102, 45 seconds.
+host:port is required. Defaults: channel 102, 45 seconds.
 """
 
 import asyncio
@@ -100,7 +100,10 @@ async def run(host_port: str, channel: int, duration_s: float):
                   " channel is BACnet-backed.")
 
 def main():
-    host_port = sys.argv[1] if len(sys.argv) > 1 else "192.168.1.11:8085"
+    if len(sys.argv) < 2:
+        print("usage: ws_latency_test.py <host:port> [channel] [duration_s]", file=sys.stderr)
+        sys.exit(2)
+    host_port = sys.argv[1]
     channel = int(sys.argv[2]) if len(sys.argv) > 2 else 102
     duration = float(sys.argv[3]) if len(sys.argv) > 3 else 45.0
     asyncio.run(run(host_port, channel, duration))

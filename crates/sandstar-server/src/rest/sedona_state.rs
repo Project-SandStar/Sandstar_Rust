@@ -488,14 +488,14 @@ mod tests {
     fn snapshot_echoes_host_and_port() {
         let tree = test_tree();
         let q = SedonaStateQuery {
-            h: Some("192.168.1.4".into()),
+            h: Some("192.0.2.10".into()),
             p: Some(1876),
             u: None,
             pw: None,
             save_first: Some("true".into()),
         };
         let snap = build_snapshot(&tree, &q, Instant::now());
-        assert_eq!(snap["host"], "192.168.1.4");
+        assert_eq!(snap["host"], "192.0.2.10");
         assert_eq!(snap["port"], 1876);
         assert_eq!(snap["maxId"], 3);
         assert!(snap["timestamp"].as_u64().unwrap() > 0);

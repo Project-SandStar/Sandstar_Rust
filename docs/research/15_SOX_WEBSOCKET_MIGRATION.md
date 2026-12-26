@@ -902,7 +902,7 @@ points: Zinc:
 // Topology change
 type:cluster:join
 nodeId:sandstar-d-004
-address:"192.168.1.104:7443"
+address:"192.0.2.21:7443"
 certFingerprint:"SHA256:ab:cd:ef:..."
 ```
 
@@ -1051,7 +1051,7 @@ address = "192.168.1.102:7443"
 
 [[cluster.peers]]
 node_id = "sandstar-c-003"
-address = "192.168.1.103:7443"
+address = "192.0.2.22:7443"
 
 [cluster.replication]
 # Which channels to replicate to peers

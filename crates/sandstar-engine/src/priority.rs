@@ -180,6 +180,26 @@ impl PriorityArray {
         self.active_level = MAX_LEVELS - 1;
     }
 
+    /// Whether no level holds a value.
+    pub fn is_empty(&self) -> bool {
+        self.levels.iter().all(|l| l.value.is_none())
+    }
+
+    /// Put `entry` back at `level` (1-based) as it was, expiry included.
+    ///
+    /// `set_level` would start a timed write's clock again; this is for
+    /// undoing a write the output refused. A level outside 1..=17 is ignored.
+    pub(crate) fn restore_level(&mut self, level: u8, entry: WriteLevel) {
+        let Some(slot) = usize::from(level)
+            .checked_sub(1)
+            .and_then(|idx| self.levels.get_mut(idx))
+        else {
+            return;
+        };
+        *slot = entry;
+        self.recalculate_active();
+    }
+
     /// Clear all levels.
     pub fn clear(&mut self) {
         for level in &mut self.levels {

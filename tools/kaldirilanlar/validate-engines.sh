@@ -8,13 +8,13 @@
 #   ./validate-engines.sh [device_ip] [interval_secs] [duration_mins]
 #
 # Examples:
-#   ./validate-engines.sh 172.28.211.135           # default: 2s interval, run forever
-#   ./validate-engines.sh 172.28.211.135 1 60      # 1s interval, stop after 60 minutes
+#   ./validate-engines.sh <device-ip>           # default: 2s interval, run forever
+#   ./validate-engines.sh <device-ip> 1 60      # 1s interval, stop after 60 minutes
 #   ./validate-engines.sh localhost 5 0            # local test, 5s interval, run forever
 
 set -euo pipefail
 
-DEVICE="${1:-172.28.211.135}"
+DEVICE="${1:-<device-ip>}"
 C_PORT=8085
 RUST_PORT=8086
 INTERVAL="${2:-2}"

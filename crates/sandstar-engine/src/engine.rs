@@ -76,6 +76,17 @@ fn pwm_raw_range(limits: (Option<f64>, Option<f64>)) -> (f64, f64) {
     }
 }
 
+/// Whether `e` says the output cannot take this value, as opposed to not
+/// being writable at all (invalid limits, a missing table, an input channel).
+///
+/// A stored priority level that is refused like this is dropped (R-77).
+fn refuses_the_value(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::NonFiniteValue(_) | EngineError::OutputOutOfRange(..)
+    )
+}
+
 /// Key for I2C backoff state: (device, address).
 type I2cBackoffKey = (u32, u32);
 
@@ -856,14 +867,20 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             }
         }
 
-        // Lazy-init priority array. The previous state is kept so a write
+        // Lazy-init priority array. What this level held is kept so a write
         // the hardware path rejects is not left in the array as if applied.
-        let previous_array = {
+        // `None`: the channel had no array before this write.
+        let previous_level: Option<priority::WriteLevel> = {
             let ch = self
                 .channels
                 .get_mut(id)
                 .ok_or(EngineError::ChannelNotFound(id))?;
-            let previous = ch.priority_array.clone();
+            let previous = ch.priority_array.as_ref().and_then(|pa| {
+                usize::from(level)
+                    .checked_sub(1)
+                    .and_then(|idx| pa.levels().get(idx))
+                    .cloned()
+            });
             if ch.priority_array.is_none() {
                 ch.priority_array = Some(priority::PriorityArray::default());
             }
@@ -881,36 +898,230 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
                 .set_level(level, value, who, duration)
         };
 
-        // If we have an effective value, write to hardware
-        if let Some(effective_val) = write_result.effective_value {
-            let mut ev = EngineValue::default();
-            ev.set_cur(effective_val);
-            ev.flags = ValueFlags::CUR;
-            if let Err(e) = self.channel_write(id, &mut ev) {
-                // A value the conversion or the range check rejects never reached hardware, so
-                // it is rolled back out of the array. Other errors keep the
-                // old behaviour: e.g. WriteNotSupported on an Analog output
-                // still stores the level, which configs may rely on.
-                if matches!(
-                    e,
-                    EngineError::NonFiniteValue(_)
-                        | EngineError::ConversionFault(..)
-                        | EngineError::OutputOutOfRange(..)
-                ) {
-                    if let Some(ch) = self.channels.get_mut(id) {
-                        ch.priority_array = previous_array;
-                    }
-                }
-                return Err(e);
+        // Write the effective value to hardware. A level other than the one
+        // written here that the output cannot take is dropped on the way
+        // (R-77); the value written here is the caller's and its refusal goes
+        // back to the caller. With no effective value (all levels empty)
+        // nothing is written: a hardware output retains its last value, a
+        // virtual channel has none.
+        let written = value.map(|v| (level, v));
+        if let Err(e) = self.write_effective(id, written) {
+            // A value the conversion or the range check rejects never reached
+            // hardware, so this write is taken back out of the array. Other
+            // errors keep the old behaviour: e.g. WriteNotSupported on an
+            // Analog output still stores the level, which configs may rely
+            // on.
+            if matches!(
+                e,
+                EngineError::NonFiniteValue(_)
+                    | EngineError::ConversionFault(..)
+                    | EngineError::OutputOutOfRange(..)
+            ) {
+                self.undo_level_write(id, level, previous_level);
             }
-        }
-        // No effective value (all levels empty): nothing is written. A
-        // hardware output retains its last value; a virtual channel has none.
-        if write_result.effective_value.is_none() {
-            self.forget_unwritten_virtual(id);
+            return Err(e);
         }
 
-        Ok(write_result)
+        // Levels may have been dropped: report the array as it is now.
+        let (effective_value, effective_level) = self
+            .channels
+            .get(id)
+            .and_then(|ch| ch.priority_array.as_ref())
+            .map(|pa| pa.effective())
+            .unwrap_or((write_result.effective_value, write_result.effective_level));
+        Ok(priority::WriteResult {
+            effective_value,
+            effective_level,
+        })
+    }
+
+    /// Take a level write the output refused back out of the array.
+    ///
+    /// Only the level that was written goes back to what it held; levels
+    /// dropped while the write was tried stay dropped.
+    fn undo_level_write(
+        &mut self,
+        id: ChannelId,
+        level: u8,
+        previous: Option<priority::WriteLevel>,
+    ) {
+        let Some(ch) = self.channels.get_mut(id) else {
+            return;
+        };
+        let had_array = previous.is_some();
+        if let Some(pa) = ch.priority_array.as_mut() {
+            pa.restore_level(level, previous.unwrap_or_default());
+        }
+        // The array was created for this write only.
+        if !had_array && ch.priority_array.as_ref().is_some_and(|pa| pa.is_empty()) {
+            ch.priority_array = None;
+        }
+    }
+
+    /// Write the effective value of the priority array to the output,
+    /// dropping the levels the output cannot take (R-77).
+    ///
+    /// A level whose value the output refuses (`refuses_the_value`) used to
+    /// stay in the array: after a reload that changed the channel's range,
+    /// or under a level that was valid when it was written. Once it became
+    /// the effective one every write and every release on the channel
+    /// failed, and the array and the output disagreed. Such a level is
+    /// emptied, said once at warn, and the next one is tried.
+    ///
+    /// `written` is the level and value a caller is writing right now: that
+    /// level is not dropped, the caller gets the error and undoes its own
+    /// write.
+    ///
+    /// Nothing is dropped when
+    /// - the error is not about the value (invalid limits, a table that is
+    ///   not loaded, an input channel), or
+    /// - the output takes no value that is known for the channel
+    ///   (`output_takes_a_known_value`): then the configuration is what is
+    ///   wrong, not the level.
+    ///
+    /// No level could be written in either case, and the levels are wanted
+    /// back when the cause is fixed. The caller gets the error, as before.
+    fn write_effective(&mut self, id: ChannelId, written: Option<(u8, f64)>) -> Result<()> {
+        let keep = written.map(|(level, _)| level);
+        // Each pass returns or empties one level, so this ends after at most
+        // `MAX_LEVELS` drops.
+        loop {
+            let (effective, level) = self
+                .channels
+                .get(id)
+                .and_then(|ch| ch.priority_array.as_ref())
+                .map(|pa| pa.effective())
+                .unwrap_or((None, 0));
+            let Some(val) = effective else {
+                self.forget_unwritten_virtual(id);
+                return Ok(());
+            };
+            let mut ev = EngineValue::default();
+            ev.set_cur(val);
+            ev.flags = ValueFlags::CUR;
+            match self.channel_write(id, &mut ev) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if refuses_the_value(&e)
+                        && keep != Some(level)
+                        && self.output_takes_a_known_value(id, written.map(|(_, v)| v)) =>
+                {
+                    if !self.drop_unwritable_level(id, level, &e) {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Whether the output, as it is configured now, takes a value that is
+    /// known for the channel: the one being written, the one it was last
+    /// given, or one stored at a level.
+    ///
+    /// This tells a level that went stale from a configuration under which
+    /// the output takes none of the channel's values (a range outside what
+    /// the hardware takes, a typing error in `database.zinc`). It cannot
+    /// tell every wrong configuration: one that still takes some of the
+    /// values looks like a change of range.
+    fn output_takes_a_known_value(&self, id: ChannelId, writing: Option<f64>) -> bool {
+        let Some(ch) = self.channels.get(id) else {
+            return false;
+        };
+        let held = (!ch.value.flags.is_empty()).then_some(ch.value.cur);
+        let stored = ch
+            .priority_array
+            .iter()
+            .flat_map(|pa| pa.levels().iter().filter_map(|l| l.value));
+        writing
+            .into_iter()
+            .chain(held)
+            .chain(stored)
+            .any(|v| self.check_pwm_level_value(id, v).is_ok())
+    }
+
+    /// Empty one level the output cannot take and say so.
+    ///
+    /// Returns false when there was nothing at `level` to empty.
+    fn drop_unwritable_level(&mut self, id: ChannelId, level: u8, why: &EngineError) -> bool {
+        let Some(pa) = self
+            .channels
+            .get_mut(id)
+            .and_then(|ch| ch.priority_array.as_mut())
+        else {
+            return false;
+        };
+        let held = usize::from(level)
+            .checked_sub(1)
+            .and_then(|idx| pa.levels().get(idx))
+            .and_then(|l| l.value.map(|v| (v, l.who.clone())));
+        let Some((value, who)) = held else {
+            return false;
+        };
+        pa.set_level(level, None, "", 0.0);
+        warn!(
+            channel = id,
+            level,
+            who = %who,
+            value,
+            error = %why,
+            "priority level dropped: the output cannot take its value; the other levels of the channel stay"
+        );
+        true
+    }
+
+    /// Name the stored levels that the outputs cannot take any more (R-77).
+    ///
+    /// For after a reload: a channel's range or conversion may have changed
+    /// under the levels written before it. Every level is checked the way a
+    /// new write to it would be, and one that would be refused for its value
+    /// is logged at warn. Returns how many there are.
+    ///
+    /// Nothing is dropped and nothing is written here: a typing error in the
+    /// configuration must not cost the levels, which are right again when
+    /// the configuration is. A level named here is dropped when it would
+    /// become the effective one (`write_effective`).
+    pub fn report_unwritable_levels(&self) -> usize {
+        let mut found = 0usize;
+        for (&id, ch) in self.channels.iter() {
+            let Some(pa) = ch.priority_array.as_ref() else {
+                continue;
+            };
+            let effective = pa.effective().1;
+            for (level, entry) in (1u8..).zip(pa.levels().iter()) {
+                let Some(value) = entry.value else {
+                    continue;
+                };
+                match self.check_pwm_level_value(id, value) {
+                    Err(e) if refuses_the_value(&e) => {
+                        found = found.saturating_add(1);
+                        warn!(
+                            channel = id,
+                            level,
+                            who = %entry.who,
+                            value,
+                            effective = level == effective,
+                            error = %e,
+                            "priority level holds a value the output cannot take any more; it is dropped when it would become the effective one"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    /// Stop tracking refused and failed writes of channels that are gone.
+    ///
+    /// For after a reload that removed channels: their ids would otherwise
+    /// stay in the sets until the process ends.
+    pub fn forget_removed_channels(&mut self) {
+        let channels = &self.channels;
+        self.refused_writes.retain(|id| channels.contains(*id));
+        self.failed_hal_writes.retain(|id| channels.contains(*id));
+        let failed = &self.failed_hal_writes;
+        self.hal_write_retries.retain(|id, _| failed.contains(id));
     }
 
     /// Get the priority array for a channel (for API queries).
@@ -1043,36 +1254,27 @@ impl<H: HalRead + HalWrite + HalDiagnostics> Engine<H> {
             };
 
             if expired {
-                // Re-read effective value and write to hardware
-                let effective_val = {
-                    let ch = match self.channels.get(id) {
-                        Some(ch) => ch,
-                        None => continue,
-                    };
-                    ch.priority_array
-                        .as_ref()
-                        .map(|pa| pa.effective().0)
-                        .unwrap_or(None)
-                };
-
-                if let Some(val) = effective_val {
-                    let mut ev = EngineValue::default();
-                    ev.set_cur(val);
-                    ev.flags = ValueFlags::CUR;
-                    // Fires once per expiry, so warn does not flood. The
-                    // output keeps the expired value until the next write.
-                    if let Err(e) = self.channel_write(id, &mut ev) {
-                        warn!(
-                            channel = id,
-                            value = val,
-                            error = %e,
-                            "timed write expired but the next effective value could not be written"
-                        );
-                    }
-                } else {
-                    self.forget_unwritten_virtual(id);
+                // Write the value that is effective now. A level under the
+                // expired one that the output cannot take is dropped, so the
+                // array does not go on naming a value the output never got
+                // (R-77). If no level is left the output retains its last
+                // hardware value.
+                //
+                // Fires once per expiry, so warn does not flood. The output
+                // keeps the expired value until the next write.
+                if let Err(e) = self.write_effective(id, None) {
+                    let value = self
+                        .channels
+                        .get(id)
+                        .and_then(|ch| ch.priority_array.as_ref())
+                        .and_then(|pa| pa.effective().0);
+                    warn!(
+                        channel = id,
+                        value = ?value,
+                        error = %e,
+                        "timed write expired but the next effective value could not be written"
+                    );
                 }
-                // If no effective value (all expired), retain last hardware value.
             }
         }
     }
@@ -3861,6 +4063,339 @@ mod tests {
             engine.channel_write_level(7, 8, None, "test", 0.0).unwrap();
             assert_eq!(engine.hal.pwm_writes().len(), 1);
         }
+    }
+
+    // ── A stored level the output cannot take any more (R-77) ──
+
+    /// PWM channel 7 with levels written while every duty fitted, then a
+    /// scale that turns 2,000,000 into a duty above the hardware range
+    /// (as a reload can). Levels: 8 = 1000, 10 = 2,000,000 and those in
+    /// `more`.
+    fn pwm_engine_with_a_stale_level(more: &[(u8, f64)]) -> Engine<MockHal> {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        for (level, value) in [(8, 1000.0), (10, 2_000_000.0)].iter().chain(more) {
+            engine
+                .channel_write_level(7, *level, Some(*value), "test", 0.0)
+                .unwrap();
+        }
+        engine.channels.get_mut(7).unwrap().conv.scale = Some(0.000_001);
+        engine
+    }
+
+    fn level_value(engine: &Engine<MockHal>, id: ChannelId, level: usize) -> Option<f64> {
+        engine
+            .get_write_levels(id)
+            .unwrap()
+            .and_then(|pa| pa.levels()[level - 1].value)
+    }
+
+    fn last_duty(engine: &Engine<MockHal>) -> f64 {
+        engine.hal.pwm_writes().last().unwrap().duty
+    }
+
+    #[test]
+    fn a_level_can_be_released_over_one_the_output_cannot_take_any_more() {
+        let mut engine = pwm_engine_with_a_stale_level(&[(12, 500.0)]);
+
+        // Level 10 becomes the effective one and is refused. The release
+        // used to fail and level 8 stayed for good.
+        let result = engine.channel_write_level(7, 8, None, "test", 0.0).unwrap();
+
+        assert_eq!(level_value(&engine, 7, 8), None, "the release");
+        assert_eq!(level_value(&engine, 7, 10), None, "the stale level");
+        assert_eq!(level_value(&engine, 7, 12), Some(500.0));
+        assert_eq!(result.effective_value, Some(500.0));
+        assert_eq!(result.effective_level, 12);
+        // The array and the output name the same value: 500 / 0.000001.
+        assert!((last_duty(&engine) - 500_000_000.0).abs() < 1.0);
+        assert!(!engine.refused_writes.contains(&7));
+    }
+
+    #[test]
+    fn with_no_level_left_under_a_stale_one_the_output_keeps_its_last_duty() {
+        let mut engine = pwm_engine_with_a_stale_level(&[]);
+        let writes = engine.hal.pwm_writes().len();
+
+        let result = engine.channel_write_level(7, 8, None, "test", 0.0).unwrap();
+
+        assert_eq!(result.effective_value, None);
+        assert_eq!(result.effective_level, 0);
+        assert!(engine.get_write_levels(7).unwrap().unwrap().is_empty());
+        assert_eq!(engine.hal.pwm_writes().len(), writes, "nothing written");
+    }
+
+    #[test]
+    fn a_write_under_a_stale_effective_level_is_accepted_and_written() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine
+            .channel_write_level(7, 10, Some(2_000_000.0), "test", 0.0)
+            .unwrap();
+        engine.channels.get_mut(7).unwrap().conv.scale = Some(0.000_001);
+
+        // The writer of level 12 wrote a good value; level 10 is not its
+        // fault.
+        let result = engine
+            .channel_write_level(7, 12, Some(500.0), "test", 0.0)
+            .unwrap();
+
+        assert_eq!(level_value(&engine, 7, 10), None);
+        assert_eq!(result.effective_level, 12);
+        assert!((last_duty(&engine) - 500_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_value_the_output_refuses_is_still_the_writers_error_and_drops_nothing() {
+        let mut engine = pwm_engine_with_a_stale_level(&[]);
+        let writes = engine.hal.pwm_writes().len();
+
+        // Level 1 would be the effective one and does not fit either.
+        let err = engine
+            .channel_write_level(7, 1, Some(3_000_000.0), "test", 0.0)
+            .unwrap_err();
+
+        assert!(
+            matches!(err, EngineError::OutputOutOfRange(7, ..)),
+            "{err:?}"
+        );
+        assert_eq!(level_value(&engine, 7, 1), None);
+        assert_eq!(level_value(&engine, 7, 8), Some(1000.0));
+        assert_eq!(level_value(&engine, 7, 10), Some(2_000_000.0));
+        assert_eq!(engine.hal.pwm_writes().len(), writes);
+    }
+
+    #[test]
+    fn an_expired_level_over_a_stale_one_leaves_the_array_and_the_output_agreeing() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine
+            .channel_write_level(7, 8, Some(1000.0), "timed", 60.0)
+            .unwrap();
+        engine
+            .channel_write_level(7, 10, Some(2_000_000.0), "test", 0.0)
+            .unwrap();
+        engine
+            .channel_write_level(7, 12, Some(500.0), "test", 0.0)
+            .unwrap();
+        engine.channels.get_mut(7).unwrap().conv.scale = Some(0.000_001);
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        engine
+            .channels
+            .get_mut(7)
+            .unwrap()
+            .priority_array
+            .as_mut()
+            .unwrap()
+            .levels[7]
+            .expires_at = Some(past);
+
+        engine.expire_priority_timers();
+
+        // The array used to name level 10 as effective while the output
+        // kept the duty of the expired level.
+        let pa = engine.get_write_levels(7).unwrap().unwrap();
+        assert_eq!(pa.effective(), (Some(500.0), 12));
+        assert_eq!(level_value(&engine, 7, 10), None);
+        assert!((last_duty(&engine) - 500_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_scan_names_the_stale_levels_and_changes_nothing() {
+        let engine = pwm_engine_with_a_stale_level(&[(12, 500.0), (14, 9_000_000.0)]);
+        let writes = engine.hal.pwm_writes().len();
+
+        assert_eq!(engine.report_unwritable_levels(), 2);
+
+        for (level, value) in [(8, 1000.0), (10, 2_000_000.0), (12, 500.0), (14, 9e6)] {
+            assert_eq!(level_value(&engine, 7, level), Some(value), "level {level}");
+        }
+        assert_eq!(engine.hal.pwm_writes().len(), writes);
+    }
+
+    #[test]
+    fn the_scan_finds_nothing_among_levels_that_fit_and_on_other_outputs() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        engine.channels.add(virtual_channel(9, 5)).unwrap();
+        for (id, level, value) in [(7, 8, 1000.0), (5, 8, 1.0), (5, 17, 0.0), (9, 8, 1e308)] {
+            engine
+                .channel_write_level(id, level, Some(value), "test", 0.0)
+                .unwrap();
+        }
+
+        assert_eq!(engine.report_unwritable_levels(), 0);
+    }
+
+    #[test]
+    fn every_stale_level_on_the_way_down_is_dropped_in_one_release() {
+        let mut engine =
+            pwm_engine_with_a_stale_level(&[(11, 3_000_000.0), (13, 4e6), (15, 250.0)]);
+
+        let result = engine.channel_write_level(7, 8, None, "test", 0.0).unwrap();
+
+        for level in [8, 10, 11, 13] {
+            assert_eq!(level_value(&engine, 7, level), None, "level {level}");
+        }
+        assert_eq!(result.effective_level, 15);
+        assert!((last_duty(&engine) - 250_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn an_expiry_that_leaves_only_stale_levels_empties_the_array_and_writes_nothing() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine
+            .channel_write_level(7, 8, Some(1000.0), "timed", 60.0)
+            .unwrap();
+        engine
+            .channel_write_level(7, 10, Some(2_000_000.0), "test", 0.0)
+            .unwrap();
+        engine.channels.get_mut(7).unwrap().conv.scale = Some(0.000_001);
+        let writes = engine.hal.pwm_writes().len();
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        engine
+            .channels
+            .get_mut(7)
+            .unwrap()
+            .priority_array
+            .as_mut()
+            .unwrap()
+            .levels[7]
+            .expires_at = Some(past);
+
+        engine.expire_priority_timers();
+
+        assert!(engine.get_write_levels(7).unwrap().unwrap().is_empty());
+        assert_eq!(engine.hal.pwm_writes().len(), writes);
+    }
+
+    #[test]
+    fn a_configuration_that_takes_none_of_the_channels_values_drops_no_level() {
+        // A range outside what the hardware takes, and a scale that turns
+        // every stored value negative: the configuration is wrong, not the
+        // levels. As before the change, the release is refused and undone.
+        type Break = fn(&mut ValueConv);
+        let breaks: [Break; 2] = [
+            |conv| {
+                conv.low = Some(-200.0);
+                conv.high = Some(-100.0);
+            },
+            |conv| conv.scale = Some(-1.0),
+        ];
+        for (i, break_it) in breaks.iter().enumerate() {
+            let mut engine = make_engine();
+            engine.channels.add(pwm_channel(7)).unwrap();
+            for (level, value) in [(8, 1000.0), (10, 2000.0), (17, 500.0)] {
+                engine
+                    .channel_write_level(7, level, Some(value), "test", 0.0)
+                    .unwrap();
+            }
+            break_it(&mut engine.channels.get_mut(7).unwrap().conv);
+            let writes = engine.hal.pwm_writes().len();
+
+            assert_eq!(engine.report_unwritable_levels(), 3, "case {i}");
+            let err = engine
+                .channel_write_level(7, 8, None, "test", 0.0)
+                .unwrap_err();
+
+            assert!(
+                matches!(err, EngineError::OutputOutOfRange(7, ..)),
+                "case {i}: {err:?}"
+            );
+            for (level, value) in [(8, 1000.0), (10, 2000.0), (17, 500.0)] {
+                assert_eq!(level_value(&engine, 7, level), Some(value), "case {i}");
+            }
+            assert_eq!(engine.hal.pwm_writes().len(), writes, "case {i}");
+
+            // An expiry drops nothing either.
+            let past = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            {
+                let pa = engine.channels.get_mut(7).unwrap().priority_array.as_mut();
+                let pa = pa.unwrap();
+                pa.levels[7].duration = 60.0;
+                pa.levels[7].expires_at = Some(past);
+            }
+            engine.expire_priority_timers();
+            assert_eq!(level_value(&engine, 7, 8), None, "case {i}: the expiry");
+            assert_eq!(level_value(&engine, 7, 10), Some(2000.0), "case {i}");
+            assert_eq!(level_value(&engine, 7, 17), Some(500.0), "case {i}");
+        }
+    }
+
+    #[test]
+    fn limits_that_refuse_every_value_drop_no_level() {
+        // Nothing can be written to this channel until its configuration
+        // is fixed; the levels are wanted back then.
+        let mut engine = pwm_engine_with_a_stale_level(&[]);
+        {
+            let conv = &mut engine.channels.get_mut(7).unwrap().conv;
+            conv.scale = None;
+            conv.low = Some(10.0);
+            conv.high = Some(0.0);
+        }
+
+        assert_eq!(engine.report_unwritable_levels(), 0);
+        let err = engine
+            .channel_write_level(7, 8, None, "test", 0.0)
+            .unwrap_err();
+
+        assert!(matches!(err, EngineError::ConversionFault(7, _)), "{err:?}");
+        assert_eq!(level_value(&engine, 7, 8), Some(1000.0), "release undone");
+        assert_eq!(level_value(&engine, 7, 10), Some(2_000_000.0));
+    }
+
+    #[test]
+    fn an_undone_timed_write_keeps_the_deadline_of_the_level_it_replaced() {
+        let mut engine = make_engine();
+        engine.channels.add(pwm_channel(7)).unwrap();
+        engine
+            .channel_write_level(7, 8, Some(1000.0), "timed", 60.0)
+            .unwrap();
+        let deadline = engine.get_write_levels(7).unwrap().unwrap().levels()[7].expires_at;
+        assert!(deadline.is_some());
+        {
+            let conv = &mut engine.channels.get_mut(7).unwrap().conv;
+            conv.low = Some(10.0);
+            conv.high = Some(0.0);
+        }
+
+        engine
+            .channel_write_level(7, 8, Some(2000.0), "other", 0.0)
+            .unwrap_err();
+
+        let pa = engine.get_write_levels(7).unwrap().unwrap();
+        assert_eq!(pa.levels()[7].value, Some(1000.0));
+        assert_eq!(pa.levels()[7].who, "timed");
+        assert_eq!(pa.levels()[7].expires_at, deadline);
+        assert_eq!(pa.effective(), (Some(1000.0), 8));
+    }
+
+    #[test]
+    fn channels_that_are_gone_are_not_tracked_any_more() {
+        let mut engine = make_engine();
+        engine.channels.add(digital_out_channel(5)).unwrap();
+        for id in [5, 999] {
+            engine.refused_writes.insert(id);
+            engine.failed_hal_writes.insert(id);
+            engine.hal_write_retries.insert(
+                id,
+                HalWriteRetry {
+                    attempts: 1,
+                    last: Instant::now(),
+                },
+            );
+        }
+
+        engine.forget_removed_channels();
+
+        assert!(engine.refused_writes.contains(&5));
+        assert!(engine.failed_hal_writes.contains(&5));
+        assert!(engine.hal_write_retries.contains_key(&5));
+        assert!(!engine.refused_writes.contains(&999));
+        assert!(!engine.failed_hal_writes.contains(&999));
+        assert!(!engine.hal_write_retries.contains_key(&999));
     }
 
     #[test]

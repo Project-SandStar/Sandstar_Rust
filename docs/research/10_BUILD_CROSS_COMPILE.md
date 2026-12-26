@@ -5,7 +5,7 @@
 > **Verdict:** a Cargo-based ARM cross-build with cargo-deb packaging exists, but it uses Zig instead of GCC or `cross`, has no C/FFI step, and has a different CI. About 55% implemented.
 > - **Implemented:** target `armv7-unknown-linux-gnueabihf` with `-static-libgcc` (`.cargo/config.toml`); size-optimised release profile with `panic = "abort"`; aliases `arm-build`, `arm-build-svm`, `arm-check`, `arm-deb`, `lint`, `sim-run`; cargo-deb metadata (`crates/sandstar-server/Cargo.toml` `[package.metadata.deb]`); `tools/build-rust.sh`; `Cross.toml`; CI with fmt, clippy `-D warnings` and tests (`.github/workflows/ci.yml`).
 > - **Done differently:** the linker is a machine-local Zig wrapper targeting glibc 2.24. Local builds also need `CC`/`AR` from the machine-local `arm-env` script (see `CLAUDE.md`). CI uses `cargo zigbuild`, not `cross`. CI also runs `cargo audit` in a warning-only job (`Audit (warning only)`, accepted advisories in `.cargo/audit.toml`; S-116). The toolchain is pinned to 1.99.1 (`rust-toolchain.toml`, CI) with MSRV 1.82. Quality gates: `bash tools/gates.sh`.
-> - **Not done / open:** QEMU runner; `arm-debug`/`arm-test` aliases; `clippy.toml`; `+neon`. CI does not build the `svm` feature or a `.deb`.
+> - **Not done / open:** QEMU runner; `arm-debug`/`arm-test` aliases; `clippy.toml`; `+neon`. CI does not build a `.deb`.
 > - **Not needed:** `cc`/FFI linking of a C Sedona VM; the SVM is pure Rust.
 >
 > **Known inaccuracies in the text below** (section: current fact):
@@ -13,7 +13,7 @@
 > - *Configure Linker*, *4. `.cargo/config.toml` Configuration*: no `arm-linux-gnueabihf-gcc`, runner, `jobs` or `+neon`. Aliases and the `lint` definition (`clippy --all-targets -- -W clippy::all`) differ.
 > - *Rust Approach*: the device runs Debian 9 with glibc 2.24, not >= 2.28.
 > - *Configuration in `Cargo.toml`* (deb): assets are `sandstar-engine-server` + `sandstar-cli`, `sandstar-engine.service`, `soak-monitor.sh`, `health-monitor.sh`, lookup tables; `initialize.sh`, the unit file and the logrotate file are conf-files (the validate unit and the cutover/rollback scripts were retired in S-52, see `tools/kaldirilanlar/`); there is a `linux-hal` variant.
-> - *GitHub Actions CI*: the real CI is `ci.yml` on `master` and `develop` (push and pull request, since 2026-11-19) with toolchain 1.99.1: fmt + clippy + test, then a zigbuild ARM build (`linux-hal`, no `svm`) on push only, without `.deb` or artifacts.
+> - *GitHub Actions CI*: the real CI is `ci.yml` on `master` and `develop` (push and pull request, since 2026-11-19) with toolchain 1.99.1: fmt + clippy + test with the default features, clippy and the server tests with `linux-hal,svm`, then a zigbuild ARM build (`linux-hal,svm`, the same features as `arm-build-svm`) on push only, without `.deb` or artifacts.
 > - *Release Profile Optimization*: `opt-level = "s"`, `lto = "thin"`.
 > - *Build*: the binary is `sandstar-engine-server`, not `sandstar`.
 > - *Comparison: Docker vs Native Toolchain*: releases are built locally with `cargo arm-build-svm && cargo arm-deb --no-strip`.

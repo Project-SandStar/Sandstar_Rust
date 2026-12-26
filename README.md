@@ -2,7 +2,7 @@
 
 Embedded IoT control engine for BeagleBone, replacing a C/C++ system.
 
-**Version:** 2.32.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.31.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,633 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
+**Version:** 2.33.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.32.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,659 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
 
 ## Overview
 
@@ -139,12 +139,10 @@ Driver framework (Phase 12.0G — runtime driver lifecycle, auth-gated):
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/drivers` | GET | List registered drivers |
-| `/api/drivers` | POST | Create a driver from `{driver_type, config}` JSON |
-| `/api/drivers/{id}` | DELETE | Deregister + close a driver |
 | `/api/drivers/{id}/status` | GET | Driver + per-point status |
 | `/api/drivers/{id}/learn` | GET | Discover points |
 | `/api/drivers/{id}/open` | POST | Bring the driver up |
-| `/api/drivers/{id}/close` | POST | Shut down without removing |
+| `/api/drivers/{id}/close` | POST | Shut the driver down; `open` brings it back |
 | `/api/drivers/{id}/ping` | POST | Health check |
 | `/api/drivers/{id}/write` | POST | Batch write values |
 | `/api/drivers/{id}/message` | POST | Driver-specific custom message (12.0E `on_receive`) |
@@ -165,7 +163,7 @@ Visual-editor SOX REST (Phase 14.0A — 11 endpoints):
 | `/api/sox/palette` | GET | Available component types from manifest |
 | `/api/sox/names` | GET | Interned name table stats |
 | `/api/sox/comp` | POST | Add a component |
-| `/api/sox/comp/{id}` | DELETE | Remove a component |
+| `/api/sox/comp/{id}` | DELETE | Remove a component and what is below it; 403 for system and channel components |
 | `/api/sox/comp/{id}/name` | PUT | Rename |
 | `/api/sox/comp/{id}/slot/{idx}` | PUT | Write slot value |
 | `/api/sox/comp/{id}/invoke/{slot}` | POST | Invoke an action slot |
@@ -266,7 +264,7 @@ cargo test -p sandstar-server
 cargo test -- --ignored
 ```
 
-3,633 tests across the workspace in 2.32.0 (3,604 in 2.31.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
+3,659 tests across the workspace in 2.33.0 (3,633 in 2.32.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
 
 ## Development
 

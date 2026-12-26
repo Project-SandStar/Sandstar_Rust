@@ -16,9 +16,9 @@
 #   1. Deploy this + updated database.zinc to device
 #   2. Restart sandstar-engine
 #   3. Write simulated temps via REST:
-#      curl -X POST http://192.168.1.104:8085/api/write -d '{"channel":8000,"value":65.0}'
+#      curl -X POST http://<device-ip>:8085/api/write -d '{"channel":8000,"value":65.0}'
 #   4. Read outputs:
-#      curl http://192.168.1.104:8085/api/channels
+#      curl http://<device-ip>:8085/api/channels
 #   5. Observe PID stages responding to temperature changes
 
 # ── PID Loop: Zone Cooling (all virtual) ──────────────────────────

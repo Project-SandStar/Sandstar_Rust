@@ -499,17 +499,22 @@ pub struct DriverSummary {
 ///
 /// The router is split into public read-only routes and auth-gated mutating
 /// routes (Phase 12.0G). The mutating routes are:
-/// `POST /api/drivers` (create), `POST /api/drivers/{id}/{open,close,ping,write}`,
-/// `DELETE /api/drivers/{id}`, and `POST /api/syncCur`. They are gated by
+/// `POST /api/drivers/{id}/{open,close,ping,message,write}`,
+/// `GET /api/drivers/{id}/learn` and `POST /api/syncCur`. They are gated by
 /// [`crate::rest::check_auth`] — no auth is required when `auth_state`
 /// reports no authentication configured (unchanged behavior for dev).
+///
+/// Drivers are created only at startup, from the driver configuration
+/// (`drivers::loader`). There is no route that creates or removes one: a
+/// driver made over REST got no poll tick, so its values never reached the
+/// engine, it was lost at restart, and its target was not checked (R-26).
 ///
 /// Mount under the main router with `.merge(drivers::driver_router(handle, auth_state))`.
 pub fn driver_router(
     handle: crate::drivers::actor::DriverHandle,
     auth_state: crate::auth::AuthState,
 ) -> axum::Router {
-    use axum::routing::{delete, get, post};
+    use axum::routing::{get, post};
 
     let public = axum::Router::new()
         .route("/api/drivers", get(list_drivers_async))
@@ -520,8 +525,6 @@ pub fn driver_router(
         // `learn` starts a discovery in the driver, so it is not a plain
         // read and needs a credential (R-76).
         .route("/api/drivers/{id}/learn", get(driver_learn_async))
-        .route("/api/drivers", post(create_driver_async))
-        .route("/api/drivers/{id}", delete(delete_driver_async))
         .route("/api/drivers/{id}/open", post(open_driver_async))
         .route("/api/drivers/{id}/close", post(close_driver_async))
         .route("/api/drivers/{id}/ping", post(ping_driver_async))
@@ -696,118 +699,6 @@ async fn driver_write_async(
 }
 
 // ── Phase 12.0G: runtime driver lifecycle endpoints ─────────
-
-/// POST /api/drivers — create a new driver at runtime.
-///
-/// Request body:
-/// ```json
-/// { "driver_type": "bacnet" | "mqtt", "config": { ... } }
-/// ```
-///
-/// The `config` must match the corresponding driver's JSON schema
-/// (`BacnetConfig` or `MqttConfig`). Returns `{"ok": true, "id": "..."}`
-/// on success. The driver is registered but NOT auto-opened — call
-/// `POST /api/drivers/{id}/open` to bring it up.
-async fn create_driver_async(
-    axum::extract::State(handle): axum::extract::State<crate::drivers::actor::DriverHandle>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let driver_type = match body.get("driver_type").and_then(|v| v.as_str()) {
-        Some(s) => s.to_string(),
-        None => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "missing or non-string 'driver_type'"})),
-            )
-                .into_response();
-        }
-    };
-    let config = match body.get("config") {
-        Some(c) => c.clone(),
-        None => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "missing 'config'"})),
-            )
-                .into_response();
-        }
-    };
-
-    let (driver_id, any_driver) = match build_driver_by_type(&driver_type, config) {
-        Ok(pair) => pair,
-        Err(msg) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": msg})),
-            )
-                .into_response();
-        }
-    };
-
-    match handle.register(any_driver).await {
-        Ok(()) => (
-            axum::http::StatusCode::CREATED,
-            Json(serde_json::json!({"ok": true, "id": driver_id})),
-        )
-            .into_response(),
-        Err(e) => (
-            axum::http::StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-/// Factory dispatch for runtime driver creation. Returns `(id, AnyDriver)`
-/// or a user-friendly error message.
-fn build_driver_by_type(
-    driver_type: &str,
-    config: serde_json::Value,
-) -> Result<(String, crate::drivers::async_driver::AnyDriver), String> {
-    match driver_type {
-        "bacnet" => {
-            let cfg: crate::drivers::bacnet::BacnetConfig = serde_json::from_value(config)
-                .map_err(|e| format!("invalid bacnet config: {e}"))?;
-            let id = cfg.id.clone();
-            let driver = crate::drivers::bacnet::BacnetDriver::from_config(cfg);
-            Ok((
-                id,
-                crate::drivers::async_driver::AnyDriver::Async(Box::new(driver)),
-            ))
-        }
-        "mqtt" => {
-            let cfg: crate::drivers::mqtt::MqttConfig =
-                serde_json::from_value(config).map_err(|e| format!("invalid mqtt config: {e}"))?;
-            let id = cfg.id.clone();
-            let driver = crate::drivers::mqtt::MqttDriver::from_config(cfg);
-            Ok((
-                id,
-                crate::drivers::async_driver::AnyDriver::Async(Box::new(driver)),
-            ))
-        }
-        other => Err(format!("unknown driver_type '{other}'")),
-    }
-}
-
-/// DELETE /api/drivers/{id} — deregister and close a driver.
-async fn delete_driver_async(
-    Path(id): Path<String>,
-    axum::extract::State(handle): axum::extract::State<crate::drivers::actor::DriverHandle>,
-) -> impl IntoResponse {
-    match handle.remove(&id).await {
-        Ok(true) => Json(serde_json::json!({"ok": true, "id": id})).into_response(),
-        Ok(false) => (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("driver '{id}' not found")})),
-        )
-            .into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
 
 /// POST /api/drivers/{id}/open — open (initialize) a specific driver.
 async fn open_driver_async(

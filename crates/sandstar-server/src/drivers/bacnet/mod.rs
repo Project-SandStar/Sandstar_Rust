@@ -238,7 +238,7 @@ pub struct BacnetConfig {
     /// List of BACnet objects to poll.
     pub objects: Vec<BacnetObjectConfig>,
     /// Optional BBMD (Broadcast Management Device) address for multi-subnet support.
-    /// Format: "host:port" (e.g. "192.168.2.1:47808").
+    /// Format: "host:port" (e.g. "192.0.2.1:47808").
     /// When set, the driver registers as a foreign device with this BBMD during open().
     #[serde(default)]
     pub bbmd: Option<String>,
@@ -5016,11 +5016,11 @@ mod bbmd_tests {
             port: Some(47808),
             broadcast: Some("255.255.255.255".into()),
             objects: vec![],
-            bbmd: Some("192.168.2.1:47808".into()),
+            bbmd: Some("192.0.2.1:47808".into()),
         };
         let d = BacnetDriver::from_config(config);
         let addr = d.bbmd_addr.expect("bbmd_addr should be Some");
-        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1)));
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         assert_eq!(addr.port(), 47808);
         assert!(!d.is_foreign_device, "not registered until open()");
     }
