@@ -419,8 +419,6 @@ const WRITES: &[(&str, &str)] = &[
     ("POST", "/api/nav"),
     ("POST", "/api/invokeAction"),
     ("POST", "/api/auth"),
-    ("POST", "/api/drivers"),
-    ("DELETE", "/api/drivers/x"),
     ("POST", "/api/drivers/x/open"),
     ("POST", "/api/drivers/localIo/ping"),
     ("POST", "/api/drivers/localIo/message"),

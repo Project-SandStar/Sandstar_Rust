@@ -40,8 +40,6 @@ const WRITE_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/nav", "{}"),
     ("POST", "/api/invokeAction", "{}"),
     // Drivers
-    ("POST", "/api/drivers", "{}"),
-    ("DELETE", "/api/drivers/x", ""),
     ("POST", "/api/drivers/x/open", "{}"),
     ("POST", "/api/drivers/x/close", "{}"),
     ("POST", "/api/drivers/x/ping", "{}"),
@@ -157,6 +155,77 @@ async fn no_route_requires_a_token_when_auth_is_not_configured() {
             s,
             StatusCode::UNAUTHORIZED,
             "{m} {p} needs a token with auth off"
+        );
+    }
+}
+
+/// The driver list as the public route reports it.
+async fn driver_ids(app: &Router) -> Vec<String> {
+    let req = Request::builder()
+        .uri("/api/drivers")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut ids: Vec<String> = list
+        .as_array()
+        .expect("driver list is an array")
+        .iter()
+        .filter_map(|d| d["id"].as_str().map(str::to_string))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Drivers come from the startup configuration only (R-26). A driver made
+/// over REST got no poll tick and was lost at restart, and its target was
+/// not checked; the routes are gone, with or without a credential.
+#[tokio::test]
+async fn drivers_cannot_be_created_or_removed_over_rest() {
+    let create = r#"{"driver_type":"mqtt","config":{"id":"made-over-rest","host":"127.0.0.1","port":1883,"client_id":"t","objects":[]}}"#;
+    for (auth, token) in [
+        (AuthStore::new(), None),
+        (AuthStore::with_bearer_token(TOKEN.to_string()), Some(TOKEN)),
+        (AuthStore::with_bearer_token(TOKEN.to_string()), None),
+        (
+            AuthStore::with_bearer_token(TOKEN.to_string()),
+            Some("wrong-token"),
+        ),
+    ] {
+        let (app, _task) = build_app(auth);
+        // The built-in `localIo` driver is registered by a task the router
+        // spawns; wait for it so that there is a driver to try to remove.
+        let mut before = driver_ids(&app).await;
+        for _ in 0..100 {
+            if !before.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            before = driver_ids(&app).await;
+        }
+        assert_eq!(before, ["localIo"], "the test app's built-in driver");
+
+        assert_eq!(
+            status(&app, "POST", "/api/drivers", create, token).await,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "POST /api/drivers, token={token:?}"
+        );
+        for id in &before {
+            let path = format!("/api/drivers/{id}");
+            assert_eq!(
+                status(&app, "DELETE", &path, "", token).await,
+                StatusCode::NOT_FOUND,
+                "DELETE {path}, token={token:?}"
+            );
+        }
+        assert_eq!(
+            driver_ids(&app).await,
+            before,
+            "the driver list did not change, token={token:?}"
         );
     }
 }

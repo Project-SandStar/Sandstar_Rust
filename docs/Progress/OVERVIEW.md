@@ -48,7 +48,7 @@ This is the single-read status tracker for the Sandstar Rust project. It consoli
 | REST API + WebSocket | ✅ 30+ routes (see §3), bearer + SCRAM auth, rate limit, WS push. Since S-31 every HTTP write route is behind the auth layer and since S-32 the editor endpoints (`/live`, `/api/rows`, `/live/sedonaState`) are too (bearer header or session cookie, plus an Origin check). `/roxwarp` on the REST port has no auth and is mounted only with `--cluster-insecure` (S-36) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 1, [DRIVER_REST_API.md](DRIVER_REST_API.md) |
 | Security hardening | 🟡 Partial. Open: the packaged unit binds `0.0.0.0` with no auth (the test device turns it on with a drop-in since S-38); `/roxwarp` outside `check_auth` when `--cluster-insecure` is given (§3, S-36); at shutdown the TLS listener does not let a request in flight finish and cuts its WebSockets (the plain REST port lets a request finish since S-144 and closes its WebSocket sessions with a close frame since S-149; SIGTERM stops the loop and runs the shutdown steps since S-43) | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 5.7, §Phase 6.5 |
 | Visual DDC editor | 🟡 14.0A REST complete. 14.0B–F were superseded by 14.0G (native backend for the external Vue editor): about 75%, G-6 open, G-7/G-8 partial | [IMPLEMENTATION_PLAN_NATIVE_EDITOR_BACKEND.md](IMPLEMENTATION_PLAN_NATIVE_EDITOR_BACKEND.md) |
-| Driver Framework v2 (Phase 12) | ✅ All sub-phases complete (12.0A–G + 12.0D.WS). Caveats: BACnet COV subscriptions never start in production; REST-created drivers get no poll tick; Modbus is not loadable; MQTT has no TLS (it reconnects since S-51, 2.10.0) | [IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md](IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md) |
+| Driver Framework v2 (Phase 12) | ✅ All sub-phases complete (12.0A–G + 12.0D.WS). Caveats: BACnet COV subscriptions never start in production; drivers come from the startup configuration only (the REST create and delete routes were removed after 2.32.0, S-157); Modbus is not loadable; MQTT has no TLS (it reconnects since S-51, 2.10.0) | [IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md](IMPLEMENTATION_PLAN_DRIVER_FRAMEWORK.md) |
 | Clustering — roxWarp (Phase 9) | 🟡 9.0a + 9.0b + 9.0c shipped; 9.0d SkySpark Fantom pod open. The typed binary-Trio format exists in code but is not what goes over the wire | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 9, [research/16](../research/16_ROXWARP_PROTOCOL.md) |
 | Dynamic Slots (Phase 13) | ✅ All 7 sub-phases complete — `DynSlotStore`, REST `/api/tags/{id}`, ROX `readTags`/`setTags`/`deleteTag`, SOX `readComp` extension, filter engine integration, atomic persistence | [ROADMAP_v2.md](ROADMAP_v2.md) §Phase 13 |
 | Field sensor validation | 🟡 The field device has live HVAC channels; one table-converted reading looks implausible and is under investigation | — |
@@ -218,7 +218,7 @@ Router: `router_with_auth` in `crates/sandstar-server/src/rest/mod.rs`, plus rou
 | `GET /api/ws` | handshake | Haystack-over-WebSocket (JSON) with SCRAM inside the socket. With auth on (S-32): a foreign browser `Origin` gets 403; a bearer header, session cookie or the deprecated legacy `?token=` pre-authenticates, otherwise the client must send an `auth` message |
 | `GET /api/drivers`, `/api/drivers/{id}/status` | no | Driver listing |
 | `GET /api/drivers/{id}/learn` | **yes** (S-114) | Point discovery; it starts a discovery in the driver, so it is not a plain read (R-76) |
-| `POST /api/drivers`, `DELETE /api/drivers/{id}`, `POST /api/drivers/{id}/open\|close\|ping\|message\|write`, `POST /api/syncCur` | **yes** | Driver lifecycle ([DRIVER_REST_API.md](DRIVER_REST_API.md)) |
+| `POST /api/drivers/{id}/open\|close\|ping\|message\|write`, `POST /api/syncCur` | **yes** | Driver lifecycle ([DRIVER_REST_API.md](DRIVER_REST_API.md)). After 2.32.0 (unreleased, S-157) there is no `POST /api/drivers` or `DELETE /api/drivers/{id}`: drivers come from the startup configuration only (R-26) |
 | `GET /api/sox/tree`, `/api/sox/comp/{id}`, `/api/sox/palette`, `/api/sox/names` | **yes** (S-33, `check_upgrade_auth`) | SOX component tree (with `--sox`). Bearer or `sandstar_session` cookie, plus Origin check |
 | `POST/DELETE/PUT /api/sox/comp*`, `/api/sox/link` | **yes** (S-31) | SOX component edits (with `--sox`) |
 | `GET /api/rows`, `GET /live`, `GET /live/sedonaState` | **yes** (S-32, `check_upgrade_auth`) | Editor endpoints (with `--sox`). Accept `Authorization: Bearer` or the `sandstar_session` cookie from `POST /api/auth`; with auth on a browser `Origin` must be the same host or in `--ws-allowed-origins` (else 403). The editor logs in since S-32b and connects with auth on (seen on the device, last on 2026-12-24) |
@@ -282,7 +282,7 @@ Host addresses, SSH details and site names are deliberately not written in this 
 - [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) — deploy and rollback runbook
 - [BACNET_SETUP.md](BACNET_SETUP.md) — enable, configure, firewall, BBMD, verify, troubleshoot
 - [MQTT_SETUP.md](MQTT_SETUP.md) — same six sections for MQTT
-- [DRIVER_REST_API.md](DRIVER_REST_API.md) — REST surface for driver lifecycle (list/create/open/close/ping/write/delete/syncCur/message) + WS push behavior, with copy-pasteable curl recipes
+- [DRIVER_REST_API.md](DRIVER_REST_API.md) — REST surface for driver lifecycle (list/open/close/ping/write/syncCur/message) + WS push behavior, with copy-pasteable curl recipes
 - [HARDCODED_LIMITS.md](HARDCODED_LIMITS.md) — audit of tuning constants
 
 ---
@@ -328,7 +328,7 @@ Rewritten 2026-11-18. Ranked by risk first, then value.
 ### 🟡 Correctness gaps in shipped features
 5. **MQTT.** Reconnect is fixed (S-51, 2.10.0): the driver reconnects with a backoff of 1 s doubling to 60 s, subscribes again, and is `Down` meanwhile. Still open: no TLS (a config with `tls: true` is refused), and the driver has not run in the field.
 6. **BACnet COV in production.** `add_watch` has no production caller, so COV subscriptions never start; values arrive by the 5 s poll.
-7. **REST-created drivers** get no poll tick and are lost on restart.
+7. **REST-created drivers.** Closed after 2.32.0 (unreleased, S-157): `POST /api/drivers` and `DELETE /api/drivers/{id}` were removed, so no driver is created over REST any more. A driver created that way got no poll tick and was lost on restart (R-26).
 8. **Zinc request bodies.** Every POST handler takes JSON; `/api/formats` says so since S-95 (`text/zinc`: `receive` false, `send` true).
 9. **Sedona VM.** Decide its future: fix native memory access, mark experimental, or remove. It is not used in production.
 
