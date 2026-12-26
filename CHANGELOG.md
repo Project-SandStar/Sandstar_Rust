@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.33.0] — 2026-12-26
+
 ### Removed
 - **`POST /api/drivers` and `DELETE /api/drivers/{id}`** (R-26, S-157). A driver created over REST was registered but never polled, so its values did not reach the engine; it was lost at restart; and the host and port it would connect to were not checked, so with no authentication configured anyone on the network could make the device open a connection to a target of their choice. Drivers are created from the startup configuration (`SANDSTAR_BACNET_CONFIGS`, `SANDSTAR_MQTT_CONFIGS`) only. `POST /api/drivers` now answers 405 and `DELETE /api/drivers/{id}` 404. The other driver routes (`open`, `close`, `ping`, `message`, `write`, `learn`, `status`) are unchanged. No known client used the two routes.
 
