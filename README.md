@@ -163,7 +163,7 @@ Visual-editor SOX REST (Phase 14.0A — 11 endpoints):
 | `/api/sox/palette` | GET | Available component types from manifest |
 | `/api/sox/names` | GET | Interned name table stats |
 | `/api/sox/comp` | POST | Add a component |
-| `/api/sox/comp/{id}` | DELETE | Remove a component |
+| `/api/sox/comp/{id}` | DELETE | Remove a component and what is below it; 403 for system and channel components |
 | `/api/sox/comp/{id}/name` | PUT | Rename |
 | `/api/sox/comp/{id}/slot/{idx}` | PUT | Write slot value |
 | `/api/sox/comp/{id}/invoke/{slot}` | POST | Invoke an action slot |

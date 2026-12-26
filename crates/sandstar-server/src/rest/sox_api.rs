@@ -543,15 +543,13 @@ pub async fn add_comp(
 
 /// DELETE /api/sox/comp/{id} — delete a component.
 pub async fn delete_comp(State(state): State<SoxApiState>, Path(id): Path<u16>) -> Response {
-    if id < 7 {
-        return (
-            StatusCode::FORBIDDEN,
-            "cannot delete system components (id < 7)",
-        )
-            .into_response();
-    }
-
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
+
+    // System and channel components stay (R-18).
+    if let Some(refusal) = tree.delete_refusal(id) {
+        tracing::info!(comp_id = id, reason = ?refusal, "SOX: delete refused");
+        return (StatusCode::FORBIDDEN, refusal.message()).into_response();
+    }
 
     // The whole subtree goes, with its links (R-61).
     match tree.remove_subtree(id) {
@@ -982,4 +980,96 @@ pub fn protected_router(state: SoxApiState) -> axum::Router {
         .route("/api/sox/comp/{id}/pos", put(update_pos))
         .route("/api/sox/comp/{id}/reorder", put(reorder_children))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::RwLock;
+
+    use super::*;
+    use crate::sox::sox_handlers::{CHANNEL_COMP_BASE, NO_PARENT};
+
+    const USER: u16 = 300;
+    const BELOW_CHANNEL: u16 = 310;
+
+    fn comp(comp_id: u16, parent_id: u16) -> VirtualComponent {
+        VirtualComponent {
+            comp_id,
+            parent_id,
+            name: format!("c{comp_id}"),
+            type_name: "Test".into(),
+            kit_id: 200,
+            type_id: 1,
+            children: Vec::new(),
+            slots: (0..3)
+                .map(|i| VirtualSlot {
+                    name: format!("s{i}"),
+                    type_id: SoxValueType::Float as u8,
+                    flags: 0,
+                    value: SlotValue::Float(0.0),
+                })
+                .collect(),
+            links: Vec::new(),
+        }
+    }
+
+    /// A channel component (id 100) that feeds a user component, with
+    /// another user component below it. Nothing is waiting to be saved.
+    fn state_with_a_channel_component() -> SoxApiState {
+        let manifest_db = Arc::new(ManifestDb::load(""));
+        let mut tree = ComponentTree::new_with_manifest(manifest_db.clone());
+        tree.add(comp(0, NO_PARENT));
+        tree.add(comp(USER, 0));
+        tree.add(comp(CHANNEL_COMP_BASE, 0));
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 1;
+        tree.add(comp(BELOW_CHANNEL, CHANNEL_COMP_BASE));
+        tree.mark_user_added(BELOW_CHANNEL);
+        assert!(tree.add_link(CHANNEL_COMP_BASE, 1, USER, 1));
+        let _ = tree.take_dirty();
+        SoxApiState {
+            tree: Arc::new(RwLock::new(tree)),
+            manifest_db,
+            dyn_store: None,
+        }
+    }
+
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_channel_component() {
+        let state = state_with_a_channel_component();
+        let resp = delete_comp(State(state.clone()), Path(CHANNEL_COMP_BASE)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, "cannot delete a channel component");
+
+        let mut tree = state.tree.write().unwrap();
+        assert!(tree.get(CHANNEL_COMP_BASE).is_some());
+        assert!(tree.get(BELOW_CHANNEL).is_some());
+        assert!(tree.is_user_added(BELOW_CHANNEL));
+        assert_eq!(tree.get(USER).unwrap().links.len(), 1, "the link it feeds");
+        assert!(!tree.take_dirty(), "nothing to save after a refused delete");
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_its_other_answers() {
+        let state = state_with_a_channel_component();
+        for id in 0..7u16 {
+            let resp = delete_comp(State(state.clone()), Path(id)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "system id {id}");
+        }
+        let resp = delete_comp(State(state.clone()), Path(999)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // The user's own components still go, also the one below a channel.
+        let resp = delete_comp(State(state.clone()), Path(BELOW_CHANNEL)).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let tree = state.tree.read().unwrap();
+        assert!(tree.get(BELOW_CHANNEL).is_none());
+        assert!(tree.get(CHANNEL_COMP_BASE).is_some());
+    }
 }
