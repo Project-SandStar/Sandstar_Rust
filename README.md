@@ -104,7 +104,7 @@ Set via `--config-dir` or `SANDSTAR_CONFIG_DIR`; contains:
 | `--scode-path` | `SANDSTAR_SCODE_PATH` | (none) | Sedona scode image path |
 | `--log-level` | `RUST_LOG` | info | Log level filter |
 | `--log-file` | `SANDSTAR_LOG_FILE` | (none) | Log file path |
-| `--socket`, `-s` | `SANDSTAR_SOCKET` | (platform default) | IPC socket (UDS on Linux, TCP on Windows) |
+| `--socket`, `-s` | `SANDSTAR_SOCKET` | `/tmp/sandstar-engine.sock` on Unix, `127.0.0.1:9813` elsewhere | IPC socket (UDS on Linux, TCP on Windows). The installed unit passes `/var/run/sandstar/sandstar-engine.sock` |
 | `--no-rest` | | false | Disable REST API |
 | `--no-pid-file` | | false | Skip PID file creation |
 

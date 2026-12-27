@@ -64,5 +64,5 @@ cargo run -p sandstar-cli -- --json channels
 
 ## IPC Connection
 - **Windows**: TCP `127.0.0.1:9813`
-- **Linux**: Unix domain socket `/var/run/sandstar/sandstar-engine.sock`
+- **Linux**: Unix domain socket. The installed service listens at `/var/run/sandstar/sandstar-engine.sock` (its unit passes `--socket`); a server started by hand listens at its default, `/tmp/sandstar-engine.sock`. The CLI tries them in that order and says on stderr when it takes the second; `--socket <path>` names one. While the service runs, a server started by hand beside it is reached only with `--socket /tmp/sandstar-engine.sock`: without it the command goes to the service.
 - Protocol: Length-prefixed bincode over TCP

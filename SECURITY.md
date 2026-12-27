@@ -51,6 +51,7 @@ Every deployment should at minimum:
   - neither it, nor any directory above it up to `/`, nor any directory below it has a write bit for group or others.
 
   A request's path is checked (no `..`, no link out of the directory) before the file is opened, and both steps go by path. A local user who can write into one of these directories, into one below it or into one above it can put a link in the place of a part of the path, between the two steps or before them, and have the service read or write elsewhere. This is accepted rather than closed (the device's kernel, 4.9, has no `openat2`); a directory that every user can write into, such as `/tmp`, is therefore never in a write list.
+- Keep the engine's IPC socket in a directory only the service can write into. The socket takes commands (channel writes, reload, shutdown) from whoever can open it, with no credentials; the installed unit puts it in `/var/run/sandstar` (`--socket`), mode 660. A server started without `--socket` listens at `/tmp/sandstar-engine.sock`: in a directory every local user can write into, a file put at that name by another user stops the server from starting.
 - Keep `dpkg` updated to apply the latest minor version.
 
 See `README.md` §"Security" for the full list of middleware in force.

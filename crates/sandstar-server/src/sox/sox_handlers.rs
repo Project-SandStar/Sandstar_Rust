@@ -13642,7 +13642,7 @@ mod tests {
     #[test]
     fn the_devices_write_list_has_no_directory_every_user_can_write_into() {
         let dirs = device_write_dirs();
-        // The temp directory, and with it the engine's IPC socket.
+        // The temp directory, and with it the IPC socket of a server started by hand.
         for refused in [
             "/tmp",
             "/tmp/x.bin",
