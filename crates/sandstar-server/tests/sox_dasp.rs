@@ -522,6 +522,9 @@ async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
     let servers_thread = std::thread::current().id();
     let _ = tracing::subscriber::set_global_default(FileLog);
     let (server, mut client) = Server::start_alone().await;
+    // The lines of a file transfer another test made before this one was
+    // alone are not this test's.
+    FILE_LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let dir = put_dir();
     let (first, second) = (dir.path().join("put.bin"), dir.path().join("renamed.bin"));
     let content: Vec<u8> = (0..300u16).map(|i| (i % 251) as u8).collect();
@@ -548,9 +551,11 @@ async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
     assert_eq!(reply[0], b'B', "{reply:?}");
     assert!(!first.exists(), "the old name is still there");
     assert_eq!(std::fs::read(&second).expect("the renamed file"), content);
+    // Taken while this server is still the only one: another test's file
+    // transfer may start as soon as it stops.
+    let log = FILE_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
     server.stop().await;
 
-    let log = FILE_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let threads_of = |what: &str| -> Vec<std::thread::ThreadId> {
         let lines = log.iter().filter(|(text, _)| text.contains(what));
         lines.map(|(_, thread)| *thread).collect()
