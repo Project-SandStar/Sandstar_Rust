@@ -18,8 +18,8 @@ Bugünkü durum: üretim servisi `0.0.0.0` üzerinde ve auth'suz çalışıyor (
 - GET yanıtlarında sır alanları maskelenir (örnek: `crates/sandstar-server/src/alerts.rs`).
 
 ## Dosya yolları
-- İstekten gelen yol önce normalize edilir, ardından allow-list ile kontrol edilir, **en son** dosya veya dizin işlemi yapılır. R-15: `validate_path` dizini kontrolden önce oluşturuyor.
-- Önek kontrolü string üzerinde değil, `Path::starts_with` ile ve kanonik yol üzerinde yapılır. `..` ve sembolik bağlantılar reddedilir.
+- İstekten gelen yol önce normalize edilir, ardından allow-list ile kontrol edilir, **en son** dosya veya dizin işlemi yapılır. Örnekler: SOX `validate_path_in` (R-15, S-45) ve HTTP `/file/*` `read_checked` / `write_checked` (S-160); ortak yardımcılar `crates/sandstar-server/src/safe_fs.rs`.
+- Önek kontrolü string üzerinde değil, `Path::starts_with` ile ve kanonik yol üzerinde yapılır. `..` reddedilir; sembolik bağlantı izin verilen dizinin dışına çıkaramaz ve yazma hedefi olamaz.
 
 ## Uyumluluk
 SkySpark, Sedona editörü ve `/live` Fantom lehçesi istemcileri mevcut yolları, parametre adlarını ve yanıt biçimlerini bekler. Bunlar değiştirilmez; gerekirse alias eklenir.

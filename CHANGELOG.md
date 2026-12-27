@@ -9,6 +9,10 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **`/file/*` no longer follows a link out of its root** (R-15, S-160). The path was checked as written (`..`, absolute paths and NUL refused) but not where it really led, so a symbolic link placed inside the file root opened the rest of the disk: `GET` read the file the link pointed at, and `PUT` created directories and wrote there, or wrote over the target of a link. Now the root and the target are resolved first. A `GET` that ends outside the root answers 404, like a missing file; a `PUT` is checked before any directory is created and answers 400 (`path escapes root`). A link that stays inside the root is still read through. A `PUT` is refused when its target is a link (`target is a link`) or a directory, when a file stands where a directory is needed, or when a directory on the way is a link that leads nowhere; a `GET` of a directory answers 404 instead of 500. A request path longer than 1024 bytes, or with a segment longer than 255 bytes, answers 400.
+- **`PUT /file/*` writes the whole file or nothing.** It wrote in place, so a power cut, a full disk or a crash during the write left a truncated file. It now writes a temporary file in the same directory and renames it over the target, as SOX file transfer does. A file that is replaced keeps its permission bits; it is a new file, so it belongs to the service user, and a file the service could not write but whose directory it can is now replaced instead of refused.
+
 ## [2.33.0] — 2026-12-26
 
 ### Removed

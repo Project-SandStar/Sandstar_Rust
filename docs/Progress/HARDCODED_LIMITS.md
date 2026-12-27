@@ -23,6 +23,7 @@
 > - MQTT `MQTT_RECONNECT_MIN` = 1 s, `MQTT_RECONNECT_MAX` = 60 s, `MQTT_OPEN_WAIT` = 2 s (`drivers/mqtt.rs`, R-25/S-51): after a connection error the event loop waits 1 s, doubling to at most 60 s, and polls again (rumqttc reconnects on the next poll); `open()` waits up to 2 s for the first CONNACK, then returns with the driver `Down` and the loop still trying. Keep hardcoded.
 > - Driver `FAILURE_REMINDER_INTERVAL` = 600 s (`drivers/loader.rs`, S-49): a point's error is logged when it starts or changes, and a `warn` summary repeats every 10 min while points keep failing. Keep hardcoded.
 > - Request body limit 1 MB (`rest/mod.rs:1231`, `with_global_layers`); since S-35 it also covers the tags, alerts, roxWarp and simulator routes, which had axum's 2 MB `Json` default before. Driver actor channel capacity 64.
+> - `/file/*` request path: `MAX_URI_LEN` = 1024 bytes, `MAX_SEGMENT_LEN` = 255 bytes (`rest/file_ops.rs`, R-15/S-160); longer answers 400 before the disk is touched. Keep hardcoded (255 is `NAME_MAX` on Linux).
 > - Log files kept: 14 by default (`--log-max-files`, `logging.rs`).
 > - roxWarp timer bounds: 1..=86400 s (`roxwarp/cluster.rs`).
 > - `--cluster-insecure` default off (`args.rs`, R-54, S-36): without it and without mTLS certificates the cluster listener and peer connections stay off. CLI only; the cluster JSON config cannot set it (`ClusterConfig.allow_plain` is `serde(skip)`).
