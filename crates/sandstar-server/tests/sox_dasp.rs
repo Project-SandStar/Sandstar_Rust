@@ -38,7 +38,21 @@ const QUIET: Duration = Duration::from_millis(400);
 
 // ── The server under test ───────────────────────────────────
 
+/// The servers of this file run in one process, and the SOX file transfer
+/// is kept once for the process: the cleanup of any server drops a transfer
+/// whose session it does not know. A test that transfers a file therefore
+/// runs with no other server ([`Server::start_alone`]).
+static SERVERS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// A server's hold on [`SERVERS`], for as long as it runs.
+#[allow(dead_code)]
+enum Turn {
+    Shared(tokio::sync::RwLockReadGuard<'static, ()>),
+    Alone(tokio::sync::RwLockWriteGuard<'static, ()>),
+}
+
 struct Server {
+    _turn: Turn,
     addr: SocketAddr,
     handles: SoxServerHandles,
     /// Where the server saves at its end: the default is a file in the
@@ -53,6 +67,16 @@ impl Server {
     /// first session on it. That session is what shows the server is in its
     /// loop, so the place it saves to is set only after it.
     async fn start() -> (Server, Client) {
+        Self::start_in(Turn::Shared(SERVERS.read().await)).await
+    }
+
+    /// The same, started when no other server of this file runs; none
+    /// starts until this one is dropped.
+    async fn start_alone() -> (Server, Client) {
+        Self::start_in(Turn::Alone(SERVERS.write().await)).await
+    }
+
+    async fn start_in(turn: Turn) -> (Server, Client) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>(64);
         let engine = common::spawn_cmd_loop(common::setup_demo_engine(), cmd_rx);
         // No manifest files: the types come from the server's built-in list.
@@ -77,6 +101,7 @@ impl Server {
                 continue;
             }
             let server = Server {
+                _turn: turn,
                 addr,
                 handles,
                 saves,
@@ -214,9 +239,9 @@ impl Client {
         }
     }
 
-    /// Sends a request and returns the reply to it. Events that come in
-    /// before the reply are kept for [`Client::event`].
-    async fn request(&mut self, cmd: u8, body: &[u8]) -> Vec<u8> {
+    /// Sends a request without waiting for its reply and returns the reply
+    /// number it went with.
+    async fn send(&mut self, cmd: u8, body: &[u8]) -> u8 {
         self.reply_num = self.reply_num.wrapping_add(1);
         self.seq = self.seq.wrapping_add(1);
         let mut message = vec![cmd, self.reply_num];
@@ -225,18 +250,29 @@ impl Client {
         let hdr = empty_header(DaspMsgType::Datagram, self.session, self.seq);
         encode_message(&hdr, &message, &mut out);
         self.socket.send_to(&out, self.server).await.unwrap();
+        self.reply_num
+    }
 
+    /// The reply with the number `reply_num`. Events that come in before it
+    /// are kept for [`Client::event`].
+    async fn reply(&mut self, reply_num: u8) -> Vec<u8> {
         let deadline = Instant::now() + WAIT;
         loop {
             let Some(message) = self.next_message(deadline).await else {
-                panic!("no reply to '{}'", cmd as char);
+                panic!("no reply with the number {reply_num}");
             };
             if message[0] == b'e' {
                 self.events.push_back(message);
-            } else if message[1] == self.reply_num {
+            } else if message[1] == reply_num {
                 return message;
             }
         }
+    }
+
+    /// Sends a request and returns the reply to it.
+    async fn request(&mut self, cmd: u8, body: &[u8]) -> Vec<u8> {
+        let reply_num = self.send(cmd, body).await;
+        self.reply(reply_num).await
     }
 
     /// The next event of the kind `what` for the component; `None` when
@@ -397,4 +433,123 @@ async fn what_a_client_added_is_saved_when_the_server_ends() {
     let file = saves.path().join("sox_components.json");
     let saved = std::fs::read_to_string(&file).expect("the save file");
     assert!(saved.contains("keptOverRestart"), "{saved}");
+}
+
+/// A file the test puts: in the temp directory, which takes SOX writes on
+/// every platform the tests run on.
+fn put_file(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("sandstar_s161_{}_{name}", std::process::id()))
+}
+
+/// `path` and a NUL, as a SOX string.
+fn sox_str(path: &std::path::Path) -> Vec<u8> {
+    let mut out = path.to_string_lossy().into_owned().into_bytes();
+    out.push(0);
+    out
+}
+
+/// The log lines of the file transfer, each with the thread it was written
+/// on. The handlers write theirs where they run, so the lines tell whether
+/// a handler ran on the server's thread.
+static FILE_LOG: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Keeps the file transfer's log lines in [`FILE_LOG`] and drops the rest.
+struct FileLog;
+
+impl tracing::Subscriber for FileLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(Option<String>);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        let mut message = Message(None);
+        event.record(&mut message);
+        let kept = ["fileOpen", "fileClose", "fileRename", "put chunk received"];
+        if let Some(text) = message.0.filter(|t| kept.iter().any(|k| t.contains(k))) {
+            FILE_LOG
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((text, std::thread::current().id()));
+        }
+    }
+}
+
+/// The file requests that go to the disk are answered off the server's
+/// thread (S-161), and each ends the packet round it comes in. The put is
+/// sent without waiting for a reply: the chunks and the close that are
+/// already in the socket have to be taken after the open, in their order.
+#[tokio::test]
+async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
+    // The server's loop runs on this thread: the test's runtime has no other.
+    let servers_thread = std::thread::current().id();
+    let _ = tracing::subscriber::set_global_default(FileLog);
+    let (server, mut client) = Server::start_alone().await;
+    let (first, second) = (put_file("put.bin"), put_file("renamed.bin"));
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
+    let content: Vec<u8> = (0..300u16).map(|i| (i % 251) as u8).collect();
+
+    // fileOpen: str method, str uri, i4 size, u2 chunk size, end of headers.
+    let mut open = b"p\0".to_vec();
+    open.extend_from_slice(&sox_str(&first));
+    open.extend_from_slice(&(content.len() as u32).to_be_bytes());
+    open.extend_from_slice(&256u16.to_be_bytes());
+    open.push(0);
+    let opened = client.send(b'f', &open).await;
+    for (num, chunk) in content.chunks(256).enumerate() {
+        let mut body = (num as u16).to_be_bytes().to_vec();
+        body.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        body.extend_from_slice(chunk);
+        client.send(b'k', &body).await;
+    }
+    let closed = client.send(b'z', &[]).await;
+
+    let reply = client.reply(opened).await;
+    assert_eq!(reply[0], b'F', "{reply:?}");
+    let reply = client.reply(closed).await;
+    assert_eq!(reply[0], b'Z', "{reply:?}");
+    assert_eq!(std::fs::read(&first).expect("the put file"), content);
+
+    let mut rename = sox_str(&first);
+    rename.extend_from_slice(&sox_str(&second));
+    let reply = client.request(b'b', &rename).await;
+
+    assert_eq!(reply[0], b'B', "{reply:?}");
+    assert!(!first.exists(), "the old name is still there");
+    assert_eq!(std::fs::read(&second).expect("the renamed file"), content);
+    let _ = std::fs::remove_file(&second);
+    server.stop().await;
+
+    let log = FILE_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let threads_of = |what: &str| -> Vec<std::thread::ThreadId> {
+        let lines = log.iter().filter(|(text, _)| text.contains(what));
+        lines.map(|(_, thread)| *thread).collect()
+    };
+    // A chunk only goes to the memory and stays in the packet round. Its
+    // line shows that the lines of the server's thread are seen here.
+    let chunks = threads_of("put chunk received");
+    assert_eq!(chunks, vec![servers_thread; 2], "{log:?}");
+    for what in ["fileOpen", "fileClose", "fileRename"] {
+        let threads = threads_of(what);
+        assert!(!threads.is_empty(), "no log line of {what}: {log:?}");
+        assert!(
+            !threads.contains(&servers_thread),
+            "{what} ran on the server's thread: {log:?}"
+        );
+    }
 }
