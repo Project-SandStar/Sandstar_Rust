@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.34.0] — 2026-12-27
+
 ### Changed
 - **The installed service keeps its IPC socket in its runtime directory** (R-89, S-163). The unit now passes `--socket /var/run/sandstar/sandstar-engine.sock`, beside the PID file; it was the server's default, `/tmp/sandstar-engine.sock`. Every local user can write into `/tmp`: a file put at that name before the service started could not be removed by the service, the bind failed and the service did not start. `/var/run/sandstar` is made by systemd for the service (`RuntimeDirectory`) and only the service user can write into it. The server's own default is unchanged, for a server started by hand. The flag in the unit takes precedence over a `SANDSTAR_SOCKET` set in a drop-in.
 - **`sandstar-cli` looks for the engine at `/var/run/sandstar/sandstar-engine.sock` first** and takes `/tmp/sandstar-engine.sock` only when there is no socket there, saying so on stderr (`note: no engine socket at …; using …`). `--socket` is used as given. With the service running, a server started by hand beside it is reached only with `--socket /tmp/sandstar-engine.sock`; before, it was the service's socket that such a server took over. A script that names the socket in `/tmp` itself has to be changed to the new path, or to no `--socket` at all.
