@@ -7016,19 +7016,50 @@ pub fn release_stale_file_xfer(live_sessions: &[u16], idle: Duration) {
 const SOX_CHUNK_SIZE: usize = 256;
 const KITS_BASE_DIR: &str = "/home/eacio/sandstar/etc/kits";
 const MANIFESTS_DIR: &str = "/home/eacio/sandstar/etc/manifests";
-/// Allowed directories for file writes (put operations).
-const WRITE_ALLOWED_DIRS: &[&str] = &[MANIFESTS_DIR, "/home/eacio/sandstar/etc/config", "/tmp"];
+/// The directories a put or a rename may write into on the device.
+///
+/// `/tmp` is not one of them (R-15, S-162): every local user can write
+/// there, which is what a link placed between the check of a path and its
+/// use needs, and the engine's own IPC socket is there by default. A
+/// directory that other users can write into does not belong in this list.
+const WRITE_ALLOWED_DIRS: &[&str] = &[MANIFESTS_DIR, "/home/eacio/sandstar/etc/config"];
 
-/// Allowed write directories. Off Linux (Windows dev) the OS temp directory
-/// is added; on the device `TMPDIR` must not widen the list.
-fn allowed_write_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = WRITE_ALLOWED_DIRS.iter().map(PathBuf::from).collect();
-    if cfg!(not(target_os = "linux")) {
-        let temp = std::env::temp_dir();
-        if !dirs.contains(&temp) {
-            dirs.push(temp);
-        }
+/// Directories added with [`allow_writes_under`].
+static EXTRA_WRITE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Let SOX puts and renames write under `dir` as well, for the rest of the
+/// process.
+///
+/// The service does not call this: on the device the list is
+/// [`WRITE_ALLOWED_DIRS`] and nothing widens it. It is for a caller that
+/// runs the server outside the device's layout and has a directory of its
+/// own to write into, as the tests that drive the server over its socket.
+#[doc(hidden)]
+pub fn allow_writes_under(dir: &Path) {
+    let mut extra = crate::lock::lock_or_recover(&EXTRA_WRITE_DIRS, "SOX extra write dirs");
+    if !extra.iter().any(|d| d == dir) {
+        extra.push(dir.to_path_buf());
     }
+}
+
+fn device_write_dirs() -> Vec<PathBuf> {
+    WRITE_ALLOWED_DIRS.iter().map(PathBuf::from).collect()
+}
+
+/// Allowed write directories: the device's, and what was added with
+/// [`allow_writes_under`]. Off Linux (Windows dev) and in this crate's own
+/// tests the OS temp directory is added; on the device `TMPDIR` must not
+/// widen the list.
+fn allowed_write_dirs() -> Vec<PathBuf> {
+    let mut dirs = device_write_dirs();
+    if cfg!(any(test, not(target_os = "linux"))) {
+        dirs.push(std::env::temp_dir());
+    }
+    dirs.extend(
+        crate::lock::lock_or_recover(&EXTRA_WRITE_DIRS, "SOX extra write dirs")
+            .iter()
+            .cloned(),
+    );
     dirs
 }
 
@@ -13606,6 +13637,60 @@ mod tests {
             .to_string_lossy()
             .trim_end_matches(['/', '\\'])
             .to_string()
+    }
+
+    #[test]
+    fn the_devices_write_list_has_no_directory_every_user_can_write_into() {
+        let dirs = device_write_dirs();
+        // The temp directory, and with it the engine's IPC socket.
+        for refused in [
+            "/tmp",
+            "/tmp/x.bin",
+            "/tmp/sandstar-engine.sock",
+            "/var/tmp/x",
+        ] {
+            assert!(!under_any(Path::new(refused), &dirs), "{refused}");
+        }
+        for taken in [
+            "/home/eacio/sandstar/etc/config/points.csv",
+            "/home/eacio/sandstar/etc/manifests/control.xml",
+        ] {
+            assert!(under_any(Path::new(taken), &dirs), "{taken}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_into_the_temp_directory_is_refused_with_the_devices_list() {
+        let (write, read) = (device_write_dirs(), read_allowed_dirs());
+        let sub = format!("/tmp/sandstar_s162_{}", std::process::id());
+        let in_sub = format!("{sub}/f.bin");
+        for path in ["/tmp/s162.bin", "/tmp/sandstar-engine.sock", &in_sub] {
+            for use_ in [PathUse::WriteCheck, PathUse::Write, PathUse::RenameSource] {
+                let res = validate_path_in(path, use_, &write, &read);
+                assert_eq!(res.err(), Some("invalid path"), "{path} as {use_:?}");
+            }
+        }
+        assert!(
+            !Path::new(&sub).exists(),
+            "no directory is created for a refused write"
+        );
+    }
+
+    #[test]
+    fn a_directory_added_for_writes_is_in_the_list_once_beside_the_devices() {
+        let _guard = lock_file_xfer();
+        let added = temp_path("s162_added");
+        allow_writes_under(&added);
+        allow_writes_under(&added);
+
+        let dirs = allowed_write_dirs();
+
+        assert_eq!(dirs.iter().filter(|d| **d == added).count(), 1);
+        assert!(under_any(&added.join("f.bin"), &dirs));
+        for kept in device_write_dirs() {
+            assert!(dirs.contains(&kept), "{kept:?} is still in the list");
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ Bugünkü durum: üretim servisi `0.0.0.0` üzerinde ve auth'suz çalışıyor (
 ## Dosya yolları
 - İstekten gelen yol önce normalize edilir, ardından allow-list ile kontrol edilir, **en son** dosya veya dizin işlemi yapılır. Örnekler: SOX `validate_path_in` (R-15, S-45) ve HTTP `/file/*` `read_checked` / `write_checked` (S-160); ortak yardımcılar `crates/sandstar-server/src/safe_fs.rs`.
 - Önek kontrolü string üzerinde değil, `Path::starts_with` ile ve kanonik yol üzerinde yapılır. `..` reddedilir; sembolik bağlantı izin verilen dizinin dışına çıkaramaz ve yazma hedefi olamaz.
+- Herkesin yazabildiği bir dizin (`/tmp`) yazma izin listesine konmaz (R-15, S-162). Denetim ile açma arasındaki yarış kabul edilen risktir. Koşulu: izin verilen dizinler (okuma dizinleri dahil), üstlerindeki ve altlarındaki her dizin yalnız servis kullanıcısına (ya da root'a) yazılabilir olmalı; kök dizinler bağlantı olmamalı (`SECURITY.md`, `DEPLOYMENT_CHECKLIST.md` §4).
 
 ## Uyumluluk
 SkySpark, Sedona editörü ve `/live` Fantom lehçesi istemcileri mevcut yolları, parametre adlarını ve yanıt biçimlerini bekler. Bunlar değiştirilmez; gerekirse alias eklenir.

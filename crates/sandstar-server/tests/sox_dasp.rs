@@ -435,10 +435,33 @@ async fn what_a_client_added_is_saved_when_the_server_ends() {
     assert!(saved.contains("keptOverRestart"), "{saved}");
 }
 
-/// A file the test puts: in the temp directory, which takes SOX writes on
-/// every platform the tests run on.
-fn put_file(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("sandstar_s161_{}_{name}", std::process::id()))
+/// A directory of the test's own that the server takes SOX writes in. The
+/// device's list has no place the tests can write to, and the temp
+/// directory itself is not in it on Linux (S-162).
+fn put_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    sandstar_server::sox::sox_handlers::allow_writes_under(dir.path());
+    dir
+}
+
+/// A SOX `fileOpen` for a put: str method, str uri, i4 size, u2 chunk
+/// size, end of headers.
+fn open_put(path: &std::path::Path, size: usize) -> Vec<u8> {
+    let mut open = b"p\0".to_vec();
+    open.extend_from_slice(&sox_str(path));
+    open.extend_from_slice(&(size as u32).to_be_bytes());
+    open.extend_from_slice(&256u16.to_be_bytes());
+    open.push(0);
+    open
+}
+
+/// The text of an error reply (`!`, reply number, str).
+#[cfg(target_os = "linux")]
+fn error_text(reply: &[u8]) -> String {
+    assert_eq!(reply[0], b'!', "not an error reply: {reply:?}");
+    let text = reply.get(2..).unwrap_or(&[]);
+    let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
+    String::from_utf8_lossy(&text[..end]).into_owned()
 }
 
 /// `path` and a NUL, as a SOX string.
@@ -499,18 +522,11 @@ async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
     let servers_thread = std::thread::current().id();
     let _ = tracing::subscriber::set_global_default(FileLog);
     let (server, mut client) = Server::start_alone().await;
-    let (first, second) = (put_file("put.bin"), put_file("renamed.bin"));
-    let _ = std::fs::remove_file(&first);
-    let _ = std::fs::remove_file(&second);
+    let dir = put_dir();
+    let (first, second) = (dir.path().join("put.bin"), dir.path().join("renamed.bin"));
     let content: Vec<u8> = (0..300u16).map(|i| (i % 251) as u8).collect();
 
-    // fileOpen: str method, str uri, i4 size, u2 chunk size, end of headers.
-    let mut open = b"p\0".to_vec();
-    open.extend_from_slice(&sox_str(&first));
-    open.extend_from_slice(&(content.len() as u32).to_be_bytes());
-    open.extend_from_slice(&256u16.to_be_bytes());
-    open.push(0);
-    let opened = client.send(b'f', &open).await;
+    let opened = client.send(b'f', &open_put(&first, content.len())).await;
     for (num, chunk) in content.chunks(256).enumerate() {
         let mut body = (num as u16).to_be_bytes().to_vec();
         body.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
@@ -532,7 +548,6 @@ async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
     assert_eq!(reply[0], b'B', "{reply:?}");
     assert!(!first.exists(), "the old name is still there");
     assert_eq!(std::fs::read(&second).expect("the renamed file"), content);
-    let _ = std::fs::remove_file(&second);
     server.stop().await;
 
     let log = FILE_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -552,4 +567,50 @@ async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
             "{what} ran on the server's thread: {log:?}"
         );
     }
+}
+
+/// The temp directory is not a place for SOX writes on the device (R-15,
+/// S-162): every local user can write there, and the engine's IPC socket
+/// is there. Seen from the socket on Linux only: off Linux the server takes
+/// the temp directory, for development.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_put_or_a_rename_into_the_temp_directory_is_refused() {
+    let (server, mut client) = Server::start_alone().await;
+    let dir = put_dir();
+    let kept = dir.path().join("kept.bin");
+    let refused =
+        std::path::PathBuf::from(format!("/tmp/sandstar_s162_{}.bin", std::process::id()));
+    let socket = std::path::Path::new("/tmp/sandstar-engine.sock");
+
+    for target in [refused.as_path(), socket] {
+        let reply = client.request(b'f', &open_put(target, 4)).await;
+        assert_eq!(error_text(&reply), "invalid path", "put to {target:?}");
+    }
+
+    // A file in a directory that is taken, to have something to rename.
+    let reply = client.request(b'f', &open_put(&kept, 4)).await;
+    assert_eq!(reply[0], b'F', "{reply:?}");
+    let mut chunk = vec![0, 0, 0, 4];
+    chunk.extend_from_slice(b"kept");
+    client.send(b'k', &chunk).await;
+    let reply = client.request(b'z', &[]).await;
+    assert_eq!(reply[0], b'Z', "{reply:?}");
+
+    for target in [refused.as_path(), socket] {
+        let mut rename = sox_str(&kept);
+        rename.extend_from_slice(&sox_str(target));
+        let reply = client.request(b'b', &rename).await;
+        assert_eq!(error_text(&reply), "invalid path", "rename to {target:?}");
+    }
+
+    assert_eq!(
+        std::fs::read(&kept).expect("the file that was put"),
+        b"kept"
+    );
+    assert!(
+        !refused.exists(),
+        "a file was written into the temp directory"
+    );
+    server.stop().await;
 }
