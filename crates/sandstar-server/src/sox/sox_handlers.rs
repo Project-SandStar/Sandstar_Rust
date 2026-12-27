@@ -6809,6 +6809,8 @@ pub fn handle_sox_request_with_dyn(
 // ---- SOX File Transfer ----
 
 use std::path::{Component, PathBuf};
+
+use crate::safe_fs::{resolve_existing, under_any, write_atomic};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -7076,45 +7078,10 @@ enum PathUse {
     RenameSource,
 }
 
-/// `path` is one of `dirs` or below it, compared by path components
-/// (`/tmp` does not admit `/tmpX`).
-fn under_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| path.starts_with(d))
-}
-
 /// `dirs` with links resolved, as far as they exist: the existing part is
 /// canonicalized and the missing rest appended.
 fn canonical_dirs(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, &'static str> {
     dirs.iter().map(|d| resolve_existing(d)).collect()
-}
-
-/// `path` with its longest existing prefix canonicalized (links resolved)
-/// and the remaining, not yet existing components appended. Where a
-/// missing directory would really be created. A stat error is an error,
-/// never "missing".
-fn resolve_existing(path: &Path) -> Result<PathBuf, &'static str> {
-    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    for anc in path.ancestors() {
-        match anc.try_exists() {
-            Ok(true) => {
-                let mut out = std::fs::canonicalize(anc).map_err(|e| {
-                    tracing::warn!(path = ?anc, err = %e, "SOX: cannot resolve path");
-                    "invalid path"
-                })?;
-                out.extend(rest.iter().rev());
-                return Ok(out);
-            }
-            Ok(false) => match anc.file_name() {
-                Some(name) => rest.push(name),
-                None => return Err("invalid path"),
-            },
-            Err(e) => {
-                tracing::warn!(path = ?anc, err = %e, "SOX: cannot stat path");
-                return Err("invalid path");
-            }
-        }
-    }
-    Err("invalid path")
 }
 
 /// Check a resolved path before any file system change (R-15).
@@ -7201,42 +7168,6 @@ fn validate_path_in(
         Err(_) if use_ == PathUse::RenameSource => Err("not found"),
         Err(_) => Ok(full),
     }
-}
-
-/// Write `data` to `path` atomically: a new temp file in the same
-/// directory (never an existing file or link), flushed, then renamed over
-/// the target, and the directory flushed after that. A failure leaves the
-/// old file as it was.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("no parent directory"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".sox-{}.tmp", std::process::id()));
-    let tmp = dir.join(tmp_name);
-
-    let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    match result {
-        // So that the rename itself survives a power cut (S-140).
-        Ok(()) => super::durable::sync_dir_of(path),
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp); // best effort; the error below is what counts
-        }
-    }
-    result
 }
 
 /// fileOpen ('f') — open a file for get (reading) or put (writing).
@@ -13754,23 +13685,6 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(&outside);
-    }
-
-    #[test]
-    fn write_atomic_replaces_the_file_and_leaves_no_temp() {
-        let dir = temp_path("atomic");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let file = dir.join("cfg.xml");
-        std::fs::write(&file, b"old").expect("old");
-        write_atomic(&file, b"new content").expect("write");
-        assert_eq!(std::fs::read(&file).expect("read"), b"new content");
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("ls").count(),
-            1,
-            "no temp file left"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- Persistence tests ----
