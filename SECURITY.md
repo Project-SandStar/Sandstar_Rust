@@ -46,6 +46,11 @@ Every deployment should at minimum:
 - Set `--auth-token` **or** `--auth-user`/`--auth-pass` (SCRAM). Bearer-only is accepted but SCRAM is preferred on modern deployments.
 - Leave `--rate-limit` at the default 100 req/s unless there is a specific reason to widen it.
 - For cluster nodes: populate `ClusterConfig.{cert_path, key_path, ca_path}` to require mTLS. Plain WS cluster traffic is allowed only for local-testing setups.
+- Keep the directories the service reads and writes on request out of the reach of other local users: the `/file/*` root if one is set, the SOX write directories `/home/eacio/sandstar/etc/manifests` and `/home/eacio/sandstar/etc/config`, and `/home/eacio/sandstar/etc/kits`, which SOX reads from. For each of them:
+  - the directory is a real directory, not a link, owned by the service user;
+  - neither it, nor any directory above it up to `/`, nor any directory below it has a write bit for group or others.
+
+  A request's path is checked (no `..`, no link out of the directory) before the file is opened, and both steps go by path. A local user who can write into one of these directories, into one below it or into one above it can put a link in the place of a part of the path, between the two steps or before them, and have the service read or write elsewhere. This is accepted rather than closed (the device's kernel, 4.9, has no `openat2`); a directory that every user can write into, such as `/tmp`, is therefore never in a write list.
 - Keep `dpkg` updated to apply the latest minor version.
 
 See `README.md` §"Security" for the full list of middleware in force.

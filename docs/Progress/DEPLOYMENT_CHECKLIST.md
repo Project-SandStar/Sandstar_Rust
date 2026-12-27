@@ -63,6 +63,9 @@ cargo arm-deb --no-strip
 - Service: `systemctl status sandstar-engine`, `systemctl cat sandstar-engine` (shows drop-ins).
 - Conffiles: compare `md5sum` of the four conffiles on the device with the files in `etc/` of the commit you build. Decide in advance whether to keep or replace each one that differs.
 - Disk space: `df -h /home /var/log`.
+- Directories the service reads and writes on request (`SECURITY.md`, hardening): `etc/manifests`, `etc/config` and `etc/kits` under `/home/eacio/sandstar`, and the `/file/*` root if the unit sets one. Another local user who can write into one of them, above it or below it can redirect a SOX or `/file/*` read or write.
+  - `namei -l /home/eacio/sandstar/etc/config` (and the others): every part is a directory (`d`, no link) owned by root or by the unit's `User`, with no write bit for group or others.
+  - `find /home/eacio/sandstar/etc/manifests /home/eacio/sandstar/etc/config /home/eacio/sandstar/etc/kits -type d -perm /022` prints nothing. (A link below one of them is not a fault: the service refuses to follow it out of the directory.)
 
 ## 5. Backup (mandatory, before every deploy)
 
