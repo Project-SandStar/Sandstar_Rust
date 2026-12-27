@@ -7575,6 +7575,116 @@ fn handle_file_rename(req: &SoxRequest) -> SoxResponse {
 }
 
 /// Create an error response with a message.
+/// How long the handler of a SOX file request that goes to the disk is
+/// waited for. The SOX loop takes no packet while it waits, so a disk that
+/// does not answer must not hold it for good; a client's `save` is waited
+/// for as long ([`SAVE_WAIT`]).
+pub const FILE_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A SOX file request whose handler goes to the disk, taken out of the
+/// packet round before its handler runs (R-15, S-161).
+pub struct DiskFileRequest {
+    request: SoxRequest,
+    session: u16,
+}
+
+impl DiskFileRequest {
+    /// Run the handler and give its answer. The handler runs on a blocking
+    /// thread; call with the tree's lock let go. The answer is an error
+    /// when the handler has not ended in [`FILE_REQUEST_WAIT`].
+    pub async fn answer(self) -> SoxResponse {
+        answer_off_thread(
+            self.request,
+            self.session,
+            handle_disk_file_request,
+            FILE_REQUEST_WAIT,
+        )
+        .await
+    }
+}
+
+/// The file request that goes to the disk: `fileOpen` (path checks, and
+/// the whole file read for a get), `fileClose` (a put is written and
+/// flushed) and `fileRename`. `None` for any other request: `fileRead`,
+/// `fileWrite` and the `k` chunks of a put only touch the transfer kept in
+/// memory.
+///
+/// The loop that owns the socket calls this, ends its packet round, lets
+/// the tree's lock go and waits for [`DiskFileRequest::answer`], so the
+/// file work runs neither under the lock nor on the runtime thread.
+pub fn disk_file_request(req: &SoxRequest, session: u16) -> Option<DiskFileRequest> {
+    matches!(
+        req.cmd,
+        SoxCmd::FileOpen | SoxCmd::FileClose | SoxCmd::FileRename
+    )
+    .then(|| DiskFileRequest {
+        request: req.clone(),
+        session,
+    })
+}
+
+fn handle_disk_file_request(req: &SoxRequest, session: u16) -> SoxResponse {
+    match req.cmd {
+        SoxCmd::FileOpen => handle_file_open(req, session),
+        SoxCmd::FileClose => handle_file_close(req, session),
+        SoxCmd::FileRename => handle_file_rename(req),
+        // INVARIANT: `disk_file_request` takes the three commands above only.
+        _ => error_msg(req.cmd, req.req_id, "unsupported command"),
+    }
+}
+
+/// `handler` run on a blocking thread, waited for up to `wait`. The client
+/// is answered as an error, and not left waiting, when the handler ended
+/// early (its task was cancelled, or it panicked in a build that unwinds)
+/// or has not ended in `wait`.
+///
+/// A handler that is not waited for any longer cannot be stopped: it goes
+/// on, and what it does when the disk answers (a put written, a file
+/// renamed, a transfer opened) happens after the client was told
+/// `timed out`. Its end is logged; a transfer it opens is dropped by the
+/// idle check.
+async fn answer_off_thread(
+    request: SoxRequest,
+    session: u16,
+    handler: fn(&SoxRequest, u16) -> SoxResponse,
+    wait: std::time::Duration,
+) -> SoxResponse {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (cmd, req_id) = (request.cmd, request.req_id);
+    let given_up = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&given_up);
+    let task = tokio::task::spawn_blocking(move || {
+        let response = handler(&request, session);
+        if seen.load(Ordering::SeqCst) {
+            tracing::warn!(
+                session,
+                cmd = cmd as u8,
+                refused = response.cmd == b'!',
+                "SOX: file request ended after its wait; the client was told it timed out"
+            );
+        }
+        response
+    });
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            tracing::error!(session, cmd = cmd as u8, err = %e, "SOX: file request did not finish");
+            error_msg(cmd, req_id, "internal error")
+        }
+        Err(_) => {
+            given_up.store(true, Ordering::SeqCst);
+            tracing::error!(
+                session,
+                cmd = cmd as u8,
+                waited_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "SOX: file request has not ended and is not waited for any longer"
+            );
+            error_msg(cmd, req_id, "timed out")
+        }
+    }
+}
+
 fn error_msg(cmd: SoxCmd, req_id: u8, msg: &str) -> SoxResponse {
     let mut resp = SoxResponse::error(cmd, req_id);
     resp.write_str(msg);
@@ -13051,6 +13161,127 @@ mod tests {
     fn write(session: u16, chunk_num: u16, data: &[u8]) -> SoxResponse {
         let payload = build_file_write_chunk_payload(chunk_num, data);
         handle_file_write(&req(SoxCmd::FileWrite, payload), session)
+    }
+
+    /// A runtime with one thread, as the server's.
+    fn on_one_thread<R>(work: impl std::future::Future<Output = R>) -> R {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    /// Longer than any handler of these tests takes.
+    const LONG: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn only_the_file_requests_that_go_to_the_disk_are_taken_off_the_thread() {
+        let taken = |cmd| disk_file_request(&req(cmd, vec![]), OWNER).is_some();
+        for cmd in [SoxCmd::FileOpen, SoxCmd::FileClose, SoxCmd::FileRename] {
+            assert!(taken(cmd), "{cmd:?} goes to the disk");
+        }
+        for cmd in [
+            SoxCmd::FileRead,
+            SoxCmd::FileWrite,
+            SoxCmd::Invoke,
+            SoxCmd::Write,
+            SoxCmd::ReadComp,
+            SoxCmd::ReadProp,
+            SoxCmd::Add,
+            SoxCmd::Delete,
+            SoxCmd::Rename,
+            SoxCmd::Subscribe,
+        ] {
+            assert!(!taken(cmd), "{cmd:?} is answered in the packet round");
+        }
+    }
+
+    #[test]
+    fn a_disk_file_request_is_handled_off_the_runtime_thread() {
+        fn names_its_thread(req: &SoxRequest, _session: u16) -> SoxResponse {
+            let mut resp = SoxResponse::success(req.cmd, req.req_id);
+            resp.write_str(&format!("{:?}", std::thread::current().id()));
+            resp
+        }
+        let here = format!("{:?}", std::thread::current().id());
+
+        let resp = on_one_thread(answer_off_thread(
+            req(SoxCmd::FileClose, vec![]),
+            OWNER,
+            names_its_thread,
+            LONG,
+        ));
+
+        assert_eq!((resp.cmd, resp.req_id), (b'Z', 7));
+        let there = String::from_utf8_lossy(&resp.payload);
+        assert_ne!(there.trim_end_matches('\0'), here);
+    }
+
+    #[test]
+    fn a_file_handler_that_does_not_finish_is_answered_as_an_error() {
+        fn dies(_req: &SoxRequest, _session: u16) -> SoxResponse {
+            panic!("the handler dies: expected in this test")
+        }
+
+        let resp = on_one_thread(answer_off_thread(
+            req(SoxCmd::FileOpen, vec![]),
+            OWNER,
+            dies,
+            LONG,
+        ));
+
+        assert_eq!(resp.req_id, 7);
+        assert_eq!(err_text(&resp), "internal error");
+    }
+
+    #[test]
+    fn a_file_handler_that_hangs_is_answered_as_timed_out_after_the_wait() {
+        fn hangs(req: &SoxRequest, _session: u16) -> SoxResponse {
+            std::thread::sleep(Duration::from_secs(1));
+            SoxResponse::success(req.cmd, req.req_id)
+        }
+        let wait = Duration::from_millis(40);
+        let asked = std::time::Instant::now();
+
+        // The answer is taken inside the runtime: its end waits for the
+        // handler, which goes on.
+        let (resp, answered_in) = on_one_thread(async {
+            let resp = answer_off_thread(req(SoxCmd::FileClose, vec![]), OWNER, hangs, wait).await;
+            (resp, asked.elapsed())
+        });
+
+        assert_eq!(resp.req_id, 7);
+        assert_eq!(err_text(&resp), "timed out");
+        assert!(
+            answered_in >= wait && answered_in < Duration::from_secs(1),
+            "answered in {answered_in:?}"
+        );
+    }
+
+    #[test]
+    fn a_put_closed_off_the_thread_is_on_the_disk_when_it_is_answered() {
+        let _guard = lock_file_xfer();
+        let path = temp_path("s161_off_thread.bin");
+        let _ = std::fs::remove_file(&path);
+        let answer = |cmd, payload| {
+            let asked = disk_file_request(&req(cmd, payload), OWNER).expect("a disk request");
+            asked.answer()
+        };
+        let open = build_file_open_payload("p", &path.to_string_lossy(), 5, 256);
+
+        // The file is read inside the runtime: the end of the runtime waits
+        // for a write that is still going, and would hide an answer that
+        // came before the file.
+        let on_disk = on_one_thread(async {
+            assert_eq!(answer(SoxCmd::FileOpen, open).await.cmd, b'F');
+            assert_eq!(write(OWNER, 0, b"hello").cmd, b'H');
+            assert_eq!(answer(SoxCmd::FileClose, vec![]).await.cmd, b'Z');
+            std::fs::read(&path)
+        });
+
+        assert_eq!(on_disk.expect("the put file"), b"hello");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
