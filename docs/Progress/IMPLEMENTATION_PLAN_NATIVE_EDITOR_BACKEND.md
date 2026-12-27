@@ -235,6 +235,12 @@ and drive-letter rejection, NUL rejection, empty path, content-type
 mapping, async 503-without-root, and a full PUT→GET round-trip through
 `tempfile::TempDir`.
 
+**Since S-160 (R-15):** the syntax check above is the first of two steps.
+The root and the target are also resolved to their real location, so a
+symbolic link inside the root cannot lead out of it; a `PUT` is checked
+before a directory is created, refuses a link or a directory as target, and
+writes atomically. Route behaviour: `OVERVIEW.md` §3.
+
 **Deferred to a follow-up phase (none block editor bring-up):**
 - `POST /file/sox/fileOpen|fileChunk|fileClose` — SOX chunked transfer.
   HTTP bodies aren't MTU-bound the way DASP UDP frames are, so the editor's
