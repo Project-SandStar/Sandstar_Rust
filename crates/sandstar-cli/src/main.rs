@@ -23,14 +23,12 @@ use serde_json::json;
 #[derive(Parser)]
 #[command(name = "sandstar-cli", about = "Sandstar engine CLI tools")]
 struct Cli {
-    /// Engine server address (Unix socket path or host:port).
-    #[arg(
-        short,
-        long,
-        default_value_t = default_socket_path(),
-        global = true
-    )]
-    socket: String,
+    /// Engine server address (Unix socket path or host:port). Without it:
+    /// on Unix the installed service's socket,
+    /// /var/run/sandstar/sandstar-engine.sock, or /tmp/sandstar-engine.sock
+    /// when there is none there; 127.0.0.1:9813 elsewhere.
+    #[arg(short, long, global = true)]
+    socket: Option<String>,
 
     /// Output response as JSON instead of human-readable text.
     #[arg(long, global = true)]
@@ -40,11 +38,52 @@ struct Cli {
     command: Commands,
 }
 
-fn default_socket_path() -> String {
-    if cfg!(unix) {
-        "/tmp/sandstar-engine.sock".to_string()
-    } else {
-        "127.0.0.1:9813".to_string()
+/// Where the engine's socket is looked for on Unix when `--socket` is not
+/// given, the wanted one first: the installed service's (its unit passes
+/// this path, in a directory only the service can write into), then the
+/// server's own default, which a server started by hand uses (R-89).
+const UNIX_SOCKETS: [&str; 2] = [
+    "/var/run/sandstar/sandstar-engine.sock",
+    "/tmp/sandstar-engine.sock",
+];
+
+/// The engine's address elsewhere.
+const TCP_ADDRESS: &str = "127.0.0.1:9813";
+
+/// The engine's address and, when there is something to say about it, a
+/// note for stderr. `given` (`--socket`) is used as it is. Without it, on
+/// Unix the first of `UNIX_SOCKETS` that `exists`; taking the second one
+/// is noted, since the engine is then not where the installed service has
+/// it. Elsewhere `TCP_ADDRESS`.
+fn engine_address(
+    given: Option<&str>,
+    unix: bool,
+    exists: impl Fn(&str) -> bool,
+) -> (String, Option<String>) {
+    if let Some(address) = given {
+        return (address.to_string(), None);
+    }
+    if !unix {
+        return (TCP_ADDRESS.to_string(), None);
+    }
+    let (path, fell_back) = pick_socket(&UNIX_SOCKETS, exists);
+    let note = fell_back.then(|| {
+        format!(
+            "note: no engine socket at {}; using {path} (is the service running?)",
+            UNIX_SOCKETS[0]
+        )
+    });
+    (path.to_string(), note)
+}
+
+/// The first of `candidates` that is there, and whether an earlier one was
+/// passed over for it. When none is there, the first one: the error then
+/// names the place the engine should be at.
+fn pick_socket<'a>(candidates: &[&'a str], exists: impl Fn(&str) -> bool) -> (&'a str, bool) {
+    let found = candidates.iter().enumerate().find(|(_, p)| exists(p));
+    match found {
+        Some((index, path)) => (path, index > 0),
+        None => (candidates.first().copied().unwrap_or_default(), false),
     }
 }
 
@@ -141,12 +180,6 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
 
-    // Health is a composite command — issues multiple IPC calls.
-    if matches!(&cli.command, Commands::Health) {
-        run_health(&cli.socket, cli.json);
-        return;
-    }
-
     // ConvertSax is a local command — no IPC needed.
     if let Commands::ConvertSax { sax_file, output } = &cli.command {
         match sax_converter::convert_sax_to_toml(sax_file) {
@@ -172,6 +205,21 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    // Every other command goes to the engine. The note is for stderr only:
+    // stdout stays what `--json` promises.
+    let (socket, note) = engine_address(cli.socket.as_deref(), cfg!(unix), |p| {
+        std::path::Path::new(p).exists()
+    });
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+
+    // Health is a composite command — issues multiple IPC calls.
+    if matches!(&cli.command, Commands::Health) {
+        run_health(&socket, cli.json);
+        return;
     }
 
     let cmd = match &cli.command {
@@ -221,7 +269,7 @@ fn main() {
         Commands::ConvertSax { .. } => unreachable!("handled above"),
     };
 
-    match client::send_command(&cli.socket, &cmd) {
+    match client::send_command(&socket, &cmd) {
         Ok(response) => print_response(response, cli.json),
         Err(e) => {
             if cli.json {
@@ -230,7 +278,7 @@ fn main() {
             } else {
                 eprintln!("error: {}", e);
                 eprintln!("  is the engine server running?");
-                eprintln!("  socket: {}", cli.socket);
+                eprintln!("  socket: {}", socket);
             }
             std::process::exit(1);
         }
@@ -883,21 +931,152 @@ mod tests {
         assert_eq!(channel_type_category(&make("SomeNewType")), "Other");
     }
 
+    const SERVICE_SOCKET: &str = "/var/run/sandstar/sandstar-engine.sock";
+    const TMP_SOCKET: &str = "/tmp/sandstar-engine.sock";
+
     #[test]
-    fn test_default_socket_address() {
+    fn no_socket_option_is_not_an_address_yet() {
         let cli = try_parse(&["sandstar-cli", "status"]).unwrap();
-        let expected = if cfg!(unix) {
-            "/tmp/sandstar-engine.sock"
-        } else {
-            "127.0.0.1:9813"
+        assert_eq!(cli.socket, None);
+    }
+
+    #[test]
+    fn a_given_socket_is_used_as_it_is_and_nothing_is_looked_for() {
+        let never = |_: &str| -> bool { panic!("no place is looked at") };
+        assert_eq!(
+            engine_address(Some("/somewhere/else.sock"), true, never),
+            ("/somewhere/else.sock".to_string(), None)
+        );
+        assert_eq!(
+            engine_address(Some("127.0.0.1:5000"), false, never),
+            ("127.0.0.1:5000".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn on_unix_the_services_socket_is_the_address_when_it_is_there() {
+        let both = |_: &str| true;
+        assert_eq!(
+            engine_address(None, true, both),
+            (SERVICE_SOCKET.to_string(), None)
+        );
+        let only_the_services = |p: &str| p == SERVICE_SOCKET;
+        assert_eq!(
+            engine_address(None, true, only_the_services),
+            (SERVICE_SOCKET.to_string(), None)
+        );
+    }
+
+    #[test]
+    fn on_unix_the_socket_in_tmp_is_taken_with_a_note_when_the_services_is_not_there() {
+        let only_tmp = |p: &str| p == TMP_SOCKET;
+        let (address, note) = engine_address(None, true, only_tmp);
+        assert_eq!(address, TMP_SOCKET);
+        let note = note.expect("falling back is said");
+        assert!(note.starts_with("note: "), "{note}");
+        assert!(
+            note.contains(SERVICE_SOCKET) && note.contains(TMP_SOCKET),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn on_unix_with_no_socket_anywhere_the_services_place_is_named() {
+        let none = |_: &str| false;
+        assert_eq!(
+            engine_address(None, true, none),
+            (SERVICE_SOCKET.to_string(), None)
+        );
+    }
+
+    #[test]
+    fn off_unix_the_address_is_the_tcp_one_and_no_place_is_looked_at() {
+        let never = |_: &str| -> bool { panic!("no place is looked at") };
+        assert_eq!(
+            engine_address(None, false, never),
+            ("127.0.0.1:9813".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn picking_from_no_candidates_gives_an_empty_address() {
+        assert_eq!(pick_socket(&[], |_| true), ("", false));
+    }
+
+    /// The `ExecStart` command of a unit, its continued lines joined and
+    /// the comment lines among them left out.
+    fn exec_start(unit: &str) -> Vec<&str> {
+        let mut words = Vec::new();
+        let mut lines = unit.lines().map(str::trim);
+        while let Some(line) = lines.next() {
+            let Some(first) = line.strip_prefix("ExecStart=") else {
+                continue;
+            };
+            let mut part = first;
+            loop {
+                words.extend(part.trim_end_matches('\\').split_whitespace());
+                if !part.ends_with('\\') {
+                    break;
+                }
+                // A comment line inside the command gives it nothing.
+                match lines.find(|l| !l.starts_with(['#', ';'])) {
+                    Some(next) => part = next,
+                    None => break,
+                }
+            }
+            break;
+        }
+        words
+    }
+
+    #[test]
+    fn exec_start_reads_only_the_command_and_its_continued_lines() {
+        let unit = "# --socket /tmp/a\nExecStart=/bin/x \\\n  --pid-file /run/p \\\n  --log x\n--socket /tmp/b\n";
+        assert_eq!(
+            exec_start(unit),
+            ["/bin/x", "--pid-file", "/run/p", "--log", "x"]
+        );
+        assert_eq!(
+            exec_start("ExecStart=/bin/x \\\n# --socket /tmp/c \\\n  --log x\n"),
+            ["/bin/x", "--log", "x"]
+        );
+        assert!(exec_start("Restart=on-failure\n").is_empty());
+    }
+
+    /// The unit that is installed on the device: the CLI looks first where
+    /// it puts the socket, and that is not a place other users can write to.
+    #[test]
+    fn the_unit_puts_the_socket_where_the_cli_looks_first() {
+        let unit = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../etc/sandstar-engine.service"
+        ));
+        let command = exec_start(unit);
+        let value_of = |flag: &str| -> &str {
+            let at = command.iter().position(|word| *word == flag);
+            at.and_then(|i| command.get(i + 1))
+                .copied()
+                .unwrap_or_default()
         };
-        assert_eq!(cli.socket, expected);
+        let socket = value_of("--socket");
+        let pid_file = value_of("--pid-file");
+        let dir_of = |p: &str| p.rsplit_once('/').map(|(dir, _)| dir.to_string());
+
+        assert_eq!(socket, SERVICE_SOCKET);
+        assert_eq!(UNIX_SOCKETS, [SERVICE_SOCKET, TMP_SOCKET]);
+        assert_eq!(dir_of(socket), dir_of(pid_file), "beside the pid file");
+        assert_eq!(dir_of(socket).as_deref(), Some("/var/run/sandstar"));
+        assert!(
+            unit.lines()
+                .any(|l| l.trim() == "RuntimeDirectory=sandstar"),
+            "systemd makes that directory for the service"
+        );
     }
 
     #[test]
     fn test_custom_socket() {
         let cli = try_parse(&["sandstar-cli", "-s", "127.0.0.1:5000", "status"]).unwrap();
-        assert_eq!(cli.socket, "127.0.0.1:5000");
+        assert_eq!(cli.socket.as_deref(), Some("127.0.0.1:5000"));
     }
 
     #[test]

@@ -384,6 +384,9 @@ async fn run_sox_server(
         // A `save` a client asked for in this round. It ends the round: the
         // file is written below, once the tree's lock is let go (S-132).
         let mut save_asked: Option<(u16, sox_handlers::SaveInvoke)> = None;
+        // A file request that goes to the disk. It ends the round too: its
+        // handler runs below, off this thread and without the lock (S-161).
+        let mut file_asked: Option<(u16, sox_handlers::DiskFileRequest)> = None;
         {
             let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
             while packets_this_round < 16 {
@@ -429,6 +432,12 @@ async fn run_sox_server(
                             // snapshot is taken here and the round ends.
                             if let Some(asked) = sox_handlers::save_invoke(&request, &tree) {
                                 save_asked = Some((session_id, asked));
+                                break;
+                            }
+                            if let Some(asked) =
+                                sox_handlers::disk_file_request(&request, session_id)
+                            {
+                                file_asked = Some((session_id, asked));
                                 break;
                             }
 
@@ -653,6 +662,15 @@ async fn run_sox_server(
         // the file is on disk or with the error. The packets left in the
         // socket are taken in the next round.
         if let Some((session_id, asked)) = save_asked {
+            let response = asked.answer().await;
+            if let Err(e) = transport.send_to_session(session_id, &response.to_bytes()) {
+                debug!(session = session_id, "SOX: failed to send response: {e}");
+            }
+        }
+
+        // A file request that reads or writes the disk: the same way. Only
+        // one of the two is set in a round, since each ends it.
+        if let Some((session_id, asked)) = file_asked {
             let response = asked.answer().await;
             if let Err(e) = transport.send_to_session(session_id, &response.to_bytes()) {
                 debug!(session = session_id, "SOX: failed to send response: {e}");

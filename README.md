@@ -2,7 +2,7 @@
 
 Embedded IoT control engine for BeagleBone, replacing a C/C++ system.
 
-**Version:** 2.33.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.32.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,659 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
+**Version:** 2.34.0 (see [`CHANGELOG.md`](CHANGELOG.md)) · **Production:** one field BeagleBone running 2.33.0 (local I/O + control loop; the BACnet and MQTT drivers are available but not configured on it) · **Tests:** 3,695 passing, 0 clippy warnings · **Dependencies:** 0 C/C++ (pure Rust, no FFI)
 
 ## Overview
 
@@ -104,7 +104,7 @@ Set via `--config-dir` or `SANDSTAR_CONFIG_DIR`; contains:
 | `--scode-path` | `SANDSTAR_SCODE_PATH` | (none) | Sedona scode image path |
 | `--log-level` | `RUST_LOG` | info | Log level filter |
 | `--log-file` | `SANDSTAR_LOG_FILE` | (none) | Log file path |
-| `--socket`, `-s` | `SANDSTAR_SOCKET` | (platform default) | IPC socket (UDS on Linux, TCP on Windows) |
+| `--socket`, `-s` | `SANDSTAR_SOCKET` | `/tmp/sandstar-engine.sock` on Unix, `127.0.0.1:9813` elsewhere | IPC socket (UDS on Linux, TCP on Windows). The installed unit passes `/var/run/sandstar/sandstar-engine.sock` |
 | `--no-rest` | | false | Disable REST API |
 | `--no-pid-file` | | false | Skip PID file creation |
 
@@ -264,7 +264,7 @@ cargo test -p sandstar-server
 cargo test -- --ignored
 ```
 
-3,659 tests across the workspace in 2.33.0 (3,633 in 2.32.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
+3,695 tests across the workspace in 2.34.0 (3,659 in 2.33.0). Platform-specific tests (sysfs GPIO, I2C, PWM) are gated behind `#[cfg(target_os = "linux")]`. Live-network tests (mDNS multicast) are marked `#[ignore]` and require a multicast-capable host.
 
 ## Development
 

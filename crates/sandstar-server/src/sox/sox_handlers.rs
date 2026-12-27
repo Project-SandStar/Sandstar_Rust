@@ -6809,6 +6809,8 @@ pub fn handle_sox_request_with_dyn(
 // ---- SOX File Transfer ----
 
 use std::path::{Component, PathBuf};
+
+use crate::safe_fs::{resolve_existing, under_any, write_atomic};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -7014,19 +7016,50 @@ pub fn release_stale_file_xfer(live_sessions: &[u16], idle: Duration) {
 const SOX_CHUNK_SIZE: usize = 256;
 const KITS_BASE_DIR: &str = "/home/eacio/sandstar/etc/kits";
 const MANIFESTS_DIR: &str = "/home/eacio/sandstar/etc/manifests";
-/// Allowed directories for file writes (put operations).
-const WRITE_ALLOWED_DIRS: &[&str] = &[MANIFESTS_DIR, "/home/eacio/sandstar/etc/config", "/tmp"];
+/// The directories a put or a rename may write into on the device.
+///
+/// `/tmp` is not one of them (R-15, S-162): every local user can write
+/// there, which is what a link placed between the check of a path and its
+/// use needs, and the engine's own IPC socket is there by default. A
+/// directory that other users can write into does not belong in this list.
+const WRITE_ALLOWED_DIRS: &[&str] = &[MANIFESTS_DIR, "/home/eacio/sandstar/etc/config"];
 
-/// Allowed write directories. Off Linux (Windows dev) the OS temp directory
-/// is added; on the device `TMPDIR` must not widen the list.
-fn allowed_write_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = WRITE_ALLOWED_DIRS.iter().map(PathBuf::from).collect();
-    if cfg!(not(target_os = "linux")) {
-        let temp = std::env::temp_dir();
-        if !dirs.contains(&temp) {
-            dirs.push(temp);
-        }
+/// Directories added with [`allow_writes_under`].
+static EXTRA_WRITE_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Let SOX puts and renames write under `dir` as well, for the rest of the
+/// process.
+///
+/// The service does not call this: on the device the list is
+/// [`WRITE_ALLOWED_DIRS`] and nothing widens it. It is for a caller that
+/// runs the server outside the device's layout and has a directory of its
+/// own to write into, as the tests that drive the server over its socket.
+#[doc(hidden)]
+pub fn allow_writes_under(dir: &Path) {
+    let mut extra = crate::lock::lock_or_recover(&EXTRA_WRITE_DIRS, "SOX extra write dirs");
+    if !extra.iter().any(|d| d == dir) {
+        extra.push(dir.to_path_buf());
     }
+}
+
+fn device_write_dirs() -> Vec<PathBuf> {
+    WRITE_ALLOWED_DIRS.iter().map(PathBuf::from).collect()
+}
+
+/// Allowed write directories: the device's, and what was added with
+/// [`allow_writes_under`]. Off Linux (Windows dev) and in this crate's own
+/// tests the OS temp directory is added; on the device `TMPDIR` must not
+/// widen the list.
+fn allowed_write_dirs() -> Vec<PathBuf> {
+    let mut dirs = device_write_dirs();
+    if cfg!(any(test, not(target_os = "linux"))) {
+        dirs.push(std::env::temp_dir());
+    }
+    dirs.extend(
+        crate::lock::lock_or_recover(&EXTRA_WRITE_DIRS, "SOX extra write dirs")
+            .iter()
+            .cloned(),
+    );
     dirs
 }
 
@@ -7076,45 +7109,10 @@ enum PathUse {
     RenameSource,
 }
 
-/// `path` is one of `dirs` or below it, compared by path components
-/// (`/tmp` does not admit `/tmpX`).
-fn under_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| path.starts_with(d))
-}
-
 /// `dirs` with links resolved, as far as they exist: the existing part is
 /// canonicalized and the missing rest appended.
 fn canonical_dirs(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, &'static str> {
     dirs.iter().map(|d| resolve_existing(d)).collect()
-}
-
-/// `path` with its longest existing prefix canonicalized (links resolved)
-/// and the remaining, not yet existing components appended. Where a
-/// missing directory would really be created. A stat error is an error,
-/// never "missing".
-fn resolve_existing(path: &Path) -> Result<PathBuf, &'static str> {
-    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    for anc in path.ancestors() {
-        match anc.try_exists() {
-            Ok(true) => {
-                let mut out = std::fs::canonicalize(anc).map_err(|e| {
-                    tracing::warn!(path = ?anc, err = %e, "SOX: cannot resolve path");
-                    "invalid path"
-                })?;
-                out.extend(rest.iter().rev());
-                return Ok(out);
-            }
-            Ok(false) => match anc.file_name() {
-                Some(name) => rest.push(name),
-                None => return Err("invalid path"),
-            },
-            Err(e) => {
-                tracing::warn!(path = ?anc, err = %e, "SOX: cannot stat path");
-                return Err("invalid path");
-            }
-        }
-    }
-    Err("invalid path")
 }
 
 /// Check a resolved path before any file system change (R-15).
@@ -7201,42 +7199,6 @@ fn validate_path_in(
         Err(_) if use_ == PathUse::RenameSource => Err("not found"),
         Err(_) => Ok(full),
     }
-}
-
-/// Write `data` to `path` atomically: a new temp file in the same
-/// directory (never an existing file or link), flushed, then renamed over
-/// the target, and the directory flushed after that. A failure leaves the
-/// old file as it was.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("no parent directory"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".sox-{}.tmp", std::process::id()));
-    let tmp = dir.join(tmp_name);
-
-    let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    match result {
-        // So that the rename itself survives a power cut (S-140).
-        Ok(()) => super::durable::sync_dir_of(path),
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp); // best effort; the error below is what counts
-        }
-    }
-    result
 }
 
 /// fileOpen ('f') — open a file for get (reading) or put (writing).
@@ -7644,6 +7606,116 @@ fn handle_file_rename(req: &SoxRequest) -> SoxResponse {
 }
 
 /// Create an error response with a message.
+/// How long the handler of a SOX file request that goes to the disk is
+/// waited for. The SOX loop takes no packet while it waits, so a disk that
+/// does not answer must not hold it for good; a client's `save` is waited
+/// for as long ([`SAVE_WAIT`]).
+pub const FILE_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A SOX file request whose handler goes to the disk, taken out of the
+/// packet round before its handler runs (R-15, S-161).
+pub struct DiskFileRequest {
+    request: SoxRequest,
+    session: u16,
+}
+
+impl DiskFileRequest {
+    /// Run the handler and give its answer. The handler runs on a blocking
+    /// thread; call with the tree's lock let go. The answer is an error
+    /// when the handler has not ended in [`FILE_REQUEST_WAIT`].
+    pub async fn answer(self) -> SoxResponse {
+        answer_off_thread(
+            self.request,
+            self.session,
+            handle_disk_file_request,
+            FILE_REQUEST_WAIT,
+        )
+        .await
+    }
+}
+
+/// The file request that goes to the disk: `fileOpen` (path checks, and
+/// the whole file read for a get), `fileClose` (a put is written and
+/// flushed) and `fileRename`. `None` for any other request: `fileRead`,
+/// `fileWrite` and the `k` chunks of a put only touch the transfer kept in
+/// memory.
+///
+/// The loop that owns the socket calls this, ends its packet round, lets
+/// the tree's lock go and waits for [`DiskFileRequest::answer`], so the
+/// file work runs neither under the lock nor on the runtime thread.
+pub fn disk_file_request(req: &SoxRequest, session: u16) -> Option<DiskFileRequest> {
+    matches!(
+        req.cmd,
+        SoxCmd::FileOpen | SoxCmd::FileClose | SoxCmd::FileRename
+    )
+    .then(|| DiskFileRequest {
+        request: req.clone(),
+        session,
+    })
+}
+
+fn handle_disk_file_request(req: &SoxRequest, session: u16) -> SoxResponse {
+    match req.cmd {
+        SoxCmd::FileOpen => handle_file_open(req, session),
+        SoxCmd::FileClose => handle_file_close(req, session),
+        SoxCmd::FileRename => handle_file_rename(req),
+        // INVARIANT: `disk_file_request` takes the three commands above only.
+        _ => error_msg(req.cmd, req.req_id, "unsupported command"),
+    }
+}
+
+/// `handler` run on a blocking thread, waited for up to `wait`. The client
+/// is answered as an error, and not left waiting, when the handler ended
+/// early (its task was cancelled, or it panicked in a build that unwinds)
+/// or has not ended in `wait`.
+///
+/// A handler that is not waited for any longer cannot be stopped: it goes
+/// on, and what it does when the disk answers (a put written, a file
+/// renamed, a transfer opened) happens after the client was told
+/// `timed out`. Its end is logged; a transfer it opens is dropped by the
+/// idle check.
+async fn answer_off_thread(
+    request: SoxRequest,
+    session: u16,
+    handler: fn(&SoxRequest, u16) -> SoxResponse,
+    wait: std::time::Duration,
+) -> SoxResponse {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (cmd, req_id) = (request.cmd, request.req_id);
+    let given_up = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&given_up);
+    let task = tokio::task::spawn_blocking(move || {
+        let response = handler(&request, session);
+        if seen.load(Ordering::SeqCst) {
+            tracing::warn!(
+                session,
+                cmd = cmd as u8,
+                refused = response.cmd == b'!',
+                "SOX: file request ended after its wait; the client was told it timed out"
+            );
+        }
+        response
+    });
+    match tokio::time::timeout(wait, task).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            tracing::error!(session, cmd = cmd as u8, err = %e, "SOX: file request did not finish");
+            error_msg(cmd, req_id, "internal error")
+        }
+        Err(_) => {
+            given_up.store(true, Ordering::SeqCst);
+            tracing::error!(
+                session,
+                cmd = cmd as u8,
+                waited_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "SOX: file request has not ended and is not waited for any longer"
+            );
+            error_msg(cmd, req_id, "timed out")
+        }
+    }
+}
+
 fn error_msg(cmd: SoxCmd, req_id: u8, msg: &str) -> SoxResponse {
     let mut resp = SoxResponse::error(cmd, req_id);
     resp.write_str(msg);
@@ -13122,6 +13194,127 @@ mod tests {
         handle_file_write(&req(SoxCmd::FileWrite, payload), session)
     }
 
+    /// A runtime with one thread, as the server's.
+    fn on_one_thread<R>(work: impl std::future::Future<Output = R>) -> R {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    /// Longer than any handler of these tests takes.
+    const LONG: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn only_the_file_requests_that_go_to_the_disk_are_taken_off_the_thread() {
+        let taken = |cmd| disk_file_request(&req(cmd, vec![]), OWNER).is_some();
+        for cmd in [SoxCmd::FileOpen, SoxCmd::FileClose, SoxCmd::FileRename] {
+            assert!(taken(cmd), "{cmd:?} goes to the disk");
+        }
+        for cmd in [
+            SoxCmd::FileRead,
+            SoxCmd::FileWrite,
+            SoxCmd::Invoke,
+            SoxCmd::Write,
+            SoxCmd::ReadComp,
+            SoxCmd::ReadProp,
+            SoxCmd::Add,
+            SoxCmd::Delete,
+            SoxCmd::Rename,
+            SoxCmd::Subscribe,
+        ] {
+            assert!(!taken(cmd), "{cmd:?} is answered in the packet round");
+        }
+    }
+
+    #[test]
+    fn a_disk_file_request_is_handled_off_the_runtime_thread() {
+        fn names_its_thread(req: &SoxRequest, _session: u16) -> SoxResponse {
+            let mut resp = SoxResponse::success(req.cmd, req.req_id);
+            resp.write_str(&format!("{:?}", std::thread::current().id()));
+            resp
+        }
+        let here = format!("{:?}", std::thread::current().id());
+
+        let resp = on_one_thread(answer_off_thread(
+            req(SoxCmd::FileClose, vec![]),
+            OWNER,
+            names_its_thread,
+            LONG,
+        ));
+
+        assert_eq!((resp.cmd, resp.req_id), (b'Z', 7));
+        let there = String::from_utf8_lossy(&resp.payload);
+        assert_ne!(there.trim_end_matches('\0'), here);
+    }
+
+    #[test]
+    fn a_file_handler_that_does_not_finish_is_answered_as_an_error() {
+        fn dies(_req: &SoxRequest, _session: u16) -> SoxResponse {
+            panic!("the handler dies: expected in this test")
+        }
+
+        let resp = on_one_thread(answer_off_thread(
+            req(SoxCmd::FileOpen, vec![]),
+            OWNER,
+            dies,
+            LONG,
+        ));
+
+        assert_eq!(resp.req_id, 7);
+        assert_eq!(err_text(&resp), "internal error");
+    }
+
+    #[test]
+    fn a_file_handler_that_hangs_is_answered_as_timed_out_after_the_wait() {
+        fn hangs(req: &SoxRequest, _session: u16) -> SoxResponse {
+            std::thread::sleep(Duration::from_secs(1));
+            SoxResponse::success(req.cmd, req.req_id)
+        }
+        let wait = Duration::from_millis(40);
+        let asked = std::time::Instant::now();
+
+        // The answer is taken inside the runtime: its end waits for the
+        // handler, which goes on.
+        let (resp, answered_in) = on_one_thread(async {
+            let resp = answer_off_thread(req(SoxCmd::FileClose, vec![]), OWNER, hangs, wait).await;
+            (resp, asked.elapsed())
+        });
+
+        assert_eq!(resp.req_id, 7);
+        assert_eq!(err_text(&resp), "timed out");
+        assert!(
+            answered_in >= wait && answered_in < Duration::from_secs(1),
+            "answered in {answered_in:?}"
+        );
+    }
+
+    #[test]
+    fn a_put_closed_off_the_thread_is_on_the_disk_when_it_is_answered() {
+        let _guard = lock_file_xfer();
+        let path = temp_path("s161_off_thread.bin");
+        let _ = std::fs::remove_file(&path);
+        let answer = |cmd, payload| {
+            let asked = disk_file_request(&req(cmd, payload), OWNER).expect("a disk request");
+            asked.answer()
+        };
+        let open = build_file_open_payload("p", &path.to_string_lossy(), 5, 256);
+
+        // The file is read inside the runtime: the end of the runtime waits
+        // for a write that is still going, and would hide an answer that
+        // came before the file.
+        let on_disk = on_one_thread(async {
+            assert_eq!(answer(SoxCmd::FileOpen, open).await.cmd, b'F');
+            assert_eq!(write(OWNER, 0, b"hello").cmd, b'H');
+            assert_eq!(answer(SoxCmd::FileClose, vec![]).await.cmd, b'Z');
+            std::fs::read(&path)
+        });
+
+        assert_eq!(on_disk.expect("the put file"), b"hello");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn file_open_put_bad_method() {
         let _guard = lock_file_xfer();
@@ -13447,6 +13640,60 @@ mod tests {
     }
 
     #[test]
+    fn the_devices_write_list_has_no_directory_every_user_can_write_into() {
+        let dirs = device_write_dirs();
+        // The temp directory, and with it the IPC socket of a server started by hand.
+        for refused in [
+            "/tmp",
+            "/tmp/x.bin",
+            "/tmp/sandstar-engine.sock",
+            "/var/tmp/x",
+        ] {
+            assert!(!under_any(Path::new(refused), &dirs), "{refused}");
+        }
+        for taken in [
+            "/home/eacio/sandstar/etc/config/points.csv",
+            "/home/eacio/sandstar/etc/manifests/control.xml",
+        ] {
+            assert!(under_any(Path::new(taken), &dirs), "{taken}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_into_the_temp_directory_is_refused_with_the_devices_list() {
+        let (write, read) = (device_write_dirs(), read_allowed_dirs());
+        let sub = format!("/tmp/sandstar_s162_{}", std::process::id());
+        let in_sub = format!("{sub}/f.bin");
+        for path in ["/tmp/s162.bin", "/tmp/sandstar-engine.sock", &in_sub] {
+            for use_ in [PathUse::WriteCheck, PathUse::Write, PathUse::RenameSource] {
+                let res = validate_path_in(path, use_, &write, &read);
+                assert_eq!(res.err(), Some("invalid path"), "{path} as {use_:?}");
+            }
+        }
+        assert!(
+            !Path::new(&sub).exists(),
+            "no directory is created for a refused write"
+        );
+    }
+
+    #[test]
+    fn a_directory_added_for_writes_is_in_the_list_once_beside_the_devices() {
+        let _guard = lock_file_xfer();
+        let added = temp_path("s162_added");
+        allow_writes_under(&added);
+        allow_writes_under(&added);
+
+        let dirs = allowed_write_dirs();
+
+        assert_eq!(dirs.iter().filter(|d| **d == added).count(), 1);
+        assert!(under_any(&added.join("f.bin"), &dirs));
+        for kept in device_write_dirs() {
+            assert!(dirs.contains(&kept), "{kept:?} is still in the list");
+        }
+    }
+
+    #[test]
     fn validate_path_rejects_a_sibling_with_the_same_prefix() {
         // "/tmp" must not admit "/tmpX"; no directory may appear there.
         let sibling = format!("{}S45x{}", temp_str(), std::process::id());
@@ -13754,23 +14001,6 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(&outside);
-    }
-
-    #[test]
-    fn write_atomic_replaces_the_file_and_leaves_no_temp() {
-        let dir = temp_path("atomic");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let file = dir.join("cfg.xml");
-        std::fs::write(&file, b"old").expect("old");
-        write_atomic(&file, b"new content").expect("write");
-        assert_eq!(std::fs::read(&file).expect("read"), b"new content");
-        assert_eq!(
-            std::fs::read_dir(&dir).expect("ls").count(),
-            1,
-            "no temp file left"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- Persistence tests ----

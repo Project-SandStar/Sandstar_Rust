@@ -12,6 +12,7 @@ ExecStartPre=+/home/eacio/sandstar/etc/init/initialize.sh
 ExecStart=/home/eacio/sandstar/bin/sandstar-engine-server \
     --config-dir /home/eacio/sandstar/etc/EacIo \
     --pid-file /var/run/sandstar/sandstar-engine.pid \
+    --socket /var/run/sandstar/sandstar-engine.sock \
     --log-file /var/log/sandstar/sandstar-engine.log \
     --log-level info --http-bind 0.0.0.0 --sox --cluster
 

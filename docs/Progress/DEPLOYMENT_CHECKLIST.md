@@ -1,7 +1,7 @@
 # Sandstar Rust — Deploy and Rollback Runbook
 
 **Rewritten:** 2026-11-18. This replaces the 2026-03 checklist, which covered a Linux VM build, a jump-host flow and C side-by-side validation; that version remains in git history.
-**Applies to:** `sandstar` `.deb` 2.9.0 to 2.33.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
+**Applies to:** `sandstar` `.deb` 2.9.0 to 2.34.0 on a BeagleBone (Debian 9, kernel 4.9, armv7, systemd).
 
 > **No site data in this file.** Host addresses, SSH users and ports, jump hosts, connection names and passwords live only in the machine-local connection files used by `tools/installSandstar.sh`. Those files are git-ignored. Examples below use placeholders such as `<device>` and `<hash>`.
 
@@ -63,6 +63,9 @@ cargo arm-deb --no-strip
 - Service: `systemctl status sandstar-engine`, `systemctl cat sandstar-engine` (shows drop-ins).
 - Conffiles: compare `md5sum` of the four conffiles on the device with the files in `etc/` of the commit you build. Decide in advance whether to keep or replace each one that differs.
 - Disk space: `df -h /home /var/log`.
+- Directories the service reads and writes on request (`SECURITY.md`, hardening): `etc/manifests`, `etc/config` and `etc/kits` under `/home/eacio/sandstar`, and the `/file/*` root if the unit sets one. Another local user who can write into one of them, above it or below it can redirect a SOX or `/file/*` read or write.
+  - `namei -l /home/eacio/sandstar/etc/config` (and the others): every part is a directory (`d`, no link) owned by root or by the unit's `User`, with no write bit for group or others.
+  - `find /home/eacio/sandstar/etc/manifests /home/eacio/sandstar/etc/config /home/eacio/sandstar/etc/kits -type d -perm /022` prints nothing. (A link below one of them is not a fault: the service refuses to follow it out of the directory.)
 
 ## 5. Backup (mandatory, before every deploy)
 
@@ -137,9 +140,10 @@ Read the journal soon after the start: it is volatile and holds well under an ho
    - From 2.21.0, only where they apply: `SOX: nothing feeds the channel any more; the level its bridge wrote is to be released` followed by `SOX: released the level of a channel bridge that is gone` when a `ch<N>` component that wrote an output is deleted or renamed (S-107); and one `SOX: timed component does not step: a slot it computes from is not a number` per `Ramp` or `UpDn` with such a slot, until `SOX: timed component steps again` (S-106). `SOX: saving user components failed` (`ERROR`) or `SOX: failed to save user components, will try again` means the components file cannot be written: check the disk and the file's owner.
    - Not expected, from 2.16.0: `SOX: no channel refresh from the engine` means the engine did not answer the SOX loop for 5 s; all channel components read `Stale` and SOX logic holds its inputs (and, from 2.17.0, writes nothing to a channel) until `SOX: channel refresh resumed` (which gives the length of the stall). One pair around a heavy reload is harmless; repeated pairs, or a warning with no resume line, mean the engine loop is stuck: check `/health` and the poll overruns (S-84).
    - Expected from 2.15.0, at a start after the set of channels changed: one `SOX: saved components were fitted to the channels of this start` warning (moved components, renumbered references, links set aside or back, dropped links), and `sox_components.json.bak` beside the state file (`copy_kept=true` on that line; with `false` the copy could not be written and the state file was left as it was). `SOX: saved links wait for channels the engine does not have` names channels that saved links point to and the engine lacks; it repeats at every start until the channel is configured again or the component is deleted. `SOX: saved links to channel components come from a file that did not record their channels` means links that must be checked and drawn again; it repeats at every start until then.
-   - From 2.33.0 (S-158), with `--sox`, only after a client asks for it: `SOX: delete refused` at INFO with `comp_id` and `reason` (`System`, `Channel` or `HoldsChannel`). A delete request for a system component or a channel component was refused; the component, its links and its tags are unchanged and nothing is saved.
+   - From 2.33.0 (S-158), with `--sox`, only after a client asks for it: `SOX: delete refused` at INFO with `comp_id` and `reason` (`System`, `Channel` or `HoldsChannel`). A delete request for a system component or a channel component was refused; the component, its links and its tags are unchanged and nothing is saved. On the test device, a delete of a channel component from the editor: the editor showed `cannot delete a channel component` and deleted nothing, the log had one line with `reason=Channel`, and no save followed.
 6. **Data:** `curl -s http://localhost:8085/api/status` and spot-read a few channels with `/api/read`.
-   - From 2.33.0 (S-157): `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8085/api/drivers` prints `405` and the same with `-X DELETE` on `/api/drivers/x` prints `404`. The two routes are gone, so the answer does not depend on credentials and nothing changes on the device.
+   - From 2.34.0 (S-163, R-89): `ls /var/run/sandstar/` shows `sandstar-engine.sock` beside the PID file and `sandstar-cli status` answers without a `note:` line. `/tmp/sandstar-engine.sock` is gone: the old service removes it when it is stopped for the upgrade. One that is still there was left by a service that was killed; nothing removes it, so remove it by hand (`rm /tmp/sandstar-engine.sock`) once the new service answers. A `note: no engine socket at /var/run/sandstar/…; using /tmp/…` from the CLI means there is no socket in the runtime directory. Check `systemctl is-active sandstar-engine` first: systemd removes the directory when the service stops, and the CLI then finds a leftover in `/tmp`. If the service is active, it runs without the unit's `--socket` (a unit dpkg kept, or a drop-in that sets `ExecStart`). The unit's `--socket` takes precedence over a `SANDSTAR_SOCKET` set in a drop-in.
+   - From 2.33.0 (S-157): `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8085/api/drivers` prints `405` and the same with `-X DELETE` on `/api/drivers/x` prints `404`. The two routes are gone, so the answer does not depend on credentials and nothing changes on the device. On the test device: `405` and `404`, and `GET /api/drivers` listed the same single `localIo` driver before and after.
 7. **Reload (optional; an unchanged configuration changes nothing):** `sandstar-cli reload` prints `ok` and exits 0. From 2.12.0 the summary is printed on a second line, so the log is only needed for the first item below. In the engine log:
    - `loaded tables count=<n> skipped=0`;
    - `config reloaded via IPC` with a summary that says `0 modified` for an unchanged configuration (from 2.11.0; 2.10.0 counts the auto-detected sensor channels as modified, 2 on device 1-6);
@@ -201,7 +205,7 @@ Rolling back is a write outside the deploy scope and needs its own approval.
 | `/etc/systemd/system/sandstar-engine.service` | Unit (conffile); drop-ins in `sandstar-engine.service.d/` |
 | `/var/log/sandstar/sandstar-engine.log.YYYY-MM-DD` | Daily engine log, newest 14 kept |
 | `/var/run/sandstar/sandstar-engine.pid` | PID file |
-| `/tmp/sandstar-engine.sock` | CLI IPC socket (Rust default) |
+| `/var/run/sandstar/sandstar-engine.sock` | CLI IPC socket, from the unit's `--socket` (from 2.34.0, S-163; up to 2.33.0 it was `/tmp/sandstar-engine.sock`, the server's default, which a server started by hand still uses) |
 
 **The state directory is not the config directory** (decision 2026-12-03, R-19). `--config-dir` names where `database.zinc`, `tables.csv`, `control.toml` and `alerts.json` are read. The two state files do not follow it:
 - `sox_components.json`: `SANDSTAR_SOX_PERSIST_PATH` if set, else `/home/eacio/sandstar/etc/config/sox_components.json` when that directory exists, else the working directory.

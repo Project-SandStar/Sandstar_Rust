@@ -119,16 +119,27 @@ static CONN_ERROR_LOG: LogLimit = LogLimit::new();
 static ACCEPT_ERROR_LOG: LogLimit = LogLimit::new();
 
 /// Create the IPC listener.
+///
+/// On Unix `path` is a socket file. What an earlier run left there is
+/// removed first. A file that cannot be removed (another user's, in a
+/// directory with the sticky bit such as `/tmp`) makes the bind fail; the
+/// reason is in the log, since the bind's own error only says that the
+/// address is in use (R-89). The installed service keeps its socket in its
+/// runtime directory, which only it can write into.
 pub async fn create_listener(path: &str) -> io::Result<Listener> {
     #[cfg(unix)]
     {
-        // Remove stale socket file
-        let _ = std::fs::remove_file(path);
+        if let Err(e) = clear_socket_path(path) {
+            warn!(err = %e, path, "IPC: cannot remove what is at the socket path");
+        }
         let listener = tokio::net::UnixListener::bind(path)?;
         // Restrict socket permissions to owner+group (0660)
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+            let mode = std::fs::Permissions::from_mode(0o660);
+            if let Err(e) = std::fs::set_permissions(path, mode) {
+                warn!(err = %e, path, "IPC: cannot set the socket's permissions");
+            }
         }
         Ok(listener)
     }
@@ -137,6 +148,16 @@ pub async fn create_listener(path: &str) -> io::Result<Listener> {
     {
         let listener = tokio::net::TcpListener::bind(path).await?;
         Ok(listener)
+    }
+}
+
+/// Remove what an earlier run left at the socket path. Nothing there is
+/// not an error; anything that stays there is.
+#[cfg(unix)]
+fn clear_socket_path(path: &str) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -438,6 +459,48 @@ mod tests {
         // Calling cleanup on a non-existent path should not panic
         cleanup("127.0.0.1:0");
         cleanup("/tmp/nonexistent-sandstar-test-socket");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_the_socket_path_removes_a_left_over_file_and_accepts_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_over = dir.path().join("left.sock");
+        std::fs::write(&left_over, b"").unwrap();
+
+        assert!(clear_socket_path(left_over.to_str().unwrap()).is_ok());
+        assert!(!left_over.exists());
+        assert!(clear_socket_path(left_over.to_str().unwrap()).is_ok());
+    }
+
+    /// A directory stands in for the file of another user in a directory
+    /// with the sticky bit: neither can be removed by the service (R-89).
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_removed_from_the_socket_path_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+
+        assert!(clear_socket_path(taken.to_str().unwrap()).is_err());
+        assert!(taken.exists());
+    }
+
+    /// What stands at the socket path and cannot be removed fails the bind
+    /// and is left as it was. A directory stands in for the file of
+    /// another user in a directory with the sticky bit (R-89).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_path_that_cannot_be_cleared_fails_the_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("kept"), b"x").unwrap();
+
+        let listener = create_listener(taken.to_str().unwrap()).await;
+
+        assert!(listener.is_err());
+        assert!(taken.join("kept").exists());
     }
 
     #[cfg(unix)]
