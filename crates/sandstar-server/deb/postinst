@@ -39,7 +39,7 @@ fi
 
 systemctl daemon-reload
 
-# Enable the production service (but don't auto-start on fresh install)
+# Enable the production service. It is started below, on a fresh install too.
 systemctl enable sandstar-engine 2>/dev/null || true
 
 # Handle upgrade vs fresh install

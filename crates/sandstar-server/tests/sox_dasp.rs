@@ -575,8 +575,8 @@ async fn a_put_sent_in_one_go_is_written_and_then_renamed() {
 }
 
 /// The temp directory is not a place for SOX writes on the device (R-15,
-/// S-162): every local user can write there, and the engine's IPC socket
-/// is there. Seen from the socket on Linux only: off Linux the server takes
+/// S-162): every local user can write there, and a server started by hand
+/// has its IPC socket there. Seen from the socket on Linux only: off Linux the server takes
 /// the temp directory, for development.
 #[cfg(target_os = "linux")]
 #[tokio::test]
