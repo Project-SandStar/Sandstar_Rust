@@ -6,8 +6,8 @@ Sandstar is deployed as a single-binary `.deb` to embedded BeagleBone devices. S
 
 | Version | Supported |
 |---------|-----------|
-| 2.34.x  | ✅ Latest; all security fixes land here |
-| 2.0.x – 2.33.x | ❌ No backports; upgrade to 2.34.x (2.10.0 carries the auth, input-validation and secret-handling fixes; see `CHANGELOG.md`) |
+| 2.35.x  | ✅ Latest; all security fixes land here |
+| 2.0.x – 2.34.x | ❌ No backports; upgrade to 2.35.x (2.10.0 carries the auth, input-validation and secret-handling fixes; see `CHANGELOG.md`) |
 | 1.x     | ❌ End of life (pre-`csrc/` removal) |
 
 ## What counts as a security issue
@@ -52,6 +52,7 @@ Every deployment should at minimum:
 
   A request's path is checked (no `..`, no link out of the directory) before the file is opened, and both steps go by path. A local user who can write into one of these directories, into one below it or into one above it can put a link in the place of a part of the path, between the two steps or before them, and have the service read or write elsewhere. This is accepted rather than closed (the device's kernel, 4.9, has no `openat2`); a directory that every user can write into, such as `/tmp`, is therefore never in a write list.
 - Keep the engine's IPC socket in a directory only the service can write into. The socket takes commands (channel writes, reload, shutdown) from whoever can open it, with no credentials; the installed unit puts it in `/var/run/sandstar` (`--socket`), mode 660. A server started without `--socket` listens at `/tmp/sandstar-engine.sock`: in a directory every local user can write into, a file put at that name by another user stops the server from starting.
+- Give SOX (`--sox`, UDP 1876) its own credentials (`--sox-user`, `--sox-pass`) and, where the editor reaches the device over one interface, bind it there (`--sox-bind`). Both have defaults that are public, and the installed unit sets neither. The handshake holds up against packets from senders that never log in (4 authenticated sessions, 8 waiting handshakes, KEEPALIVE and CLOSE only from the session's address; from 2.35.0, S-166), but DASP carries no authentication per packet: a sender that can forge a client's address and port can end that client's session or cancel its handshake, and a fast flood of HELLOs from many addresses can still keep a new client from logging in.
 - Keep `dpkg` updated to apply the latest minor version.
 
 See `README.md` §"Security" for the full list of middleware in force.

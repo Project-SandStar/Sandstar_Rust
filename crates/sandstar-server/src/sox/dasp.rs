@@ -31,12 +31,29 @@ use tracing::{debug, info, trace, warn};
 /// Default DASP/SOX UDP port.
 pub const DASP_DEFAULT_PORT: u16 = 1876;
 
-/// Maximum concurrent DASP sessions (embedded device limit).
+/// Maximum concurrent authenticated DASP sessions (embedded device limit).
+///
+/// Handshakes that have not authenticated yet are not counted here; they
+/// have their own table (`MAX_PENDING_HANDSHAKES`), so that packets from
+/// someone who never logs in cannot keep a client out (R-3, S-166).
 pub const MAX_SESSIONS: usize = 4;
 
 /// Session timeout in seconds — if no message received within this window
 /// the session is considered dead.
 pub const SESSION_TIMEOUT_SECS: u64 = 60;
+
+/// Handshakes that got a CHALLENGE and have not sent a valid AUTHENTICATE.
+/// When the table is full, a new HELLO takes the place of the oldest one.
+pub const MAX_PENDING_HANDSHAKES: usize = 8;
+
+/// How long a handshake may stay unauthenticated, counted from its HELLO.
+/// A KEEPALIVE does not extend it.
+pub const HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+
+/// Packets from the network that are refused (a full table, a handshake
+/// pushed out, a failed login) write at most one WARN of their kind in this
+/// window; the rest are counted and reported with the next line.
+const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(10);
 
 /// DASP protocol version 1.0.
 pub const DASP_VERSION: u16 = 0x0100;
@@ -428,6 +445,8 @@ pub struct DaspSession {
     pub send_seq: u16,
     pub recv_seq: u16,
     pub last_activity: Instant,
+    /// When the HELLO that opened it arrived.
+    pub created: Instant,
     pub nonce: Vec<u8>,
     /// Tuned ideal max (minimum of ours and client's).
     pub ideal_max: u16,
@@ -445,6 +464,7 @@ impl DaspSession {
             send_seq: 0,
             recv_seq: 0,
             last_activity: Instant::now(),
+            created: Instant::now(),
             nonce,
             ideal_max: IDEAL_MAX,
             abs_max: ABS_MAX,
@@ -457,14 +477,57 @@ impl DaspSession {
         s
     }
 
-    /// Returns true if the session has exceeded the timeout.
+    /// Returns true if the session has exceeded its timeout: an authenticated
+    /// one when it has been quiet for `SESSION_TIMEOUT_SECS`, a handshake
+    /// `HANDSHAKE_TIMEOUT_SECS` after its HELLO whatever it sent since.
     pub fn is_expired(&self) -> bool {
-        self.last_activity.elapsed() > Duration::from_secs(SESSION_TIMEOUT_SECS)
+        if self.authenticated {
+            self.last_activity.elapsed() > Duration::from_secs(SESSION_TIMEOUT_SECS)
+        } else {
+            self.created.elapsed() > Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)
+        }
     }
 
     fn touch(&mut self) {
         self.last_activity = Instant::now();
     }
+}
+
+/// Lets one log line of a kind through per `REFUSAL_LOG_WINDOW` and counts
+/// the ones it holds back.
+#[derive(Default)]
+struct Throttle {
+    last: Option<Instant>,
+    held_back: u32,
+}
+
+impl Throttle {
+    /// `Some(n)` when a line may be written now; `n` lines were held back
+    /// since the last one. `None` when this one is held back too.
+    fn allow(&mut self, now: Instant) -> Option<u32> {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < REFUSAL_LOG_WINDOW => {
+                self.held_back = self.held_back.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.held_back))
+            }
+        }
+    }
+}
+
+/// What one `poll_packet` call found on the socket.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Polled {
+    /// Nothing was waiting (or the socket gave an error).
+    Idle,
+    /// A packet was taken and dealt with inside the transport: a handshake
+    /// step, a keepalive, a close, a discovery, or one that was dropped.
+    Handled,
+    /// A request for the SOX layer: the session's id and the payload.
+    Request(u16, Vec<u8>),
 }
 
 // ---------------------------------------------------------------------------
@@ -474,13 +537,27 @@ impl DaspSession {
 /// DASP transport — manages a UDP socket and sessions.
 pub struct DaspTransport {
     socket: UdpSocket,
+    /// Authenticated sessions and handshakes on the way; at most
+    /// `MAX_SESSIONS` of the first and `MAX_PENDING_HANDSHAKES` of the second.
     sessions: HashMap<u16, DaspSession>,
-    /// Maps remote SocketAddr to session_id for fast lookup during handshake.
-    addr_to_session: HashMap<SocketAddr, u16>,
     next_session_id: u16,
     credentials: [u8; 20],
     /// Scratch buffer for encoding outgoing messages.
     encode_buf: Vec<u8>,
+    /// Authenticated sessions that ended since the last
+    /// [`take_closed_sessions`](Self::take_closed_sessions): closed by the
+    /// client or replaced by a new session from the same address. Sessions
+    /// that time out are reported by `expired_session_ids` instead.
+    closed: Vec<u16>,
+    busy_log: Throttle,
+    pushed_out_log: Throttle,
+    failed_login_log: Throttle,
+    /// A login refused because the table filled up after its HELLO. Its own
+    /// throttle: refused HELLOs must not hide it.
+    auth_busy_log: Throttle,
+    version_log: Throttle,
+    /// Socket errors: receiving, and replies that could not be sent.
+    io_log: Throttle,
 }
 
 impl DaspTransport {
@@ -498,10 +575,16 @@ impl DaspTransport {
         Ok(Self {
             socket,
             sessions: HashMap::new(),
-            addr_to_session: HashMap::new(),
             next_session_id: 1,
             credentials,
             encode_buf: Vec::with_capacity(RECV_BUF_SIZE),
+            closed: Vec::new(),
+            busy_log: Throttle::default(),
+            pushed_out_log: Throttle::default(),
+            failed_login_log: Throttle::default(),
+            auth_busy_log: Throttle::default(),
+            version_log: Throttle::default(),
+            io_log: Throttle::default(),
         })
     }
 
@@ -514,10 +597,16 @@ impl DaspTransport {
         Ok(Self {
             socket,
             sessions: HashMap::new(),
-            addr_to_session: HashMap::new(),
             next_session_id: 1,
             credentials,
             encode_buf: Vec::with_capacity(RECV_BUF_SIZE),
+            closed: Vec::new(),
+            busy_log: Throttle::default(),
+            pushed_out_log: Throttle::default(),
+            failed_login_log: Throttle::default(),
+            auth_busy_log: Throttle::default(),
+            version_log: Throttle::default(),
+            io_log: Throttle::default(),
         })
     }
 
@@ -526,9 +615,42 @@ impl DaspTransport {
         self.socket.local_addr()
     }
 
-    /// Number of active sessions.
+    /// Number of sessions, authenticated or still in the handshake.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// The authenticated sessions that the client closed, or that a new
+    /// session from the same address replaced, since the last call. What
+    /// belongs to them outside the transport (subscriptions) ends with them.
+    pub fn take_closed_sessions(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.closed)
+    }
+
+    fn authenticated_count(&self) -> usize {
+        self.sessions.values().filter(|s| s.authenticated).count()
+    }
+
+    fn pending_count(&self) -> usize {
+        self.sessions.values().filter(|s| !s.authenticated).count()
+    }
+
+    /// The session of this address that is (`authenticated`) or is not yet
+    /// authenticated. There is at most one of each.
+    fn session_from(&self, addr: SocketAddr, authenticated: bool) -> Option<u16> {
+        self.sessions
+            .values()
+            .find(|s| s.remote_addr == addr && s.authenticated == authenticated)
+            .map(|s| s.session_id)
+    }
+
+    /// The handshake that has waited longest (the lower id on a tie).
+    fn oldest_pending(&self) -> Option<u16> {
+        self.sessions
+            .values()
+            .filter(|s| !s.authenticated)
+            .min_by_key(|s| (s.created, s.session_id))
+            .map(|s| s.session_id)
     }
 
     /// Get a reference to a session by ID.
@@ -542,6 +664,27 @@ impl DaspTransport {
     /// DATAGRAM containing a SOX payload.  Returns `None` for handshake
     /// messages, keepalives, errors, or if no packet is available.
     pub fn poll(&mut self) -> Option<(u16, Vec<u8>)> {
+        match self.poll_packet() {
+            Polled::Request(session_id, payload) => Some((session_id, payload)),
+            Polled::Handled | Polled::Idle => None,
+        }
+    }
+
+    /// `poll`, telling a packet the transport dealt with itself from an empty
+    /// socket. A caller that takes several packets in a row goes on after
+    /// `Handled`: stopping there lets handshake packets queue up in front of
+    /// a client's AUTHENTICATE, one per round (S-166).
+    pub fn poll_packet(&mut self) -> Polled {
+        let mut took_one = false;
+        match self.receive(&mut took_one) {
+            Some((session_id, payload)) => Polled::Request(session_id, payload),
+            None if took_one => Polled::Handled,
+            None => Polled::Idle,
+        }
+    }
+
+    /// Takes one packet off the socket, if there is one, and handles it.
+    fn receive(&mut self, took_one: &mut bool) -> Option<(u16, Vec<u8>)> {
         let mut recv_buf = [0u8; RECV_BUF_SIZE];
         let (len, from) = match self.socket.recv_from(&mut recv_buf) {
             Ok(v) => v,
@@ -552,10 +695,13 @@ impl DaspTransport {
                 return None;
             }
             Err(e) => {
-                warn!("DASP recv error: {e}");
+                if let Some(held_back) = self.io_log.allow(Instant::now()) {
+                    warn!(held_back, "DASP recv error: {e}");
+                }
                 return None;
             }
         };
+        *took_one = true;
 
         let data = &recv_buf[..len];
         let hdr = match parse_header(data) {
@@ -580,22 +726,22 @@ impl DaspTransport {
             }
             DaspMsgType::Hello => {
                 if let Err(e) = self.handle_hello(from, &hdr) {
-                    warn!("DASP: error handling HELLO from {from}: {e}");
+                    self.log_reply_failed("HELLO", from, &e);
                 }
                 None
             }
             DaspMsgType::Authenticate => {
                 if let Err(e) = self.handle_authenticate(from, &hdr) {
-                    warn!("DASP: error handling AUTHENTICATE from {from}: {e}");
+                    self.log_reply_failed("AUTHENTICATE", from, &e);
                 }
                 None
             }
             DaspMsgType::Keepalive => {
-                self.handle_keepalive(hdr.session_id);
+                self.handle_keepalive(from, hdr.session_id);
                 None
             }
             DaspMsgType::Close => {
-                self.handle_close(hdr.session_id);
+                self.handle_close(from, hdr.session_id);
                 None
             }
             DaspMsgType::Datagram => {
@@ -721,8 +867,15 @@ impl DaspTransport {
         Ok(())
     }
 
-    /// Remove sessions that have not had any activity within the timeout.
-    pub fn cleanup_expired(&mut self) {
+    /// Remove sessions that have not had any activity within the timeout,
+    /// and handshakes that were not finished in time.
+    ///
+    /// Returns the authenticated sessions it removed, so the caller releases
+    /// exactly those: asking `expired_session_ids` first reads the clock a
+    /// second time, and a session that crosses the limit in between would
+    /// keep its subscriptions for good.
+    #[must_use = "the sessions that ended still hold subscriptions"]
+    pub fn cleanup_expired(&mut self) -> Vec<u16> {
         let expired: Vec<u16> = self
             .sessions
             .iter()
@@ -730,24 +883,33 @@ impl DaspTransport {
             .map(|(id, _)| *id)
             .collect();
 
+        let mut ended = Vec::new();
         for id in expired {
-            info!("DASP: expiring session 0x{id:04x}");
-            if let Some(session) = self.sessions.remove(&id) {
-                self.addr_to_session.remove(&session.remote_addr);
-                // Send CLOSE with TIMEOUT error code
-                let _ = self.send_close(
-                    session.remote_id,
-                    session.remote_addr,
-                    Some(DaspErrorCode::Timeout),
-                );
+            let Some(session) = self.sessions.remove(&id) else {
+                continue;
+            };
+            if !session.authenticated {
+                // Nothing is sent: the address of a HELLO proves nothing, and
+                // a reply would go to whoever it names.
+                debug!("DASP: handshake 0x{id:04x} was not finished in time");
+                continue;
             }
+            info!("DASP: expiring session 0x{id:04x}");
+            ended.push(id);
+            // Send CLOSE with TIMEOUT error code
+            let _ = self.send_close(
+                session.remote_id,
+                session.remote_addr,
+                Some(DaspErrorCode::Timeout),
+            );
         }
+        ended
     }
 
     /// Return the IDs of sessions that have expired (no activity within timeout).
     ///
-    /// This is useful for cleaning up subscription state before calling
-    /// `cleanup_expired()` which removes the sessions from the transport.
+    /// A look at the table, for tests and diagnostics. To release what the
+    /// ended sessions held, use what `cleanup_expired()` returns.
     pub fn expired_session_ids(&self) -> Vec<u16> {
         self.sessions
             .iter()
@@ -800,7 +962,12 @@ impl DaspTransport {
         // Check version
         if let Some(v) = hello.version {
             if v != DASP_VERSION {
-                warn!("DASP: incompatible version 0x{v:04x} from {from}");
+                if let Some(held_back) = self.version_log.allow(Instant::now()) {
+                    warn!(
+                        held_back,
+                        "DASP: incompatible version 0x{v:04x} from {from}"
+                    );
+                }
                 self.send_close(
                     hello.remote_id.unwrap_or(0xffff),
                     from,
@@ -810,9 +977,20 @@ impl DaspTransport {
             }
         }
 
-        // Check session limit
-        if self.sessions.len() >= MAX_SESSIONS {
-            warn!("DASP: too many sessions, rejecting HELLO from {from}");
+        // Handshakes that ran out of time make room first, without a reply.
+        self.sessions
+            .retain(|_, s| s.authenticated || !s.is_expired());
+
+        // The session limit counts authenticated sessions only. An address
+        // that holds one of them may start again: its new session takes the
+        // old one's place once it has authenticated, not before.
+        if self.authenticated_count() >= MAX_SESSIONS && self.session_from(from, true).is_none() {
+            if let Some(held_back) = self.busy_log.allow(Instant::now()) {
+                warn!(
+                    held_back,
+                    "DASP: too many sessions, rejecting HELLO from {from}"
+                );
+            }
             self.send_close(
                 hello.remote_id.unwrap_or(0xffff),
                 from,
@@ -821,9 +999,26 @@ impl DaspTransport {
             return Ok(());
         }
 
-        // If there's already a pending session from this address, remove it
-        if let Some(old_id) = self.addr_to_session.remove(&from) {
+        // One handshake per address: a new HELLO starts it again.
+        if let Some(old_id) = self.session_from(from, false) {
             self.sessions.remove(&old_id);
+        }
+
+        // A full table of handshakes: the one that has waited longest gives
+        // way. It gets no reply (its address is not proven). Refusing the new
+        // one instead would let a few packets keep every client out for as
+        // long as a handshake may take.
+        while self.pending_count() >= MAX_PENDING_HANDSHAKES {
+            let Some(oldest) = self.oldest_pending() else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+            if let Some(held_back) = self.pushed_out_log.allow(Instant::now()) {
+                warn!(
+                    held_back,
+                    "DASP: more than {MAX_PENDING_HANDSHAKES} handshakes are waiting; the oldest one was dropped"
+                );
+            }
         }
 
         // Allocate session ID
@@ -844,12 +1039,12 @@ impl DaspTransport {
         // Record initial recv_seq from client's hello
         session.recv_seq = hello.seq_num;
 
-        info!(
+        // Not at INFO: a HELLO costs the sender nothing and proves nothing.
+        debug!(
             "DASP: HELLO from {from}, assigned session 0x{session_id:04x}, remote 0x{remote_id:04x}"
         );
 
         self.sessions.insert(session_id, session);
-        self.addr_to_session.insert(from, session_id);
 
         // Send CHALLENGE
         let chal = DaspHeader {
@@ -894,17 +1089,64 @@ impl DaspTransport {
             return Ok(());
         }
 
-        // Verify digest
+        let remote_id = session.remote_id;
+        let was_authenticated = session.authenticated;
+
+        // A handshake that ran out of time is gone, whatever it sends now.
+        if !was_authenticated && session.is_expired() {
+            debug!("DASP: AUTHENTICATE for handshake 0x{session_id:04x} came too late");
+            self.sessions.remove(&session_id);
+            return Ok(());
+        }
+
+        // Verify digest. The comparison does not stop at the first byte that
+        // differs; a digest of another length (or none) is not equal.
         let expected = compute_auth_digest(&self.credentials, &session.nonce);
         let actual = auth.digest.as_deref().unwrap_or(&[]);
 
-        if actual.len() != 20 || actual != expected.as_slice() {
-            warn!("DASP: authentication failed for session 0x{session_id:04x} from {from}");
-            let remote_id = session.remote_id;
+        if !crate::auth::constant_time_eq(actual, &expected) {
+            if let Some(held_back) = self.failed_login_log.allow(Instant::now()) {
+                warn!(
+                    held_back,
+                    "DASP: authentication failed for session 0x{session_id:04x} from {from}"
+                );
+            }
+            // A client that sends AUTHENTICATE again (its WELCOME was lost)
+            // sends the digest that opened the session. Another digest is not
+            // the client's, and does not end its session.
+            if was_authenticated {
+                return Ok(());
+            }
             self.sessions.remove(&session_id);
-            self.addr_to_session.remove(&from);
             self.send_close(remote_id, from, Some(DaspErrorCode::NotAuthenticated))?;
             return Ok(());
+        }
+
+        if !was_authenticated {
+            // The place of an earlier session from the same address goes to
+            // this one. Without such a session the limit decides: of two
+            // handshakes after the last place, the first to get here has it.
+            match self.session_from(from, true) {
+                Some(earlier) => {
+                    info!(
+                        "DASP: session 0x{earlier:04x} is replaced by 0x{session_id:04x} from the same address"
+                    );
+                    self.sessions.remove(&earlier);
+                    self.closed.push(earlier);
+                }
+                None if self.authenticated_count() >= MAX_SESSIONS => {
+                    if let Some(held_back) = self.auth_busy_log.allow(Instant::now()) {
+                        warn!(
+                            held_back,
+                            "DASP: too many sessions, rejecting AUTHENTICATE from {from}"
+                        );
+                    }
+                    self.sessions.remove(&session_id);
+                    self.send_close(remote_id, from, Some(DaspErrorCode::Busy))?;
+                    return Ok(());
+                }
+                None => {}
+            }
         }
 
         // Authentication succeeded
@@ -915,8 +1157,6 @@ impl DaspTransport {
         };
         session.authenticated = true;
         session.touch();
-
-        let remote_id = session.remote_id;
 
         info!(
             "DASP: session 0x{session_id:04x} authenticated (user={:?})",
@@ -950,8 +1190,20 @@ impl DaspTransport {
         Ok(())
     }
 
-    fn handle_keepalive(&mut self, session_id: u16) {
+    fn handle_keepalive(&mut self, from: SocketAddr, session_id: u16) {
         if let Some(session) = self.sessions.get_mut(&session_id) {
+            // Only the session's own address keeps it alive (and gets an
+            // answer); session ids are easy to guess.
+            if session.remote_addr != from {
+                debug!("DASP: keepalive address mismatch for session 0x{session_id:04x}");
+                return;
+            }
+            // A handshake past its time is gone, even before the clean-up
+            // has removed it: it gets no answer.
+            if !session.authenticated && session.is_expired() {
+                debug!("DASP: keepalive for handshake 0x{session_id:04x} came too late");
+                return;
+            }
             session.touch();
             trace!("DASP: keepalive for session 0x{session_id:04x}");
 
@@ -984,18 +1236,36 @@ impl DaspTransport {
         }
     }
 
-    fn handle_close(&mut self, session_id: u16) {
-        if let Some(session) = self.sessions.remove(&session_id) {
-            info!("DASP: session 0x{session_id:04x} closed by client");
-            self.addr_to_session.remove(&session.remote_addr);
-        } else {
+    fn handle_close(&mut self, from: SocketAddr, session_id: u16) {
+        let Some(session) = self.sessions.get(&session_id) else {
             debug!("DASP: close for unknown session 0x{session_id:04x}");
+            return;
+        };
+        // Only the session's own address may end it.
+        if session.remote_addr != from {
+            debug!("DASP: close address mismatch for session 0x{session_id:04x}");
+            return;
         }
+        if session.authenticated {
+            info!("DASP: session 0x{session_id:04x} closed by client");
+            self.closed.push(session_id);
+        } else {
+            debug!("DASP: handshake 0x{session_id:04x} closed by client");
+        }
+        self.sessions.remove(&session_id);
     }
 
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    /// A reply that could not be sent. The sender of a packet chooses the
+    /// address its reply goes to, so these lines are throttled too.
+    fn log_reply_failed(&mut self, what: &str, to: SocketAddr, e: &std::io::Error) {
+        if let Some(held_back) = self.io_log.allow(Instant::now()) {
+            warn!(held_back, "DASP: error handling {what} from {to}: {e}");
+        }
+    }
 
     fn send_close(
         &mut self,
@@ -1117,10 +1387,139 @@ pub fn empty_header(msg_type: DaspMsgType, session_id: u16, seq_num: u16) -> Das
 // Tests
 // ===========================================================================
 
+/// A DASP client for tests: real UDP packets against a transport on the
+/// loopback address.
+#[cfg(test)]
+pub(crate) mod test_client {
+    use super::*;
+
+    /// How long a test waits before it says that nothing was sent.
+    pub(crate) const QUIET: Duration = Duration::from_millis(300);
+
+    /// A transport on the loopback address whose `poll` waits up to two
+    /// seconds for a packet, and that address.
+    pub(crate) fn server(user: &str, pass: &str) -> (DaspTransport, SocketAddr) {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind test socket");
+        let transport = DaspTransport::from_socket(socket, user, pass).expect("from_socket");
+        transport.socket.set_nonblocking(false).expect("blocking");
+        transport
+            .socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let addr = transport.local_addr().expect("local_addr");
+        (transport, addr)
+    }
+
+    /// A client's socket, on a port of its own.
+    pub(crate) fn socket() -> UdpSocket {
+        UdpSocket::bind("127.0.0.1:0").expect("bind client socket")
+    }
+
+    pub(crate) fn send(from: &UdpSocket, to: SocketAddr, hdr: &DaspHeader) {
+        let mut buf = Vec::new();
+        encode_message(hdr, &[], &mut buf);
+        from.send_to(&buf, to).expect("send");
+    }
+
+    /// The next packet for this client, if one comes within `wait`.
+    pub(crate) fn recv_within(client: &UdpSocket, wait: Duration) -> Option<DaspHeader> {
+        client.set_read_timeout(Some(wait)).expect("read timeout");
+        let mut buf = [0u8; RECV_BUF_SIZE];
+        let (len, _) = client.recv_from(&mut buf).ok()?;
+        Some(parse_header(&buf[..len]).expect("a DASP header"))
+    }
+
+    /// The next packet for this client; it must come.
+    pub(crate) fn recv(client: &UdpSocket) -> DaspHeader {
+        recv_within(client, Duration::from_secs(2)).expect("a packet for the client")
+    }
+
+    pub(crate) fn hello(remote_id: u16) -> DaspHeader {
+        let mut hello = empty_header(DaspMsgType::Hello, 0xffff, 0);
+        hello.remote_id = Some(remote_id);
+        hello.version = Some(DASP_VERSION);
+        hello
+    }
+
+    /// HELLO and its CHALLENGE: the server's session id and the nonce.
+    pub(crate) fn start(
+        server: &mut DaspTransport,
+        addr: SocketAddr,
+        client: &UdpSocket,
+        remote_id: u16,
+    ) -> (u16, Vec<u8>) {
+        send(client, addr, &hello(remote_id));
+        server.poll();
+        let challenge = recv(client);
+        assert_eq!(challenge.msg_type, DaspMsgType::Challenge);
+        (
+            challenge.remote_id.expect("the server's session id"),
+            challenge.nonce.expect("a nonce"),
+        )
+    }
+
+    /// AUTHENTICATE with this digest (or none); the server's reply, if any.
+    pub(crate) fn authenticate_with(
+        server: &mut DaspTransport,
+        addr: SocketAddr,
+        client: &UdpSocket,
+        session_id: u16,
+        digest: Option<Vec<u8>>,
+    ) -> Option<DaspHeader> {
+        let mut auth = empty_header(DaspMsgType::Authenticate, session_id, 0);
+        auth.username = Some("admin".to_string());
+        auth.digest = digest;
+        send(client, addr, &auth);
+        server.poll();
+        recv_within(client, QUIET)
+    }
+
+    /// AUTHENTICATE as `admin` with this password; the server's reply, if any.
+    pub(crate) fn authenticate(
+        server: &mut DaspTransport,
+        addr: SocketAddr,
+        client: &UdpSocket,
+        session_id: u16,
+        nonce: &[u8],
+        pass: &str,
+    ) -> Option<DaspHeader> {
+        let digest = compute_auth_digest(&compute_credentials("admin", pass), nonce);
+        authenticate_with(server, addr, client, session_id, Some(digest.to_vec()))
+    }
+
+    /// Makes a session look `by` older: its HELLO and its last packet.
+    pub(crate) fn age(server: &mut DaspTransport, session_id: u16, by: Duration) {
+        let session = server.sessions.get_mut(&session_id).expect("the session");
+        session.created -= by;
+        session.last_activity -= by;
+    }
+
+    /// The whole handshake; the server's id of the session it opened.
+    pub(crate) fn open(
+        server: &mut DaspTransport,
+        addr: SocketAddr,
+        client: &UdpSocket,
+        remote_id: u16,
+        user: &str,
+        pass: &str,
+    ) -> u16 {
+        assert_eq!(user, "admin", "the test client logs in as admin");
+        let (session_id, nonce) = start(server, addr, client, remote_id);
+        let welcome = authenticate(server, addr, client, session_id, &nonce, pass)
+            .expect("a reply to AUTHENTICATE");
+        assert_eq!(welcome.msg_type, DaspMsgType::Welcome);
+        session_id
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_client as tc;
     use super::*;
     use std::net::UdpSocket;
+
+    const USER: &str = "admin";
+    const PASS: &str = "pass";
 
     #[test]
     fn parse_header_never_panics_on_random_input() {
@@ -1361,6 +1760,7 @@ mod tests {
     #[test]
     fn test_session_expiry() {
         let mut session = DaspSession::new(1, 2, "127.0.0.1:5000".parse().unwrap(), vec![]);
+        session.authenticated = true;
         assert!(!session.is_expired());
 
         // Manually set last_activity to the past
@@ -1369,58 +1769,463 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 8. MAX_SESSIONS limit enforcement
+    // 8. MAX_SESSIONS counts authenticated sessions
     // -----------------------------------------------------------------------
     #[test]
-    fn test_max_sessions_limit() {
-        let mut server = test_transport("admin", "pass");
-        let server_addr = server.local_addr().unwrap();
-        server.socket.set_nonblocking(false).unwrap();
-        server
-            .socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-
-        let _client = UdpSocket::bind("127.0.0.1:0").unwrap();
-
-        // Fill up sessions
-        for i in 0..MAX_SESSIONS {
-            let mut hello = empty_header(DaspMsgType::Hello, 0xffff, 0);
-            hello.remote_id = Some(i as u16 + 100);
-            hello.version = Some(DASP_VERSION);
-            let mut buf = Vec::new();
-            encode_message(&hello, &[], &mut buf);
-            // Send from different "ports" by creating new sockets
-            let c = UdpSocket::bind("127.0.0.1:0").unwrap();
-            c.send_to(&buf, server_addr).unwrap();
-            server.poll();
+    fn a_full_table_of_authenticated_sessions_answers_busy() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let clients: Vec<UdpSocket> = (0..MAX_SESSIONS).map(|_| tc::socket()).collect();
+        for (i, client) in clients.iter().enumerate() {
+            tc::open(&mut server, addr, client, 0x100 + i as u16, USER, PASS);
         }
-        assert_eq!(server.session_count(), MAX_SESSIONS);
 
-        // Next HELLO should get a CLOSE(BUSY)
-        let mut hello = empty_header(DaspMsgType::Hello, 0xffff, 0);
-        hello.remote_id = Some(0x9999);
-        hello.version = Some(DASP_VERSION);
-        let mut buf = Vec::new();
-        encode_message(&hello, &[], &mut buf);
-        let overflow_client = UdpSocket::bind("127.0.0.1:0").unwrap();
-        overflow_client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        overflow_client.send_to(&buf, server_addr).unwrap();
+        let late = tc::socket();
+        tc::send(&late, addr, &tc::hello(0x9999));
         server.poll();
 
-        // Session count should not increase
-        assert_eq!(server.session_count(), MAX_SESSIONS);
-
-        // Client should receive CLOSE with BUSY error
-        let mut recv_buf = [0u8; RECV_BUF_SIZE];
-        let (len, _) = overflow_client
-            .recv_from(&mut recv_buf)
-            .expect("should receive close");
-        let close = parse_header(&recv_buf[..len]).expect("parse close");
+        let close = tc::recv(&late);
         assert_eq!(close.msg_type, DaspMsgType::Close);
         assert_eq!(close.error_code, Some(DaspErrorCode::Busy as u16));
+        assert_eq!(server.session_count(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn hellos_that_never_log_in_do_not_keep_a_client_out() {
+        // R-3: four HELLOs used to fill the session table for a minute.
+        let (mut server, addr) = tc::server(USER, PASS);
+        let idle: Vec<UdpSocket> = (0..MAX_SESSIONS).map(|_| tc::socket()).collect();
+        for (i, client) in idle.iter().enumerate() {
+            tc::start(&mut server, addr, client, 0x100 + i as u16);
+        }
+
+        let client = tc::socket();
+        let id = tc::open(&mut server, addr, &client, 0x200, USER, PASS);
+        assert!(server.session(id).is_some_and(|s| s.authenticated));
+    }
+
+    #[test]
+    fn the_handshake_that_waited_longest_gives_way_to_a_new_one() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let waiting: Vec<(UdpSocket, u16, Vec<u8>)> = (0..MAX_PENDING_HANDSHAKES)
+            .map(|i| {
+                let client = tc::socket();
+                let (id, nonce) = tc::start(&mut server, addr, &client, 0x100 + i as u16);
+                (client, id, nonce)
+            })
+            .collect();
+        // The first one has waited longest, whatever the clock's resolution.
+        let (oldest, oldest_id, oldest_nonce) = &waiting[0];
+        server.sessions.get_mut(oldest_id).unwrap().created -= Duration::from_secs(1);
+
+        let newcomer = tc::socket();
+        let (new_id, nonce) = tc::start(&mut server, addr, &newcomer, 0x200);
+
+        assert_eq!(server.pending_count(), MAX_PENDING_HANDSHAKES);
+        assert!(server.session(*oldest_id).is_none(), "the oldest gave way");
+        for (_, id, _) in &waiting[1..] {
+            assert!(server.session(*id).is_some(), "the others stay");
+        }
+        // The one that gave way is told nothing, and its login opens nothing.
+        assert!(tc::recv_within(oldest, tc::QUIET).is_none());
+        let reply = tc::authenticate(&mut server, addr, oldest, *oldest_id, oldest_nonce, PASS);
+        assert!(reply.is_none());
+        assert_eq!(server.authenticated_count(), 0);
+        // The newcomer logs in.
+        let welcome = tc::authenticate(&mut server, addr, &newcomer, new_id, &nonce, PASS)
+            .expect("a reply to the newcomer");
+        assert_eq!(welcome.msg_type, DaspMsgType::Welcome);
+    }
+
+    #[test]
+    fn a_new_hello_first_drops_the_handshakes_that_ran_out_of_time() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let stale: Vec<UdpSocket> = (0..MAX_PENDING_HANDSHAKES).map(|_| tc::socket()).collect();
+        for (i, client) in stale.iter().enumerate() {
+            tc::start(&mut server, addr, client, 0x100 + i as u16);
+        }
+        // The table is full, and every handshake in it has run out of time.
+        assert_eq!(server.pending_count(), MAX_PENDING_HANDSHAKES);
+        for session in server.sessions.values_mut() {
+            session.created -= Duration::from_secs(HANDSHAKE_TIMEOUT_SECS + 1);
+        }
+
+        let client = tc::socket();
+        let (id, _) = tc::start(&mut server, addr, &client, 0x200);
+
+        assert_eq!(server.pending_count(), 1);
+        assert!(server.session(id).is_some());
+    }
+
+    #[test]
+    fn a_handshake_that_is_not_finished_in_time_is_dropped_without_a_reply() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let client = tc::socket();
+        let (id, nonce) = tc::start(&mut server, addr, &client, 0x100);
+
+        // A keepalive from its own address is answered but buys no time.
+        tc::send(
+            &client,
+            addr,
+            &empty_header(DaspMsgType::Keepalive, id, 0xffff),
+        );
+        server.poll();
+        assert_eq!(tc::recv(&client).msg_type, DaspMsgType::Keepalive);
+        server.sessions.get_mut(&id).unwrap().created -=
+            Duration::from_secs(HANDSHAKE_TIMEOUT_SECS + 1);
+        assert_eq!(server.expired_session_ids(), vec![id]);
+
+        // Too late: a keepalive is not answered any more,
+        tc::send(
+            &client,
+            addr,
+            &empty_header(DaspMsgType::Keepalive, id, 0xffff),
+        );
+        server.poll();
+        assert!(tc::recv_within(&client, tc::QUIET).is_none());
+        // and the right digest opens nothing and is not answered.
+        assert!(tc::authenticate(&mut server, addr, &client, id, &nonce, PASS).is_none());
+        assert_eq!(server.session_count(), 0);
+    }
+
+    #[test]
+    fn cleaning_up_drops_a_late_handshake_silently_and_tells_an_idle_session() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let idle = tc::socket();
+        let session = tc::open(&mut server, addr, &idle, 0x200, USER, PASS);
+        server.sessions.get_mut(&session).unwrap().last_activity -=
+            Duration::from_secs(SESSION_TIMEOUT_SECS + 1);
+        // Started last: a later HELLO would drop a late handshake by itself.
+        let slow = tc::socket();
+        let (handshake, _) = tc::start(&mut server, addr, &slow, 0x100);
+        server.sessions.get_mut(&handshake).unwrap().created -=
+            Duration::from_secs(HANDSHAKE_TIMEOUT_SECS + 1);
+        assert_eq!(server.session_count(), 2);
+
+        // Only the session that was open is reported: it held subscriptions.
+        assert_eq!(server.cleanup_expired(), vec![session]);
+
+        assert_eq!(server.session_count(), 0);
+        assert!(tc::recv_within(&slow, tc::QUIET).is_none());
+        let close = tc::recv(&idle);
+        assert_eq!(close.msg_type, DaspMsgType::Close);
+        assert_eq!(close.error_code, Some(DaspErrorCode::Timeout as u16));
+        // Expiry is reported by `expired_session_ids`, not as a close.
+        assert!(server.take_closed_sessions().is_empty());
+    }
+
+    #[test]
+    fn a_keepalive_from_another_address_is_not_answered_and_keeps_nothing_alive() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let owner = tc::socket();
+        let id = tc::open(&mut server, addr, &owner, 0x100, USER, PASS);
+        let quiet_for = Duration::from_secs(30);
+        server.sessions.get_mut(&id).unwrap().last_activity -= quiet_for;
+        let keepalive = empty_header(DaspMsgType::Keepalive, id, 0xffff);
+
+        let other = tc::socket();
+        tc::send(&other, addr, &keepalive);
+        server.poll();
+        assert!(tc::recv_within(&other, tc::QUIET).is_none());
+        assert!(server.session(id).unwrap().last_activity.elapsed() >= quiet_for);
+
+        tc::send(&owner, addr, &keepalive);
+        server.poll();
+        assert_eq!(tc::recv(&owner).msg_type, DaspMsgType::Keepalive);
+        assert!(server.session(id).unwrap().last_activity.elapsed() < quiet_for);
+    }
+
+    #[test]
+    fn only_a_sessions_own_address_can_close_it() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let owner = tc::socket();
+        let id = tc::open(&mut server, addr, &owner, 0x100, USER, PASS);
+        let close = empty_header(DaspMsgType::Close, id, 0xffff);
+
+        let other = tc::socket();
+        tc::send(&other, addr, &close);
+        server.poll();
+        assert!(server.session(id).is_some_and(|s| s.authenticated));
+        assert!(server.take_closed_sessions().is_empty());
+
+        tc::send(&owner, addr, &close);
+        server.poll();
+        assert!(server.session(id).is_none());
+        assert_eq!(server.take_closed_sessions(), vec![id]);
+        assert!(server.take_closed_sessions().is_empty(), "reported once");
+    }
+
+    #[test]
+    fn a_hello_from_a_sessions_address_ends_it_only_when_the_new_one_logs_in() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let client = tc::socket();
+        let first = tc::open(&mut server, addr, &client, 0x100, USER, PASS);
+
+        // A HELLO alone, and a login that fails, leave the session open.
+        let (second, nonce) = tc::start(&mut server, addr, &client, 0x200);
+        assert!(server.session(first).is_some_and(|s| s.authenticated));
+        let close = tc::authenticate(&mut server, addr, &client, second, &nonce, "wrong")
+            .expect("a reply to the failed login");
+        assert_eq!(
+            close.error_code,
+            Some(DaspErrorCode::NotAuthenticated as u16)
+        );
+        assert!(server.session(first).is_some_and(|s| s.authenticated));
+        assert!(server.take_closed_sessions().is_empty());
+
+        // A login that succeeds takes its place.
+        let (third, nonce) = tc::start(&mut server, addr, &client, 0x300);
+        let welcome = tc::authenticate(&mut server, addr, &client, third, &nonce, PASS)
+            .expect("a reply to the login");
+        assert_eq!(welcome.msg_type, DaspMsgType::Welcome);
+        assert!(server.session(first).is_none());
+        assert!(server.session(third).is_some_and(|s| s.authenticated));
+        assert_eq!(server.authenticated_count(), 1);
+        assert_eq!(server.take_closed_sessions(), vec![first]);
+    }
+
+    #[test]
+    fn an_address_that_holds_a_session_can_start_again_when_the_table_is_full() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let clients: Vec<UdpSocket> = (0..MAX_SESSIONS).map(|_| tc::socket()).collect();
+        for (i, client) in clients.iter().enumerate() {
+            tc::open(&mut server, addr, client, 0x100 + i as u16, USER, PASS);
+        }
+
+        tc::open(&mut server, addr, &clients[0], 0x200, USER, PASS);
+
+        assert_eq!(server.authenticated_count(), MAX_SESSIONS);
+        assert_eq!(server.pending_count(), 0);
+    }
+
+    #[test]
+    fn of_two_handshakes_after_the_last_place_the_second_is_answered_busy() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let clients: Vec<UdpSocket> = (1..MAX_SESSIONS).map(|_| tc::socket()).collect();
+        for (i, client) in clients.iter().enumerate() {
+            tc::open(&mut server, addr, client, 0x100 + i as u16, USER, PASS);
+        }
+        let (a, b, c) = (tc::socket(), tc::socket(), tc::socket());
+        let (a_id, a_nonce) = tc::start(&mut server, addr, &a, 0x200);
+        let (b_id, b_nonce) = tc::start(&mut server, addr, &b, 0x300);
+        let (c_id, c_nonce) = tc::start(&mut server, addr, &c, 0x400);
+
+        let welcome = tc::authenticate(&mut server, addr, &a, a_id, &a_nonce, PASS)
+            .expect("a reply to the first");
+        assert_eq!(welcome.msg_type, DaspMsgType::Welcome);
+        let close = tc::authenticate(&mut server, addr, &b, b_id, &b_nonce, PASS)
+            .expect("a reply to the second");
+        assert_eq!(close.msg_type, DaspMsgType::Close);
+        assert_eq!(close.error_code, Some(DaspErrorCode::Busy as u16));
+
+        assert_eq!(server.authenticated_count(), MAX_SESSIONS);
+        assert!(server.session(b_id).is_none());
+
+        // A third one is refused too; the two refusals write one line, and
+        // it is not the line of refused HELLOs (none was refused here).
+        let close = tc::authenticate(&mut server, addr, &c, c_id, &c_nonce, PASS)
+            .expect("a reply to the third");
+        assert_eq!(close.error_code, Some(DaspErrorCode::Busy as u16));
+        assert_eq!(server.auth_busy_log.held_back, 1);
+        assert!(server.busy_log.last.is_none());
+    }
+
+    #[test]
+    fn an_authenticate_sent_again_is_answered_with_welcome_again() {
+        // The client's WELCOME was lost; it sends AUTHENTICATE once more.
+        let (mut server, addr) = tc::server(USER, PASS);
+        let client = tc::socket();
+        let (id, nonce) = tc::start(&mut server, addr, &client, 0x100);
+        for _ in 0..2 {
+            let welcome = tc::authenticate(&mut server, addr, &client, id, &nonce, PASS)
+                .expect("a reply to AUTHENTICATE");
+            assert_eq!(welcome.msg_type, DaspMsgType::Welcome);
+            assert_eq!(welcome.remote_id, Some(id));
+        }
+        assert!(server.session(id).is_some_and(|s| s.authenticated));
+        assert_eq!(server.authenticated_count(), 1);
+        assert!(server.take_closed_sessions().is_empty());
+    }
+
+    #[test]
+    fn a_wrong_digest_does_not_end_a_session_that_is_open() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let client = tc::socket();
+        let (id, nonce) = tc::start(&mut server, addr, &client, 0x100);
+        tc::authenticate(&mut server, addr, &client, id, &nonce, PASS).expect("WELCOME");
+
+        let reply = tc::authenticate(&mut server, addr, &client, id, &nonce, "wrong");
+
+        assert!(reply.is_none(), "nothing is sent");
+        assert!(server.session(id).is_some_and(|s| s.authenticated));
+        assert!(server.take_closed_sessions().is_empty());
+    }
+
+    #[test]
+    fn handshakes_pushed_out_write_one_warning() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let clients: Vec<UdpSocket> = (0..MAX_PENDING_HANDSHAKES + 3)
+            .map(|_| tc::socket())
+            .collect();
+        for (i, client) in clients.iter().enumerate() {
+            tc::start(&mut server, addr, client, 0x100 + i as u16);
+        }
+        assert_eq!(server.pending_count(), MAX_PENDING_HANDSHAKES);
+        assert_eq!(server.pushed_out_log.held_back, 2);
+    }
+
+    #[test]
+    fn hellos_of_another_version_write_one_warning_and_open_nothing() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        for i in 0..3 {
+            let client = tc::socket();
+            let mut hello = tc::hello(0x100 + i);
+            hello.version = Some(0x0200);
+            tc::send(&client, addr, &hello);
+            server.poll();
+            let close = tc::recv(&client);
+            assert_eq!(close.msg_type, DaspMsgType::Close);
+            assert_eq!(
+                close.error_code,
+                Some(DaspErrorCode::IncompatibleVersion as u16)
+            );
+        }
+        assert_eq!(server.session_count(), 0);
+        assert_eq!(server.version_log.held_back, 2);
+    }
+
+    #[test]
+    fn poll_packet_tells_a_packet_it_handled_from_an_empty_socket() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let client = tc::socket();
+
+        // A handshake step, and a packet that is not DASP at all.
+        tc::send(&client, addr, &tc::hello(0x100));
+        assert_eq!(server.poll_packet(), Polled::Handled);
+        let challenge = tc::recv(&client);
+        client.send_to(&[0xff], addr).unwrap();
+        assert_eq!(server.poll_packet(), Polled::Handled);
+
+        // A request of an open session.
+        let id = challenge.remote_id.unwrap();
+        let nonce = challenge.nonce.unwrap();
+        tc::authenticate(&mut server, addr, &client, id, &nonce, PASS).expect("WELCOME");
+        let mut buf = Vec::new();
+        encode_message(
+            &empty_header(DaspMsgType::Datagram, id, 1),
+            b"v\x01",
+            &mut buf,
+        );
+        client.send_to(&buf, addr).unwrap();
+        assert_eq!(server.poll_packet(), Polled::Request(id, b"v\x01".to_vec()));
+
+        // Nothing left.
+        server
+            .socket
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert_eq!(server.poll_packet(), Polled::Idle);
+    }
+
+    #[test]
+    fn a_digest_that_is_missing_short_long_or_wrong_is_not_authenticated() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let credentials = compute_credentials(USER, PASS);
+        let not_the_digest: [fn(&[u8; 20]) -> Option<Vec<u8>>; 6] = [
+            |_| None,
+            |_| Some(Vec::new()),
+            |right| Some(right[..19].to_vec()),
+            |right| Some([right.as_slice(), &[0]].concat()),
+            |right| {
+                let mut d = right.to_vec();
+                d[0] ^= 1;
+                Some(d)
+            },
+            |right| {
+                let mut d = right.to_vec();
+                d[19] ^= 1;
+                Some(d)
+            },
+        ];
+        for (i, wrong) in not_the_digest.iter().enumerate() {
+            let client = tc::socket();
+            let (id, nonce) = tc::start(&mut server, addr, &client, 0x100 + i as u16);
+            let right = compute_auth_digest(&credentials, &nonce);
+
+            let close = tc::authenticate_with(&mut server, addr, &client, id, wrong(&right))
+                .unwrap_or_else(|| panic!("case {i}: a reply"));
+
+            assert_eq!(close.msg_type, DaspMsgType::Close, "case {i}");
+            assert_eq!(
+                close.error_code,
+                Some(DaspErrorCode::NotAuthenticated as u16),
+                "case {i}"
+            );
+            assert!(server.session(id).is_none(), "case {i}");
+        }
+        assert_eq!(server.authenticated_count(), 0);
+        // Six failed logins: one line, five held back.
+        assert_eq!(server.failed_login_log.held_back, 5);
+    }
+
+    #[test]
+    fn a_throttle_lets_one_line_through_per_window_and_counts_the_rest() {
+        let mut throttle = Throttle::default();
+        let start = Instant::now();
+        assert_eq!(throttle.allow(start), Some(0));
+        assert_eq!(throttle.allow(start + Duration::from_secs(1)), None);
+        assert_eq!(
+            throttle.allow(start + REFUSAL_LOG_WINDOW - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(throttle.allow(start + REFUSAL_LOG_WINDOW), Some(2));
+        assert_eq!(
+            throttle.allow(start + REFUSAL_LOG_WINDOW + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn refused_hellos_write_one_warning_not_one_each() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let clients: Vec<UdpSocket> = (0..MAX_SESSIONS).map(|_| tc::socket()).collect();
+        for (i, client) in clients.iter().enumerate() {
+            tc::open(&mut server, addr, client, 0x100 + i as u16, USER, PASS);
+        }
+
+        let log = crate::test_log::capture();
+        for i in 0..5 {
+            let late = tc::socket();
+            tc::send(&late, addr, &tc::hello(0x200 + i));
+            server.poll();
+            assert_eq!(tc::recv(&late).msg_type, DaspMsgType::Close);
+        }
+        let text = log.finish();
+
+        // One line was let through and four were counted. The count is the
+        // transport's own; the captured text only confirms it.
+        assert_eq!(server.busy_log.held_back, 4);
+        assert!(text.matches("too many sessions").count() <= 1, "{text}");
+    }
+
+    #[test]
+    fn a_hello_is_logged_at_debug_and_a_login_at_info() {
+        let (mut server, addr) = tc::server(USER, PASS);
+        let client = tc::socket();
+
+        let log = crate::test_log::capture();
+        tc::open(&mut server, addr, &client, 0x100, USER, PASS);
+        let text = log.finish();
+
+        // Every line of a kind is at its level. (Not "there is such a line":
+        // a callsite another test thread reached while the capture was being
+        // installed can stay switched off for the whole run.)
+        let at = |what: &str, level: &str| {
+            text.lines()
+                .filter(|l| l.contains(what))
+                .all(|l| l.contains(level))
+        };
+        assert!(at("HELLO from", "DEBUG"), "{text}");
+        assert!(at("authenticated (user", "INFO"), "{text}");
     }
 
     // -----------------------------------------------------------------------
@@ -1487,7 +2292,6 @@ mod tests {
             session_id,
             DaspSession::new(session_id, 0x42, client_addr, vec![]),
         );
-        server.addr_to_session.insert(client_addr, session_id);
 
         assert_eq!(server.session_count(), 1);
 
@@ -1603,7 +2407,6 @@ mod tests {
         let mut session = DaspSession::new(session_id, 0x42, client_addr, vec![]);
         session.authenticated = true;
         server.sessions.insert(session_id, session);
-        server.addr_to_session.insert(client_addr, session_id);
 
         // Send a DATAGRAM with SOX payload
         let sox_payload = vec![b'v', 0x01]; // SOX readVersion request
@@ -1697,12 +2500,12 @@ mod tests {
         let session_id = server.alloc_session_id();
         let addr: SocketAddr = "127.0.0.1:5555".parse().unwrap();
         let mut session = DaspSession::new(session_id, 0x42, addr, vec![]);
+        session.authenticated = true;
         session.last_activity = Instant::now() - Duration::from_secs(SESSION_TIMEOUT_SECS + 10);
         server.sessions.insert(session_id, session);
-        server.addr_to_session.insert(addr, session_id);
 
         assert_eq!(server.session_count(), 1);
-        server.cleanup_expired();
+        assert_eq!(server.cleanup_expired(), vec![session_id]);
         assert_eq!(server.session_count(), 0);
     }
 
