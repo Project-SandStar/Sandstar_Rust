@@ -9,6 +9,8 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+## [2.35.0] — 2026-12-29
+
 ### Security
 - **SOX/DASP handshake: packets from someone who never logs in can no longer keep clients out or end their sessions** (R-3, S-166). The wire format is unchanged.
   - The limit of 4 sessions counts authenticated sessions only. A HELLO that was never followed by a login used to hold one of the four places for 60 s, so four packets closed SOX to everyone. Handshakes now wait in their own table (8 places, 15 s from the HELLO, a KEEPALIVE does not extend it); when it is full, a new HELLO takes the place of the one that has waited longest.
