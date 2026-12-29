@@ -500,6 +500,11 @@ pub async fn add_comp(
         )
             .into_response();
     }
+    // Nothing hangs below a channel component (R-18).
+    if let Some(refusal) = tree.add_refusal(req.parent_id) {
+        tracing::info!(parent_id = req.parent_id, reason = ?refusal, "SOX: add refused");
+        return (StatusCode::FORBIDDEN, refusal.message()).into_response();
+    }
 
     // Resolve slots from manifest_db or use empty.
     let slots = match state.manifest_db.get_slots(req.kit_id, req.type_id) {
@@ -579,6 +584,11 @@ pub async fn rename_comp(
         return (StatusCode::BAD_REQUEST, err).into_response();
     }
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
+    // System and channel components keep the name the start gave them (R-18).
+    if let Some(refusal) = tree.rename_refusal(id) {
+        tracing::info!(comp_id = id, reason = ?refusal, "SOX: rename refused");
+        return (StatusCode::FORBIDDEN, refusal.message()).into_response();
+    }
     if tree.rename(id, req.name) {
         tree.mark_dirty();
         StatusCode::NO_CONTENT.into_response()
@@ -1053,6 +1063,102 @@ mod tests {
         assert!(tree.is_user_added(BELOW_CHANNEL));
         assert_eq!(tree.get(USER).unwrap().links.len(), 1, "the link it feeds");
         assert!(!tree.take_dirty(), "nothing to save after a refused delete");
+    }
+
+    fn rename_to(name: &str) -> Json<RenameRequest> {
+        Json(RenameRequest { name: name.into() })
+    }
+
+    fn add_below(parent_id: u16) -> Json<AddCompRequest> {
+        Json(AddCompRequest {
+            parent_id,
+            kit_id: 200,
+            type_id: 1,
+            name: "child".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn rename_refuses_system_and_channel_components() {
+        let state = state_with_a_channel_component();
+        let before = state
+            .tree
+            .read()
+            .unwrap()
+            .get(CHANNEL_COMP_BASE)
+            .unwrap()
+            .name
+            .clone();
+
+        let resp = rename_comp(
+            State(state.clone()),
+            Path(CHANNEL_COMP_BASE),
+            rename_to("renamed"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, "cannot rename a channel component");
+        for id in 0..7u16 {
+            let resp = rename_comp(State(state.clone()), Path(id), rename_to("renamed")).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "system id {id}");
+        }
+        {
+            let mut tree = state.tree.write().unwrap();
+            assert_eq!(tree.get(CHANNEL_COMP_BASE).unwrap().name, before);
+            assert_eq!(tree.lookup_by_name("renamed"), None);
+            assert!(!tree.take_dirty(), "nothing to save after a refused rename");
+        }
+
+        // The other answers are the ones this route gave before.
+        let resp = rename_comp(
+            State(state.clone()),
+            Path(CHANNEL_COMP_BASE),
+            rename_to("1bad"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = rename_comp(State(state.clone()), Path(999), rename_to("renamed")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = rename_comp(
+            State(state.clone()),
+            Path(BELOW_CHANNEL),
+            rename_to("renamed"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.tree.read().unwrap().get(BELOW_CHANNEL).unwrap().name,
+            "renamed"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_refuses_a_channel_parent() {
+        let state = state_with_a_channel_component();
+        let before = state.tree.read().unwrap().len();
+
+        let resp = add_comp(State(state.clone()), add_below(CHANNEL_COMP_BASE)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_text(resp).await,
+            "cannot add a component below a channel component"
+        );
+        {
+            let mut tree = state.tree.write().unwrap();
+            assert_eq!(tree.len(), before);
+            assert_eq!(
+                tree.get(CHANNEL_COMP_BASE).unwrap().children,
+                vec![BELOW_CHANNEL]
+            );
+            assert!(!tree.take_dirty(), "nothing to save after a refused add");
+        }
+
+        // A missing parent and a user parent answer as before.
+        let resp = add_comp(State(state.clone()), add_below(999)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = add_comp(State(state.clone()), add_below(BELOW_CHANNEL)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(state.tree.read().unwrap().len(), before + 1);
     }
 
     #[tokio::test]

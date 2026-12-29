@@ -9,6 +9,11 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Fixed
+- **A system or channel component can no longer be renamed, and nothing can be added below a channel component** (R-18, S-168). A save holds the user's components only; the system components and the components that stand for engine channels are built again at every start. A rename of one of them was answered as done and was gone after the next start. A channel component renamed to the name of an output bridge (`ch<N>`) also took the bridge's place in the name index, and the bridge stopped following the engine's value of that output until the next start. Both requests are now refused and change nothing, with the answers a refused delete gives (`/live`: error envelope with the reason in `cause`; `/api/rows`: `FORBIDDEN`; REST: 403; SOX: error). A component added below a channel component is refused the same way: it moved with the channel's id at a later start and went to the control folder when the channel was gone. A saved file that already holds such a component loads as before.
+  - Over UDP SOX, an add that was refused (for this reason or for a bad name) was still followed by a tree event for the parent, and the first bytes of the reason were read as the id of the new component. The events are now sent only after an add that was done.
+  - Clients: the Sedona editor and a SOX client (Workbench) that rename a system or channel component, or add below a channel component, now get an error where they got a success. User components are renamed and added as before, also below a user component that hangs below a channel component.
+
 ## [2.35.0] — 2026-12-29
 
 ### Security
