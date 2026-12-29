@@ -93,6 +93,10 @@ From MSYS2 bash, in `tools/`:
 
 The script copies the package, then stops the service, installs it with `dpkg -i` and starts it again. Its output can echo connection details: show only what you need (filter for status lines) and never paste raw output into docs or tickets.
 
+**SSH host key and the sudo password (S-165, R-22).** The script is machine-local and not in git, so check your own copy:
+- **Host key:** it should pass `-o StrictHostKeyChecking=accept-new`, not `=no`. A device seen for the first time is accepted; a device whose key has changed stops the deploy. If it stops with `REMOTE HOST IDENTIFICATION HAS CHANGED`, do not turn the check off. Find out why the key changed (re-flashed board, another board on the same address), compare the fingerprint with the one read on the device (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`), and only then drop the old entry with `ssh-keygen -R`.
+- **Sudo password:** a command the script types that carries the password (`echo … | sudo -S …`) must start with a space. The device's shell then leaves it out of `~/.bash_history`; this needs `HISTCONTROL` to contain `ignorespace` (`ignoreboth` on the test device). After a deploy, `grep -c 'sudo -S' ~/.bash_history` on the device must print 0.
+
 **Manual equivalent:**
 1. Copy the `.deb` to the device.
 2. `sudo dpkg -i <deb>`. `prerm` stops the service and `postinst` restarts it.

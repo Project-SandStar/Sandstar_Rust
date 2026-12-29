@@ -140,7 +140,7 @@ Gerekçe: git'teki `docs/Progress` ve `docs/research` altı ay koddan koptu (R-3
 - Dokümanda sonuç doğrulanmadan "tamamlandı" yazılmaz; sahaya giden işlerde durum basamakları (yukarıda) uygulanır.
 
 ## Cihaz ve saha
-- BeagleBone'a SSH, deploy, servis yeniden başlatma, cutover veya rollback yalnız açık kullanıcı onayıyla yapılır. Deploy betikleri host key doğrulamasını kapatıyor (R-22).
+- BeagleBone'a SSH, deploy, servis yeniden başlatma, cutover veya rollback yalnız açık kullanıcı onayıyla yapılır. Deploy betikleri `StrictHostKeyChecking=accept-new` kullanır (S-165): ilk kez görülen kart sorulmadan kabul edilir, anahtarı değişen kartta kurulum durur; denetim kapatılmaz (R-22).
 - **Onay oturum başınadır (karar 2026-11-18):** kullanıcı bir oturumda cihaz erişimine onay verince, o oturumda şunlar ayrıca sorulmaz:
   - salt okunur SSH ve `sudo` ile okuma komutları;
   - onaylanan işin kapsamındaki yazmalar (ör. onaylı deploy'un yedeği, kurulumu, servis yeniden başlatması).
