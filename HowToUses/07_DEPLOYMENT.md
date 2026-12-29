@@ -39,18 +39,29 @@ Device addresses, SSH ports, users and passwords are not kept in this repository
 ### Manual install
 ```bash
 # Transfer
-scp -P <ssh-port> -o StrictHostKeyChecking=no \
-  target/debian/sandstar_1.6.0-1_armhf.deb \
+scp -P <ssh-port> \
+  target/armv7-unknown-linux-gnueabihf/debian/sandstar_<version>-1_armhf.deb \
   <user>@<device-ip>:/home/<user>/
 
-# Install (stops service, installs, restarts)
-ssh -p <ssh-port> <user>@<device-ip> \
-  "echo 'PASSWORD' | sudo -S dpkg -i /home/<user>/sandstar_1.6.0-1_armhf.deb"
+# Install (stops service, installs, restarts); sudo asks for the password
+ssh -t -p <ssh-port> <user>@<device-ip> \
+  "sudo dpkg -i /home/<user>/sandstar_<version>-1_armhf.deb"
 
 # Verify
 ssh -p <ssh-port> <user>@<device-ip> \
-  "echo 'PASSWORD' | sudo -S systemctl status sandstar-engine.service"
+  "systemctl status sandstar-engine.service"
 ```
+
+Two things these commands leave out on purpose:
+
+- **No `StrictHostKeyChecking=no`.** On the first connection `ssh` shows the
+  device's host key fingerprint; compare it with the one read on the device
+  (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before accepting. A
+  later "host key has changed" error is a reason to stop, not to turn the
+  check off.
+- **No password in the command.** `echo '<password>' | sudo -S …` puts the
+  password into the shell history of both machines. `ssh -t` gives `sudo` a
+  terminal, so it asks for the password itself.
 
 ### Using Deploy Script
 ```bash
