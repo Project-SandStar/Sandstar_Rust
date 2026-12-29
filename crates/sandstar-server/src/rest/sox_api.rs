@@ -501,7 +501,7 @@ pub async fn add_comp(
             .into_response();
     }
     // Nothing hangs below a channel component (R-18).
-    if let Some(refusal) = tree.add_refusal(req.parent_id) {
+    if let Some(refusal) = tree.add_refusal(req.parent_id, &req.name) {
         tracing::info!(parent_id = req.parent_id, reason = ?refusal, "SOX: add refused");
         return (StatusCode::FORBIDDEN, refusal.message()).into_response();
     }
@@ -585,7 +585,7 @@ pub async fn rename_comp(
     }
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
     // System and channel components keep the name the start gave them (R-18).
-    if let Some(refusal) = tree.rename_refusal(id) {
+    if let Some(refusal) = tree.rename_refusal(id, &req.name) {
         tracing::info!(comp_id = id, reason = ?refusal, "SOX: rename refused");
         return (StatusCode::FORBIDDEN, refusal.message()).into_response();
     }
@@ -1159,6 +1159,60 @@ mod tests {
         let resp = add_comp(State(state.clone()), add_below(BELOW_CHANNEL)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
         assert_eq!(state.tree.read().unwrap().len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn rename_and_add_refuse_a_second_output_bridge() {
+        let state = state_with_a_channel_component();
+        {
+            let mut tree = state.tree.write().unwrap();
+            tree.update_from_channels(&[sandstar_ipc::types::ChannelInfo {
+                id: 360,
+                label: "DO6".into(),
+                channel_type: "digital".into(),
+                direction: "out".into(),
+                enabled: true,
+                status: "Ok".into(),
+                cur: 0.0,
+                raw: 0.0,
+            }]);
+            tree.mark_user_added(USER);
+            assert!(tree.rename(USER, "ch360".into()));
+            let _ = tree.take_dirty();
+        }
+        let text = "another component is already the bridge to this output channel";
+        let before = state.tree.read().unwrap().len();
+
+        let resp = rename_comp(
+            State(state.clone()),
+            Path(BELOW_CHANNEL),
+            rename_to("ch_360"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, text);
+        let resp = add_comp(
+            State(state.clone()),
+            Json(AddCompRequest {
+                parent_id: USER,
+                kit_id: 200,
+                type_id: 1,
+                name: "ch360".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(resp).await, text);
+        {
+            let mut tree = state.tree.write().unwrap();
+            assert_eq!(tree.len(), before);
+            assert_eq!(tree.lookup_by_name("ch360"), Some(USER));
+            assert!(!tree.take_dirty(), "nothing to save after the refusals");
+        }
+
+        // The bridge itself takes its other name.
+        let resp = rename_comp(State(state.clone()), Path(USER), rename_to("ch_360")).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

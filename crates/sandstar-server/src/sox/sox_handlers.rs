@@ -228,6 +228,29 @@ impl DeleteRefusal {
     }
 }
 
+/// The channel a user component of this name is bridged to: exactly `ch`,
+/// one optional `_`, then digits only. `chch12` and `ch+12` are names, not
+/// bridges (R-69).
+fn bridge_channel_of_name(name: &str) -> Option<i32> {
+    let rest = name.strip_prefix("ch")?;
+    let digits = rest.strip_prefix('_').unwrap_or(rest);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<i32>().ok().filter(|id| *id > 0)
+}
+
+/// Whether a component of this kind can be the bridge to an output: not a
+/// `ChannelRead` (kit 1 type 100, which reads by its type), and with the
+/// slot a bridge sends (slot 1).
+fn can_be_output_bridge(comp: &VirtualComponent) -> bool {
+    !(comp.kit_id == 1 && comp.type_id == 100) && comp.slots.len() > 1
+}
+
+/// What a client reads when a name would give an output channel a second
+/// bridge (S-169).
+const OUTPUT_BRIDGE_TAKEN: &str = "another component is already the bridge to this output channel";
+
 /// Why a component cannot be renamed ([`ComponentTree::rename_refusal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameRefusal {
@@ -235,6 +258,8 @@ pub enum RenameRefusal {
     System,
     /// A component that stands for an engine channel.
     Channel,
+    /// The name would make it a second bridge to an output channel.
+    OutputBridgeTaken,
 }
 
 impl RenameRefusal {
@@ -243,6 +268,7 @@ impl RenameRefusal {
         match self {
             Self::System => "cannot rename system components (id < 7)",
             Self::Channel => "cannot rename a channel component",
+            Self::OutputBridgeTaken => OUTPUT_BRIDGE_TAKEN,
         }
     }
 }
@@ -253,6 +279,8 @@ impl RenameRefusal {
 pub enum AddRefusal {
     /// The parent stands for an engine channel.
     ChannelParent,
+    /// The name would make it a second bridge to an output channel.
+    OutputBridgeTaken,
 }
 
 impl AddRefusal {
@@ -260,6 +288,7 @@ impl AddRefusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::ChannelParent => "cannot add a component below a channel component",
+            Self::OutputBridgeTaken => OUTPUT_BRIDGE_TAKEN,
         }
     }
 }
@@ -361,6 +390,10 @@ pub struct ComponentTree {
     /// value that is not a number. Kept only to log each once (R-69).
     refused_links: HashSet<LinkKey>,
     refused_bridges: HashSet<(u16, u16)>,
+    /// (component, channel) of output bridges that do not write because a
+    /// bridge with a lower id goes to the same channel. Kept to log each
+    /// once (S-169).
+    shadowed_bridges: HashMap<(u16, i32), u16>,
     /// Links between two components whose source value is, at the last
     /// pass, not one the target slot's type can hold. They carry nothing;
     /// the target keeps its value (S-127).
@@ -804,6 +837,7 @@ impl ComponentTree {
             mismatched_links: HashSet::new(),
             mismatch_warned: HashSet::new(),
             refused_bridges: HashSet::new(),
+            shadowed_bridges: HashMap::new(),
             frozen_comps: HashSet::new(),
             nonfinite_comps: HashSet::new(),
             owned_levels: HashSet::new(),
@@ -843,6 +877,7 @@ impl ComponentTree {
             mismatched_links: HashSet::new(),
             mismatch_warned: HashSet::new(),
             refused_bridges: HashSet::new(),
+            shadowed_bridges: HashMap::new(),
             frozen_comps: HashSet::new(),
             nonfinite_comps: HashSet::new(),
             owned_levels: HashSet::new(),
@@ -1120,8 +1155,8 @@ impl ComponentTree {
 
     /// Look up a component ID by name in O(1) via the reverse index.
     ///
-    /// This is used by the channel bridge to find ConstFloat "chXXXX"
-    /// components without scanning all components.
+    /// Where two components carry one name, the one named last. The
+    /// channel bridge does not go by this index (S-169).
     pub fn lookup_by_name(&self, name: &str) -> Option<u16> {
         self.name_to_comp.get(name).copied()
     }
@@ -1610,16 +1645,60 @@ impl ComponentTree {
     /// channel component are built again at every start under the name the
     /// start gives them, so a new name would be answered as done and be
     /// gone after the next start. A channel component named like an output
-    /// bridge (`ch<N>`) would also take the bridge's place in the name
-    /// index, which is where the engine's value finds the bridge (R-18).
+    /// bridge (`ch<N>`) took the bridge's place in the name index, which
+    /// was where the engine's value found the bridge (R-18).
     /// A component that does not exist is not refused here, a system id
     /// apart; the caller reports it as not found.
-    pub fn rename_refusal(&self, comp_id: u16) -> Option<RenameRefusal> {
+    ///
+    /// A user component whose new name is a bridge name (`ch<N>`, `ch_<N>`)
+    /// of an output channel that another user component is the bridge to
+    /// is refused as well: an output has one bridge (S-169).
+    pub fn rename_refusal(&self, comp_id: u16, new_name: &str) -> Option<RenameRefusal> {
         if comp_id < FIRST_USER_COMP_ID {
             return Some(RenameRefusal::System);
         }
-        (self.components.contains_key(&comp_id) && self.is_channel_comp(comp_id))
-            .then_some(RenameRefusal::Channel)
+        if !self.components.contains_key(&comp_id) {
+            return None;
+        }
+        if self.is_channel_comp(comp_id) {
+            return Some(RenameRefusal::Channel);
+        }
+        let comp = self.components.get(&comp_id)?;
+        // A component that cannot be an output bridge, or that is one to
+        // this channel already (its other name, or the same name sent
+        // again), makes no new bridge.
+        (self.user_added_ids.contains(&comp_id)
+            && can_be_output_bridge(comp)
+            && bridge_channel_of_name(&comp.name) != bridge_channel_of_name(new_name)
+            && self.output_bridge_taken(new_name, Some(comp_id)))
+        .then_some(RenameRefusal::OutputBridgeTaken)
+    }
+
+    /// Whether `name` is a bridge name of an output channel that a user
+    /// component other than `except` is already the bridge to.
+    fn output_bridge_taken(&self, name: &str, except: Option<u16>) -> bool {
+        bridge_channel_of_name(name).is_some_and(|channel| {
+            self.output_channel_ids.contains(&channel)
+                && self.output_bridge_of_channel(channel, except).is_some()
+        })
+    }
+
+    /// The user component that is the bridge to the output `channel`: of
+    /// several, the one with the lowest id, which is the one that writes
+    /// (S-169). `except` is left out of the search.
+    fn output_bridge_of_channel(&self, channel: i32, except: Option<u16>) -> Option<u16> {
+        self.user_added_ids
+            .iter()
+            .filter(|id| Some(**id) != except)
+            .filter_map(|id| self.components.get(id))
+            .filter(|comp| {
+                matches!(
+                    self.channel_bridge_of(comp),
+                    Some(ChannelBridge::Out { channel: to, .. }) if to == channel
+                )
+            })
+            .map(|comp| comp.comp_id)
+            .min()
     }
 
     /// Whether a request to add a component below `parent_id` has to be
@@ -1630,9 +1709,15 @@ impl ComponentTree {
     /// later start and goes to the control folder when the channel is gone
     /// (R-18). A file that already holds such a component is still loaded
     /// that way. A parent that does not exist is the caller's "not found".
-    pub fn add_refusal(&self, parent_id: u16) -> Option<AddRefusal> {
-        (self.components.contains_key(&parent_id) && self.is_channel_comp(parent_id))
-            .then_some(AddRefusal::ChannelParent)
+    ///
+    /// A component whose name would make it a second bridge to an output
+    /// channel is refused whatever its parent is (S-169).
+    pub fn add_refusal(&self, parent_id: u16, name: &str) -> Option<AddRefusal> {
+        if self.components.contains_key(&parent_id) && self.is_channel_comp(parent_id) {
+            return Some(AddRefusal::ChannelParent);
+        }
+        self.output_bridge_taken(name, None)
+            .then_some(AddRefusal::OutputBridgeTaken)
     }
 
     /// Check if a comp_id was added by the editor (user-added, not from channel config).
@@ -2530,13 +2615,9 @@ impl ComponentTree {
         // When the browser writes to an output channel via the engine, the ConstFloat
         // must pick up the new value so Sedona sees it and the bridge stays consistent.
         for (ch_id, value, tree_out) in output_ch_values {
-            let ch_name = format!("ch{ch_id}");
-            // O(1) lookup via name_to_comp reverse index (replaces O(n) scan).
-            let cf_id = self
-                .name_to_comp
-                .get(&ch_name)
-                .copied()
-                .filter(|id| self.user_added_ids.contains(id));
+            // The bridge that writes to the channel, whichever of the two
+            // bridge names it carries (S-169).
+            let cf_id = self.output_bridge_of_channel(ch_id, None);
             if let Some(cf_id) = cf_id {
                 if let Some(comp) = self.components.get_mut(&cf_id) {
                     if let Some(out_slot) = comp.slots.get_mut(1) {
@@ -3504,6 +3585,44 @@ impl ComponentTree {
             }
         }
 
+        // One writer per output: of several bridges to a channel the one
+        // with the lowest id writes, whatever order the map gave them in.
+        // A rename or an add no longer makes a second one; a file saved
+        // before that can still hold one (S-169).
+        channel_writes.sort_unstable_by_key(|(comp_id, channel, _)| (*channel, *comp_id));
+        let mut shadowed_now: HashMap<(u16, i32), u16> = HashMap::new();
+        let mut writer: Option<(u16, i32)> = None;
+        channel_writes.retain(|(comp_id, channel, _)| match writer {
+            Some((first, of)) if of == *channel => {
+                // Logged once, and again when the writer is another one.
+                if shadowed_now.insert((*comp_id, *channel), first).is_none()
+                    && self.shadowed_bridges.get(&(*comp_id, *channel)) != Some(&first)
+                {
+                    tracing::warn!(
+                        comp_id = *comp_id,
+                        channel_id = *channel,
+                        writer = first,
+                        "SOX: output channel has more than one bridge; only the one with the lowest id writes"
+                    );
+                }
+                false
+            }
+            _ => {
+                // The value it sends now is the one it held while the
+                // other wrote: it did not follow the engine meanwhile.
+                if self.shadowed_bridges.contains_key(&(*comp_id, *channel)) {
+                    tracing::warn!(
+                        comp_id = *comp_id,
+                        channel_id = *channel,
+                        "SOX: output bridge that was held back writes now: the bridge with the lower id is gone"
+                    );
+                }
+                writer = Some((*comp_id, *channel));
+                true
+            }
+        });
+        self.shadowed_bridges = shadowed_now;
+
         // INPUT channels: copy sensor value → ConstFloat.
         //
         // Only a value the channel vouches for is copied (R-64). A channel
@@ -3645,19 +3764,17 @@ impl ComponentTree {
                 out_slot: 2,
             });
         }
-        if !self.user_added_ids.contains(&comp.comp_id) || !comp.name.starts_with("ch") {
+        if !self.user_added_ids.contains(&comp.comp_id) {
             return None;
         }
-        // Exactly `ch`, one optional `_`, then digits only: `chch12` and
-        // `ch+12` are names, not bridges (R-69).
-        let rest = comp.name.strip_prefix("ch")?;
-        let digits = rest.strip_prefix('_').unwrap_or(rest);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let channel = digits.parse::<i32>().ok().filter(|id| *id > 0)?;
+        let channel = bridge_channel_of_name(&comp.name)?;
         // The direction set comes from ChannelInfo.direction.
         Some(if self.output_channel_ids.contains(&channel) {
+            // A component with no value to send (a folder) is not a bridge
+            // to an output: it would hold back the one that has (S-169).
+            if !can_be_output_bridge(comp) {
+                return None;
+            }
             ChannelBridge::Out { channel, slot: 1 }
         } else {
             ChannelBridge::In {
@@ -8481,8 +8598,9 @@ fn handle_add(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     if tree.get(parent_id).is_none() {
         return error_msg(req.cmd, req.req_id, "bad compId");
     }
-    // Nothing hangs below a channel component (R-18).
-    if let Some(refusal) = tree.add_refusal(parent_id) {
+    // Nothing hangs below a channel component (R-18); an output has one
+    // bridge (S-169).
+    if let Some(refusal) = tree.add_refusal(parent_id, &name) {
         tracing::info!(parent_id, reason = ?refusal, "SOX: add refused");
         return error_msg(req.cmd, req.req_id, refusal.message());
     }
@@ -8583,7 +8701,7 @@ fn handle_rename(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
         return error_msg(req.cmd, req.req_id, err);
     }
     // System and channel components keep the name the start gave them (R-18).
-    if let Some(refusal) = tree.rename_refusal(comp_id) {
+    if let Some(refusal) = tree.rename_refusal(comp_id, &new_name) {
         tracing::info!(comp_id, reason = ?refusal, "SOX: rename refused");
         return error_msg(req.cmd, req.req_id, refusal.message());
     }
@@ -19898,40 +20016,43 @@ mod tests {
         let mut tree = tree_with_a_channel_component();
         // System ids are refused whether or not the component exists.
         for id in 0..FIRST_USER_COMP_ID {
-            assert_eq!(tree.rename_refusal(id), Some(RenameRefusal::System));
+            assert_eq!(
+                tree.rename_refusal(id, "plain"),
+                Some(RenameRefusal::System)
+            );
         }
         assert_eq!(
-            tree.rename_refusal(CHANNEL_COMP_BASE),
+            tree.rename_refusal(CHANNEL_COMP_BASE, "plain"),
             Some(RenameRefusal::Channel)
         );
         // User components, one of them below the channel component.
-        assert_eq!(tree.rename_refusal(300), None);
-        assert_eq!(tree.rename_refusal(310), None);
+        assert_eq!(tree.rename_refusal(300, "plain"), None);
+        assert_eq!(tree.rename_refusal(310, "plain"), None);
         // Missing ids are the caller's "not found", also inside the range.
-        assert_eq!(tree.rename_refusal(999), None);
+        assert_eq!(tree.rename_refusal(999, "plain"), None);
         tree.channel_comp_end = CHANNEL_COMP_BASE + 2;
-        assert_eq!(tree.rename_refusal(CHANNEL_COMP_BASE + 1), None);
+        assert_eq!(tree.rename_refusal(CHANNEL_COMP_BASE + 1, "plain"), None);
         // The first id after the range is the user's.
         let first_user = tree.channel_comp_end;
         tree.add(s55_comp(first_user, 0, 3));
-        assert_eq!(tree.rename_refusal(first_user), None);
+        assert_eq!(tree.rename_refusal(first_user, "plain"), None);
     }
 
     #[test]
     fn add_refusal_is_for_a_channel_parent_only() {
         let mut tree = tree_with_a_channel_component();
         assert_eq!(
-            tree.add_refusal(CHANNEL_COMP_BASE),
+            tree.add_refusal(CHANNEL_COMP_BASE, "plain"),
             Some(AddRefusal::ChannelParent)
         );
         // System folders, user components (also the one below a channel).
-        assert_eq!(tree.add_refusal(0), None);
-        assert_eq!(tree.add_refusal(300), None);
-        assert_eq!(tree.add_refusal(310), None);
+        assert_eq!(tree.add_refusal(0, "plain"), None);
+        assert_eq!(tree.add_refusal(300, "plain"), None);
+        assert_eq!(tree.add_refusal(310, "plain"), None);
         // A parent that is not there, also inside the range.
-        assert_eq!(tree.add_refusal(999), None);
+        assert_eq!(tree.add_refusal(999, "plain"), None);
         tree.channel_comp_end = CHANNEL_COMP_BASE + 2;
-        assert_eq!(tree.add_refusal(CHANNEL_COMP_BASE + 1), None);
+        assert_eq!(tree.add_refusal(CHANNEL_COMP_BASE + 1, "plain"), None);
     }
 
     /// The tree as a start builds it: no system or channel component takes
@@ -20018,24 +20139,241 @@ mod tests {
         assert_eq!(error_text(&sox_add(&mut tree, 999, "child")), "bad compId");
     }
 
-    /// Finding, not a contract (S-168): two user components can carry the
-    /// same bridge name. Both write to the channel; the engine's value
-    /// comes back only to the one the name index holds, the later one.
-    #[test]
-    fn two_bridges_with_one_name_only_the_later_one_follows_the_engine() {
+    // ---- One bridge per output channel (S-169) ----
+
+    /// Output 1713 with two user components that are bridges to it, as a
+    /// file saved before S-169 can hold them: `first` (lower id) holds 5.0,
+    /// `second` holds 9.0. Returns (tree, channel component, first, second).
+    fn tree_with_two_bridges(
+        first_name: &str,
+        second_name: &str,
+    ) -> (ComponentTree, u16, u16, u16) {
         let mut tree = ComponentTree::from_channels(&[chan(1713, "out", 2.0)]);
+        let channel_comp = tree.channel_comp_by_id[&1713];
         let first = tree.channel_comp_end;
         let second = first + 1;
+        // The higher id goes in first: the order of adding is not the rule.
+        tree.add(bridge_named(second, second_name, 9.0));
+        tree.add(bridge_named(first, first_name, 5.0));
+        tree.mark_user_added(first);
+        tree.mark_user_added(second);
+        (tree, channel_comp, first, second)
+    }
+
+    fn channel_out(tree: &ComponentTree, channel_comp: u16) -> SlotValue {
+        tree.get(channel_comp).unwrap().slots[6].value.clone()
+    }
+
+    /// Which of two bridges writes does not depend on the order the map
+    /// hands them out in: every tree has its own.
+    #[test]
+    fn of_two_bridges_to_one_output_the_lower_id_writes() {
+        for (first_name, second_name) in [("ch1713", "ch1713"), ("ch_1713", "ch1713")] {
+            for _ in 0..40 {
+                let (mut tree, channel_comp, first, second) =
+                    tree_with_two_bridges(first_name, second_name);
+                tree.execute_components();
+                tree.execute_components();
+                assert_eq!(channel_out(&tree, channel_comp), SlotValue::Float(5.0));
+                assert_eq!(
+                    tree.shadowed_bridges,
+                    HashMap::from([((second, 1713), first)]),
+                    "the other one is known not to write"
+                );
+                assert_eq!(out_of(&tree, first), SlotValue::Float(5.0));
+                assert_eq!(out_of(&tree, second), SlotValue::Float(9.0));
+            }
+        }
+    }
+
+    /// The engine's value of the output goes back to the bridge that
+    /// writes, under either bridge name; the other keeps what it held.
+    #[test]
+    fn the_engines_value_goes_back_to_the_bridge_that_writes() {
+        for first_name in ["ch1713", "ch_1713"] {
+            let (mut tree, _, first, second) = tree_with_two_bridges(first_name, "ch1713");
+            tree.update_from_channels(&[chan(1713, "out", 3.0)]);
+            assert_eq!(out_of(&tree, first), SlotValue::Float(3.0), "{first_name}");
+            assert_eq!(out_of(&tree, second), SlotValue::Float(9.0), "{first_name}");
+        }
+    }
+
+    /// When the bridge that wrote is gone, the one that was held back
+    /// writes, and is not listed as held back any more.
+    #[test]
+    fn a_bridge_that_was_held_back_writes_when_the_other_is_gone() {
+        let (mut tree, channel_comp, first, second) = tree_with_two_bridges("ch1713", "ch_1713");
+        tree.execute_components();
+        assert_eq!(channel_out(&tree, channel_comp), SlotValue::Float(5.0));
+
+        assert!(tree.remove_subtree(first).is_some());
+        tree.execute_components();
+        assert_eq!(channel_out(&tree, channel_comp), SlotValue::Float(9.0));
+        assert!(tree.shadowed_bridges.is_empty());
+        let _ = second;
+    }
+
+    /// A component with no value slot that carries a bridge name and a
+    /// lower id does not hold back the bridge that has a value.
+    #[test]
+    fn a_component_with_no_value_slot_does_not_hold_back_the_bridge() {
+        let (mut tree, channel_comp, first, _) = tree_with_two_bridges("ch1713", "ch_1713");
+        tree.get_mut(first).unwrap().slots.truncate(1);
+        tree.execute_components();
+        assert_eq!(channel_out(&tree, channel_comp), SlotValue::Float(9.0));
+        assert!(tree.shadowed_bridges.is_empty());
+    }
+
+    /// Of three, the lowest writes and the two others are recorded with
+    /// it; when it goes, the next one writes and the record names it.
+    #[test]
+    fn the_record_of_held_back_bridges_names_the_one_that_writes() {
+        let (mut tree, channel_comp, first, second) = tree_with_two_bridges("ch1713", "ch_1713");
+        let third = second + 1;
+        tree.add(bridge_named(third, "ch1713", 11.0));
+        tree.mark_user_added(third);
+        tree.execute_components();
+        assert_eq!(
+            tree.shadowed_bridges,
+            HashMap::from([((second, 1713), first), ((third, 1713), first)])
+        );
+        assert!(tree.remove_subtree(first).is_some());
+        tree.execute_components();
+        assert_eq!(channel_out(&tree, channel_comp), SlotValue::Float(9.0));
+        assert_eq!(
+            tree.shadowed_bridges,
+            HashMap::from([((third, 1713), second)])
+        );
+    }
+
+    /// With two bridges already in the file, either may be sent its own
+    /// name again or take its other name: no new bridge comes of it.
+    #[test]
+    fn a_bridge_of_a_saved_pair_may_keep_or_swap_its_name() {
+        let (tree, _, first, second) = tree_with_two_bridges("ch1713", "ch_1713");
         for id in [first, second] {
-            tree.add(bridge_named(id, "ch1713", 2.0));
+            assert_eq!(tree.rename_refusal(id, "ch1713"), None);
+            assert_eq!(tree.rename_refusal(id, "ch_1713"), None);
+        }
+    }
+
+    /// A single bridge is what it was: it writes, and nothing is held back.
+    #[test]
+    fn a_single_bridge_to_an_output_writes_as_before() {
+        for name in ["ch1713", "ch_1713"] {
+            let mut tree = ComponentTree::from_channels(&[chan(1713, "out", 2.0)]);
+            let channel_comp = tree.channel_comp_by_id[&1713];
+            let bridge = tree.channel_comp_end;
+            tree.add(bridge_named(bridge, name, 7.0));
+            tree.mark_user_added(bridge);
+            tree.execute_components();
+            assert_eq!(
+                channel_out(&tree, channel_comp),
+                SlotValue::Float(7.0),
+                "{name}"
+            );
+            assert!(tree.shadowed_bridges.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_name_that_makes_a_second_output_bridge_is_refused() {
+        let mut tree =
+            ComponentTree::from_channels(&[chan(1713, "out", 2.0), chan(1113, "in", 1.0)]);
+        let bridge = tree.channel_comp_end;
+        let other = bridge + 1;
+        let reader = bridge + 2;
+        tree.add(bridge_named(bridge, "ch1713", 2.0));
+        tree.add(bridge_named(other, "plain", 0.0));
+        tree.add(bridge_named(reader, "ch1113", 0.0));
+        for id in [bridge, other, reader] {
             tree.mark_user_added(id);
         }
-        assert!(tree.channel_bridge_of(tree.get(first).unwrap()).is_some());
-        assert!(tree.channel_bridge_of(tree.get(second).unwrap()).is_some());
 
-        tree.update_from_channels(&[chan(1713, "out", 3.0)]);
-        assert_eq!(out_of(&tree, second), SlotValue::Float(3.0));
-        assert_eq!(out_of(&tree, first), SlotValue::Float(2.0));
+        // Either bridge name of the taken output, for a rename and an add.
+        for name in ["ch1713", "ch_1713"] {
+            assert_eq!(
+                tree.rename_refusal(other, name),
+                Some(RenameRefusal::OutputBridgeTaken),
+                "{name}"
+            );
+            assert_eq!(
+                tree.add_refusal(CONTROL_FOLDER_COMP_ID, name),
+                Some(AddRefusal::OutputBridgeTaken),
+                "{name}"
+            );
+        }
+        // The bridge itself may take its other name, or keep its own.
+        assert_eq!(tree.rename_refusal(bridge, "ch_1713"), None);
+        assert_eq!(tree.rename_refusal(bridge, "ch1713"), None);
+        // Inputs are only read: any number of bridges.
+        assert_eq!(tree.rename_refusal(other, "ch1113"), None);
+        assert_eq!(tree.add_refusal(CONTROL_FOLDER_COMP_ID, "ch_1113"), None);
+        // Names that are not bridge names, an output nobody bridges, a
+        // channel that does not exist.
+        for name in ["chch1713", "ch1713x", "Ch1713", "ch", "ch_", "ch9999"] {
+            assert_eq!(tree.rename_refusal(other, name), None, "{name}");
+            assert_eq!(
+                tree.add_refusal(CONTROL_FOLDER_COMP_ID, name),
+                None,
+                "{name}"
+            );
+        }
+        // A reader by type and a component with no value slot are not
+        // output bridges, whatever they are called.
+        let reader_by_type = reader + 1;
+        let folder = reader + 2;
+        let mut by_type = bridge_named(reader_by_type, "plain2", 0.0);
+        by_type.kit_id = 1;
+        by_type.type_id = 100;
+        tree.add(by_type);
+        let mut no_value = bridge_named(folder, "plain3", 0.0);
+        no_value.slots.truncate(1);
+        tree.add(no_value);
+        tree.mark_user_added(reader_by_type);
+        tree.mark_user_added(folder);
+        assert_eq!(tree.rename_refusal(reader_by_type, "ch1713"), None);
+        assert_eq!(tree.rename_refusal(folder, "ch_1713"), None);
+        // Once the bridge is gone the name is free again.
+        assert!(tree.remove_subtree(bridge).is_some());
+        assert_eq!(tree.rename_refusal(other, "ch1713"), None);
+        assert_eq!(tree.add_refusal(CONTROL_FOLDER_COMP_ID, "ch1713"), None);
+    }
+
+    #[test]
+    fn sox_rename_and_add_refuse_a_second_output_bridge() {
+        let mut tree = ComponentTree::from_channels(&[chan(1713, "out", 2.0)]);
+        let bridge = tree.channel_comp_end;
+        let other = bridge + 1;
+        tree.add(bridge_named(bridge, "ch1713", 2.0));
+        tree.add(bridge_named(other, "plain", 0.0));
+        tree.mark_user_added(bridge);
+        tree.mark_user_added(other);
+        let _ = tree.take_dirty();
+        let before = tree.len();
+        let next = tree.next_comp_id();
+        let text = "another component is already the bridge to this output channel";
+
+        assert_eq!(error_text(&sox_rename(&mut tree, other, "ch_1713")), text);
+        assert_eq!(tree.get(other).unwrap().name, "plain");
+        // The channel component's own name still leads to it.
+        assert_eq!(
+            tree.lookup_by_name("ch_1713"),
+            Some(tree.channel_comp_by_id[&1713])
+        );
+        assert_eq!(
+            error_text(&sox_add(&mut tree, CONTROL_FOLDER_COMP_ID, "ch1713")),
+            text
+        );
+        assert_eq!(tree.len(), before);
+        assert_eq!(tree.lookup_by_name("ch1713"), Some(bridge));
+        assert_eq!(tree.next_comp_id(), next);
+        assert!(!tree.take_dirty());
+
+        // The bridge takes its other name; then that one is the taken name.
+        assert_ne!(sox_rename(&mut tree, bridge, "ch_1713").cmd, b'!');
+        assert_eq!(error_text(&sox_rename(&mut tree, other, "ch1713")), text);
+        assert_ne!(sox_rename(&mut tree, other, "ch1714").cmd, b'!');
     }
 
     #[test]
