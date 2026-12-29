@@ -14,7 +14,7 @@
 > - `sandstar-svm/src/runner.rs` was deleted with the C path. Its `STACK_SIZE` and sleep constants no longer exist. The unused `VmConfig.max_stack_size` is 64 KB, while the interpreter hardcodes a 4096-cell (16 KB) stack.
 >
 > **Added since the audit:**
-> - `MAX_SESSIONS = 4` in `sox/dasp.rs:35`. Different from `auth.rs` `MAX_SESSIONS = 256`.
+> - `MAX_SESSIONS = 4` in `sox/dasp.rs:39`. Different from `auth.rs` `MAX_SESSIONS = 256`. Since S-166 it counts authenticated sessions only; handshakes have `MAX_PENDING_HANDSHAKES` (table below).
 > - `CLIENT_TIMEOUT_SECS` also in `rest/live.rs` and `rest/rows.rs`.
 > - Driver write level 16, duration 30 s and poll interval 5 s (`drivers/loader.rs`).
 > - MQTT cache max age 600 s; BACnet discovery 2 s, COV renewal 240 s, foreign-device TTL 300 s, COV cache 600 s.
@@ -159,6 +159,12 @@ Audited: 2026-03-10
 | `HEALTH_ENGINE_TIMEOUT` | 2s | `sandstar-server/src/rest/handlers.rs` | 369 | **Document** — `/health` waits at most this long for the engine; otherwise 503 with `healthy:false` (R-28, S-21). |
 | `REFRESH_BACKOFF_AFTER_TIMEOUT` | 10s | `sandstar-server/src/sox/mod.rs` | 41 | **Keep** — pause before the next SOX tree refresh after an engine timeout (S-22). |
 | `REFRESH_STALE_AFTER` | 5s | `sandstar-server/src/sox/mod.rs` | 47 | **Keep** — age of the last good SOX tree refresh at which channel components read `Stale` and logic holds its inputs (R-65, S-84). Above the 1 s refresh period so a slow answer does not trip it; below `ENGINE_REPLY_TIMEOUT`, so it is watched on every tick rather than on the failure. |
+| `MAX_SESSIONS` (DASP) | 4 | `sandstar-server/src/sox/dasp.rs` | 39 | **Keep** — authenticated SOX sessions at one time; a HELLO beyond it is answered `CLOSE(Busy)`, unless its address holds one of the four (the new session then replaces that one when it logs in). Unauthenticated handshakes are not counted (R-3, S-166). |
+| `SESSION_TIMEOUT_SECS` | 60s | `sandstar-server/src/sox/dasp.rs` | 43 | **Keep** — an authenticated SOX session with no packet from its own address for this long is closed (`CLOSE(Timeout)`). |
+| `MAX_PENDING_HANDSHAKES` | 8 | `sandstar-server/src/sox/dasp.rs` | 47 | **Keep** — SOX handshakes that have a CHALLENGE and no valid AUTHENTICATE yet. When full, a new HELLO takes the place of the one that has waited longest; that one gets no reply (S-166). |
+| `HANDSHAKE_TIMEOUT_SECS` | 15s | `sandstar-server/src/sox/dasp.rs` | 51 | **Keep** — how long a SOX handshake may stay unauthenticated, counted from its HELLO; a KEEPALIVE does not extend it, and nothing is sent when it is dropped (S-166). The Sedona client's own retry timing was not measured; raise it if a slow link needs more. |
+| `REFUSAL_LOG_WINDOW` | 10s | `sandstar-server/src/sox/dasp.rs` | 56 | **Keep** — a refused HELLO, a refused login, a handshake pushed out, a failed SOX login, a HELLO of another DASP version and a socket error each write at most one `warn` per window, with the number held back (S-166). |
+| SOX packets per round | 16 | `sandstar-server/src/sox/mod.rs` | — | **Keep** — most UDP packets the SOX loop takes before it lets other tasks run (a literal in the loop). Since S-166 handshake, keepalive and close packets count towards it and no longer end the round; a `save` or a file request that goes to the disk still does. |
 | `REFRESH_WARN_INTERVAL` | 60s | `sandstar-server/src/sox/mod.rs` | 38 | **Keep** — SOX tree refresh runs every second; a non-timeout failure is logged at `warn` at most once per interval, the rest at `debug` (S-21). |
 | `LAST_SAVE_WAIT` | 3s | `sandstar-server/src/sox/mod.rs` | 117 | **Keep** — how long the SOX server is waited for at shutdown while it writes what is not on disk yet (`sox_components.json`, `dyn_slots.json`). After it the process leaves without the save, with `SOX: the server did not end at shutdown; what it had not saved is lost` at ERROR. Kept well below the unit's `WatchdogSec=10`, which is not fed during the wait (S-133, R-85). |
 | `FIRST_USER_COMP_ID` | 7 | `sandstar-server/src/sox/sox_handlers.rs` | — | **Keep** — component ids below it are the system components (app and services); they are never deleted, neither by request nor as part of a subtree (S-55) |
