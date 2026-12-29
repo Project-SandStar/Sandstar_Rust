@@ -228,6 +228,42 @@ impl DeleteRefusal {
     }
 }
 
+/// Why a component cannot be renamed ([`ComponentTree::rename_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameRefusal {
+    /// One of the system components (`id < FIRST_USER_COMP_ID`).
+    System,
+    /// A component that stands for an engine channel.
+    Channel,
+}
+
+impl RenameRefusal {
+    /// The reason as the client reads it.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::System => "cannot rename system components (id < 7)",
+            Self::Channel => "cannot rename a channel component",
+        }
+    }
+}
+
+/// Why nothing can be added below a component
+/// ([`ComponentTree::add_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddRefusal {
+    /// The parent stands for an engine channel.
+    ChannelParent,
+}
+
+impl AddRefusal {
+    /// The reason as the client reads it.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ChannelParent => "cannot add a component below a channel component",
+        }
+    }
+}
+
 /// The virtual component tree builder.
 pub struct ComponentTree {
     components: HashMap<u16, VirtualComponent>,
@@ -1565,6 +1601,38 @@ impl ComponentTree {
             .iter()
             .any(|id| self.is_channel_comp(*id))
             .then_some(DeleteRefusal::HoldsChannel)
+    }
+
+    /// Whether a rename request for `comp_id` has to be refused, and why.
+    /// Every rename path asks here before [`Self::rename`].
+    ///
+    /// A save holds the user's components only. A system component and a
+    /// channel component are built again at every start under the name the
+    /// start gives them, so a new name would be answered as done and be
+    /// gone after the next start. A channel component named like an output
+    /// bridge (`ch<N>`) would also take the bridge's place in the name
+    /// index, which is where the engine's value finds the bridge (R-18).
+    /// A component that does not exist is not refused here, a system id
+    /// apart; the caller reports it as not found.
+    pub fn rename_refusal(&self, comp_id: u16) -> Option<RenameRefusal> {
+        if comp_id < FIRST_USER_COMP_ID {
+            return Some(RenameRefusal::System);
+        }
+        (self.components.contains_key(&comp_id) && self.is_channel_comp(comp_id))
+            .then_some(RenameRefusal::Channel)
+    }
+
+    /// Whether a request to add a component below `parent_id` has to be
+    /// refused, and why. Every add path asks here.
+    ///
+    /// A channel component is a leaf the start builds from the engine's
+    /// channel list: what hangs below it moves with the channel's id at a
+    /// later start and goes to the control folder when the channel is gone
+    /// (R-18). A file that already holds such a component is still loaded
+    /// that way. A parent that does not exist is the caller's "not found".
+    pub fn add_refusal(&self, parent_id: u16) -> Option<AddRefusal> {
+        (self.components.contains_key(&parent_id) && self.is_channel_comp(parent_id))
+            .then_some(AddRefusal::ChannelParent)
     }
 
     /// Check if a comp_id was added by the editor (user-added, not from channel config).
@@ -8413,6 +8481,11 @@ fn handle_add(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
     if tree.get(parent_id).is_none() {
         return error_msg(req.cmd, req.req_id, "bad compId");
     }
+    // Nothing hangs below a channel component (R-18).
+    if let Some(refusal) = tree.add_refusal(parent_id) {
+        tracing::info!(parent_id, reason = ?refusal, "SOX: add refused");
+        return error_msg(req.cmd, req.req_id, refusal.message());
+    }
 
     let new_id = tree.next_comp_id();
     // Try manifest database first, fall back to hardcoded defaults
@@ -8508,6 +8581,11 @@ fn handle_rename(req: &SoxRequest, tree: &mut ComponentTree) -> SoxResponse {
 
     if let Some(err) = validate_sox_name(&new_name) {
         return error_msg(req.cmd, req.req_id, err);
+    }
+    // System and channel components keep the name the start gave them (R-18).
+    if let Some(refusal) = tree.rename_refusal(comp_id) {
+        tracing::info!(comp_id, reason = ?refusal, "SOX: rename refused");
+        return error_msg(req.cmd, req.req_id, refusal.message());
     }
 
     if tree.rename(comp_id, new_name.clone()) {
@@ -19740,6 +19818,224 @@ mod tests {
             b"cannot delete system component"
         );
         assert_channel_component_untouched(&mut tree);
+    }
+
+    // ---- Rename and add: components the save does not hold (R-18, S-168) ----
+
+    /// A user component named `name` whose slot 1 (`out`) holds `out`: an
+    /// output bridge when the name is `ch<N>` and N is an output channel.
+    fn bridge_named(comp_id: u16, name: &str, out: f32) -> VirtualComponent {
+        let mut comp = s55_comp(comp_id, CONTROL_FOLDER_COMP_ID, 2);
+        comp.name = name.into();
+        comp.slots[1].value = SlotValue::Float(out);
+        comp
+    }
+
+    fn sox_rename(tree: &mut ComponentTree, comp_id: u16, name: &str) -> SoxResponse {
+        let mut payload = comp_id.to_be_bytes().to_vec();
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        let req = SoxRequest {
+            cmd: SoxCmd::Rename,
+            req_id: 1,
+            payload,
+        };
+        handle_rename(&req, tree)
+    }
+
+    /// The engine's value of an output comes back to its bridge through the
+    /// name index. A channel component that took the bridge's name took the
+    /// index entry with it, and the bridge kept the old value until the
+    /// next start.
+    #[test]
+    fn a_channel_component_cannot_take_the_name_of_an_output_bridge() {
+        let mut tree = ComponentTree::from_channels(&[chan(1713, "out", 2.0)]);
+        let channel_comp = tree.channel_comp_by_id[&1713];
+        let bridge = tree.channel_comp_end;
+        tree.add(bridge_named(bridge, "ch1713", 2.0));
+        tree.mark_user_added(bridge);
+
+        tree.update_from_channels(&[chan(1713, "out", 3.0)]);
+        assert_eq!(
+            out_of(&tree, bridge),
+            SlotValue::Float(3.0),
+            "the sync works to begin with"
+        );
+
+        let resp = sox_rename(&mut tree, channel_comp, "ch1713");
+        assert_eq!(resp.cmd, b'!');
+        assert_eq!(tree.get(channel_comp).unwrap().name, "ch_1713");
+        assert_eq!(tree.lookup_by_name("ch1713"), Some(bridge));
+
+        tree.update_from_channels(&[chan(1713, "out", 4.0)]);
+        assert_eq!(
+            out_of(&tree, bridge),
+            SlotValue::Float(4.0),
+            "the bridge still follows"
+        );
+    }
+
+    fn sox_add(tree: &mut ComponentTree, parent_id: u16, name: &str) -> SoxResponse {
+        let mut payload = parent_id.to_be_bytes().to_vec();
+        payload.extend_from_slice(&[200, 1]);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        let req = SoxRequest {
+            cmd: SoxCmd::Add,
+            req_id: 1,
+            payload,
+        };
+        handle_add(&req, tree)
+    }
+
+    fn error_text(resp: &SoxResponse) -> String {
+        let bytes = resp.to_bytes();
+        String::from_utf8(bytes[2..bytes.len() - 1].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn rename_refusal_names_each_reason() {
+        let mut tree = tree_with_a_channel_component();
+        // System ids are refused whether or not the component exists.
+        for id in 0..FIRST_USER_COMP_ID {
+            assert_eq!(tree.rename_refusal(id), Some(RenameRefusal::System));
+        }
+        assert_eq!(
+            tree.rename_refusal(CHANNEL_COMP_BASE),
+            Some(RenameRefusal::Channel)
+        );
+        // User components, one of them below the channel component.
+        assert_eq!(tree.rename_refusal(300), None);
+        assert_eq!(tree.rename_refusal(310), None);
+        // Missing ids are the caller's "not found", also inside the range.
+        assert_eq!(tree.rename_refusal(999), None);
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 2;
+        assert_eq!(tree.rename_refusal(CHANNEL_COMP_BASE + 1), None);
+        // The first id after the range is the user's.
+        let first_user = tree.channel_comp_end;
+        tree.add(s55_comp(first_user, 0, 3));
+        assert_eq!(tree.rename_refusal(first_user), None);
+    }
+
+    #[test]
+    fn add_refusal_is_for_a_channel_parent_only() {
+        let mut tree = tree_with_a_channel_component();
+        assert_eq!(
+            tree.add_refusal(CHANNEL_COMP_BASE),
+            Some(AddRefusal::ChannelParent)
+        );
+        // System folders, user components (also the one below a channel).
+        assert_eq!(tree.add_refusal(0), None);
+        assert_eq!(tree.add_refusal(300), None);
+        assert_eq!(tree.add_refusal(310), None);
+        // A parent that is not there, also inside the range.
+        assert_eq!(tree.add_refusal(999), None);
+        tree.channel_comp_end = CHANNEL_COMP_BASE + 2;
+        assert_eq!(tree.add_refusal(CHANNEL_COMP_BASE + 1), None);
+    }
+
+    /// The tree as a start builds it: no system or channel component takes
+    /// a new name over UDP SOX, and nothing is left to save.
+    #[test]
+    fn sox_rename_refuses_system_and_channel_components() {
+        let mut tree = ComponentTree::from_channels(&[
+            chan(2100, "In", 3.0),
+            chan(1113, "In", 1.0),
+            chan(1713, "Out", 2.0),
+        ]);
+        let end = tree.channel_comp_end;
+        let names = |tree: &ComponentTree| -> Vec<(u16, String)> {
+            let mut all: Vec<(u16, String)> = (0..end)
+                .filter_map(|id| tree.get(id).map(|c| (id, c.name.clone())))
+                .collect();
+            all.sort();
+            all
+        };
+        let before = names(&tree);
+
+        for comp_id in (CHANNEL_COMP_BASE..end).chain(0..FIRST_USER_COMP_ID) {
+            let resp = sox_rename(&mut tree, comp_id, "renamed");
+            assert_eq!(resp.cmd, b'!', "component {comp_id}");
+        }
+        assert_eq!(names(&tree), before);
+        assert_eq!(tree.lookup_by_name("renamed"), None);
+
+        assert_eq!(
+            error_text(&sox_rename(&mut tree, CHANNEL_COMP_BASE, "renamed")),
+            "cannot rename a channel component"
+        );
+        assert_eq!(
+            error_text(&sox_rename(&mut tree, 0, "renamed")),
+            "cannot rename system components (id < 7)"
+        );
+        // The name is looked at first, as before.
+        assert_eq!(
+            error_text(&sox_rename(&mut tree, CHANNEL_COMP_BASE, "")),
+            error_text(&sox_rename(&mut tree, end + 50, ""))
+        );
+    }
+
+    /// What the user added keeps its rename, also below a channel
+    /// component, and a missing id keeps its answer.
+    #[test]
+    fn sox_rename_still_renames_the_users_components() {
+        let mut tree = tree_with_a_channel_component();
+        assert_ne!(sox_rename(&mut tree, 310, "mine").cmd, b'!');
+        assert_eq!(tree.get(310).unwrap().name, "mine");
+        assert!(tree.take_dirty());
+        assert_eq!(
+            error_text(&sox_rename(&mut tree, 999, "mine")),
+            "bad compId"
+        );
+    }
+
+    #[test]
+    fn sox_add_refuses_a_channel_parent() {
+        let mut tree = tree_with_a_channel_component();
+        let before = tree.len();
+        let next = tree.next_comp_id();
+
+        let resp = sox_add(&mut tree, CHANNEL_COMP_BASE, "child");
+        assert_eq!(resp.cmd, b'!');
+        assert_eq!(
+            error_text(&resp),
+            "cannot add a component below a channel component"
+        );
+        assert_eq!(tree.len(), before);
+        assert_eq!(tree.get(CHANNEL_COMP_BASE).unwrap().children, vec![310]);
+        assert_eq!(tree.lookup_by_name("child"), None);
+        assert_eq!(tree.next_comp_id(), next, "no id was used up");
+        assert!(!tree.take_dirty());
+        assert_eq!(tree.integrity_report(), IntegrityReport::default());
+
+        // Elsewhere it is added as before: below a user component, also
+        // the one that already hangs below the channel component.
+        for parent in [300, 310] {
+            let resp = sox_add(&mut tree, parent, "child");
+            assert_ne!(resp.cmd, b'!', "parent {parent}");
+        }
+        assert_eq!(tree.len(), before + 2);
+        assert_eq!(error_text(&sox_add(&mut tree, 999, "child")), "bad compId");
+    }
+
+    /// Finding, not a contract (S-168): two user components can carry the
+    /// same bridge name. Both write to the channel; the engine's value
+    /// comes back only to the one the name index holds, the later one.
+    #[test]
+    fn two_bridges_with_one_name_only_the_later_one_follows_the_engine() {
+        let mut tree = ComponentTree::from_channels(&[chan(1713, "out", 2.0)]);
+        let first = tree.channel_comp_end;
+        let second = first + 1;
+        for id in [first, second] {
+            tree.add(bridge_named(id, "ch1713", 2.0));
+            tree.mark_user_added(id);
+        }
+        assert!(tree.channel_bridge_of(tree.get(first).unwrap()).is_some());
+        assert!(tree.channel_bridge_of(tree.get(second).unwrap()).is_some());
+
+        tree.update_from_channels(&[chan(1713, "out", 3.0)]);
+        assert_eq!(out_of(&tree, second), SlotValue::Float(3.0));
+        assert_eq!(out_of(&tree, first), SlotValue::Float(2.0));
     }
 
     #[test]
