@@ -351,6 +351,35 @@ async fn a_session_with_a_wrong_password_is_closed_as_not_authenticated() {
 }
 
 #[tokio::test]
+async fn packets_that_are_not_requests_do_not_hold_a_request_up() {
+    // Each packet the transport deals with itself (a handshake step, a
+    // keepalive, a close) used to end the SOX loop's round, and a round ends
+    // in a 10 ms wait: 120 of them kept a request waiting over a second, and
+    // a client's login queued the same way behind other people's HELLOs
+    // (S-166). They are taken sixteen to a round now.
+    let (server, mut client) = Server::start().await;
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut keepalive = Vec::new();
+    // For a session that does not exist: taken off the socket, not answered.
+    encode_message(
+        &empty_header(DaspMsgType::Keepalive, 0x7777, 0xFFFF),
+        &[],
+        &mut keepalive,
+    );
+    for _ in 0..120 {
+        other.send_to(&keepalive, server.addr).await.unwrap();
+    }
+
+    let asked = Instant::now();
+    let reply = client.request(b'v', &[]).await;
+    let took = asked.elapsed();
+
+    assert_eq!(reply[0], b'V');
+    assert!(took < Duration::from_millis(600), "the reply took {took:?}");
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn an_invoke_is_answered_and_its_config_event_goes_to_the_subscriber() {
     let (server, mut client) = Server::start().await;
     let comp = client.add_const_float("setpoint").await;

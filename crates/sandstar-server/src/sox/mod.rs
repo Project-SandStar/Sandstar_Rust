@@ -21,7 +21,7 @@ pub mod write_queue;
 pub use sox_protocol::*;
 
 use crate::rest::EngineHandle;
-use crate::sox::dasp::DaspTransport;
+use crate::sox::dasp::{DaspTransport, Polled};
 use crate::sox::dyn_slots::DynSlotStore;
 use crate::sox::sox_handlers::{
     handle_put_chunk, handle_sox_request_with_dyn, is_put_transfer_active, parse_write_request,
@@ -390,8 +390,8 @@ async fn run_sox_server(
         {
             let mut tree = crate::lock::write_or_recover(&shared_tree, "SOX component tree");
             while packets_this_round < 16 {
-                match transport.poll() {
-                    Some((session_id, payload)) => {
+                match transport.poll_packet() {
+                    Polled::Request(session_id, payload) => {
                         packets_this_round += 1;
 
                         // Intercept 'k' (0x6B) during active PUT transfer — route to
@@ -653,10 +653,17 @@ async fn run_sox_server(
                             }
                         }
                     }
-                    None => break,
+                    // A handshake step, a keepalive or a close: the round
+                    // goes on. Ending it here let such packets pile up in
+                    // front of a client's login, one per round (S-166).
+                    Polled::Handled => packets_this_round += 1,
+                    Polled::Idle => break,
                 }
             }
         } // drop tree write lock before await points
+
+        // Sessions that a client closed or replaced in this round.
+        release_closed_sessions(&mut transport, &mut subscriptions);
 
         // A client's `save`: written on a blocking thread, and answered when
         // the file is on disk or with the error. The packets left in the
@@ -683,11 +690,7 @@ async fn run_sox_server(
             _ = &mut stop => break,
             _ = cleanup_interval.tick() => {
                 // Clean up expired DASP sessions and their subscriptions.
-                let expired_sessions = transport.expired_session_ids();
-                for sid in &expired_sessions {
-                    subscriptions.unsubscribe_all(*sid);
-                }
-                transport.cleanup_expired();
+                release_expired_sessions(&mut transport, &mut subscriptions);
                 // A file transfer whose session ended (expired or closed) or
                 // went quiet would otherwise hold the single slot (R-15).
                 release_stale_file_xfer(&transport.authenticated_sessions(), SOX_FILE_XFER_IDLE);
@@ -1191,6 +1194,27 @@ fn dyn_save_ended(store: &DynSlotStoreHandle, result: Result<(), String>) {
     }
 }
 
+/// Sessions the transport saw end, closed by the client or replaced by a
+/// new session from the same address, give up what they watched. Without
+/// this their subscriptions stayed for good (S-166). Sessions that time out
+/// are handled in the clean-up tick.
+fn release_closed_sessions(transport: &mut DaspTransport, subscriptions: &mut SubscriptionManager) {
+    for session_id in transport.take_closed_sessions() {
+        subscriptions.unsubscribe_all(session_id);
+    }
+}
+
+/// Sessions that timed out are removed from the transport and give up what
+/// they watched. One step: the transport says which sessions it removed.
+fn release_expired_sessions(
+    transport: &mut DaspTransport,
+    subscriptions: &mut SubscriptionManager,
+) {
+    for session_id in transport.cleanup_expired() {
+        subscriptions.unsubscribe_all(session_id);
+    }
+}
+
 /// Whether a request can set a slot's value: a write, or an invoke.
 ///
 /// An invoke arrives as `k` or as `i`, and the parser makes both
@@ -1212,6 +1236,54 @@ mod tests {
         SoxRequest::parse(&[byte, 1, 0, 9, 0])
             .unwrap_or_else(|| panic!("{:?} is a request", byte as char))
             .cmd
+    }
+
+    #[test]
+    fn a_session_the_client_closed_gives_up_what_it_watched() {
+        use crate::sox::dasp::{empty_header, test_client as tc, DaspMsgType};
+        let (mut transport, addr) = tc::server("admin", "pass");
+        let client = tc::socket();
+        let session = tc::open(&mut transport, addr, &client, 0x42, "admin", "pass");
+        let mut subscriptions = SubscriptionManager::new();
+        subscriptions.subscribe(session, 7);
+
+        release_closed_sessions(&mut transport, &mut subscriptions);
+        assert!(
+            subscriptions.is_subscribed(session, 7),
+            "an open session keeps them"
+        );
+
+        tc::send(
+            &client,
+            addr,
+            &empty_header(DaspMsgType::Close, session, 0xffff),
+        );
+        transport.poll();
+        release_closed_sessions(&mut transport, &mut subscriptions);
+        assert!(!subscriptions.is_subscribed(session, 7));
+    }
+
+    #[test]
+    fn a_session_that_timed_out_gives_up_what_it_watched() {
+        use crate::sox::dasp::{test_client as tc, SESSION_TIMEOUT_SECS};
+        let (mut transport, addr) = tc::server("admin", "pass");
+        let (idle, busy) = (tc::socket(), tc::socket());
+        let idle_id = tc::open(&mut transport, addr, &idle, 0x42, "admin", "pass");
+        let busy_id = tc::open(&mut transport, addr, &busy, 0x43, "admin", "pass");
+        let mut subscriptions = SubscriptionManager::new();
+        subscriptions.subscribe(idle_id, 7);
+        subscriptions.subscribe(busy_id, 7);
+        tc::age(
+            &mut transport,
+            idle_id,
+            Duration::from_secs(SESSION_TIMEOUT_SECS + 1),
+        );
+
+        release_expired_sessions(&mut transport, &mut subscriptions);
+
+        assert!(transport.session(idle_id).is_none());
+        assert!(!subscriptions.is_subscribed(idle_id, 7));
+        assert!(subscriptions.is_subscribed(busy_id, 7), "the other stays");
     }
 
     #[test]

@@ -9,6 +9,18 @@ This project uses a single workspace version — bumps apply to every crate.
 
 ## [Unreleased]
 
+### Security
+- **SOX/DASP handshake: packets from someone who never logs in can no longer keep clients out or end their sessions** (R-3, S-166). The wire format is unchanged.
+  - The limit of 4 sessions counts authenticated sessions only. A HELLO that was never followed by a login used to hold one of the four places for 60 s, so four packets closed SOX to everyone. Handshakes now wait in their own table (8 places, 15 s from the HELLO, a KEEPALIVE does not extend it); when it is full, a new HELLO takes the place of the one that has waited longest.
+  - A KEEPALIVE or CLOSE is acted on only when it comes from the session's own address. Session ids are handed out in sequence, and a CLOSE from any address used to end the session it named.
+  - A HELLO from an address that holds a session no longer ends that session. The new session takes its place when it has logged in.
+  - The login digest is compared without stopping at the first wrong byte. An AUTHENTICATE with a wrong digest for a session that is already open is ignored; it used to end the session.
+  - The SOX loop takes up to 16 packets a round whatever they are. A handshake step, a keepalive or a close used to end the round, and a round ends in a 10 ms wait, so such packets were handled about a hundred a second and a client's login queued behind other people's HELLOs.
+  - A session that the client closes, or that is replaced, gives up its subscriptions; they used to stay.
+  - A HELLO is logged at `debug`, not `info`. A refused HELLO, a refused login, a handshake pushed out of a full table, a failed login, a HELLO of another DASP version and a socket error write one `warn` of their kind per 10 s with the number held back. Each of them used to write a line per packet.
+  - A session that times out is released in one step; a session that crossed the limit between the two steps kept its subscriptions.
+  - Still open: DASP has no authentication per packet, so a sender that forges a client's address and port can still end that client's session or cancel its handshake, and a flood of HELLOs from many addresses, faster than the loop takes them, can still push a client's handshake out before its login arrives. The default SOX credentials are unchanged.
+
 ## [2.34.0] — 2026-12-27
 
 ### Changed
