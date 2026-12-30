@@ -6,8 +6,8 @@ Sandstar is deployed as a single-binary `.deb` to embedded BeagleBone devices. S
 
 | Version | Supported |
 |---------|-----------|
-| 2.35.x  | ✅ Latest; all security fixes land here |
-| 2.0.x – 2.34.x | ❌ No backports; upgrade to 2.35.x (2.10.0 carries the auth, input-validation and secret-handling fixes; see `CHANGELOG.md`) |
+| 2.36.x  | ✅ Latest; all security fixes land here |
+| 2.0.x – 2.35.x | ❌ No backports; upgrade to 2.36.x (2.10.0 carries the auth, input-validation and secret-handling fixes; see `CHANGELOG.md`) |
 | 1.x     | ❌ End of life (pre-`csrc/` removal) |
 
 ## What counts as a security issue
