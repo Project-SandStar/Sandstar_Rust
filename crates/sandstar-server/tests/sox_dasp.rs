@@ -452,6 +452,51 @@ async fn an_invoke_that_is_refused_is_answered_as_an_error() {
     server.stop().await;
 }
 
+/// A refused add or rename (R-18, S-168) is an error reply and nothing
+/// else: no tree event follows, as one does after an add that was done.
+#[tokio::test]
+async fn an_add_below_a_channel_component_and_its_rename_are_refused_without_a_tree_event() {
+    let (server, mut client) = Server::start().await;
+    let channel_comp = sandstar_server::sox::sox_handlers::CHANNEL_COMP_BASE;
+    let children = |server: &Server| {
+        let tree = server.handles.tree.read().unwrap();
+        assert!(
+            tree.is_channel_comp(channel_comp),
+            "the demo engine has channels"
+        );
+        let comp = tree.get(channel_comp).unwrap();
+        (comp.name.clone(), comp.children.clone(), tree.len())
+    };
+    let before = children(&server);
+
+    let mut add = channel_comp.to_be_bytes().to_vec();
+    add.extend_from_slice(&[KIT_CONTROL, TYPE_CONST_FLOAT]);
+    add.extend_from_slice(b"below\0");
+    let reply = client.request(b'a', &add).await;
+    assert_eq!(
+        error_text(&reply),
+        "cannot add a component below a channel component"
+    );
+
+    let mut rename = channel_comp.to_be_bytes().to_vec();
+    rename.extend_from_slice(b"renamed\0");
+    let reply = client.request(b'n', &rename).await;
+    assert_eq!(error_text(&reply), "cannot rename a channel component");
+
+    assert_eq!(children(&server), before);
+    let quiet = Instant::now() + QUIET;
+    assert!(client.event(channel_comp, b't', quiet).await.is_none());
+
+    // The event the refused add must not send does come after a real one.
+    let added = client.add_const_float("added").await;
+    assert!(client.event(0, b't', Instant::now() + WAIT).await.is_some());
+    assert!(client
+        .event(added, b't', Instant::now() + WAIT)
+        .await
+        .is_some());
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn what_a_client_added_is_saved_when_the_server_ends() {
     let (server, mut client) = Server::start().await;
@@ -485,7 +530,6 @@ fn open_put(path: &std::path::Path, size: usize) -> Vec<u8> {
 }
 
 /// The text of an error reply (`!`, reply number, str).
-#[cfg(target_os = "linux")]
 fn error_text(reply: &[u8]) -> String {
     assert_eq!(reply[0], b'!', "not an error reply: {reply:?}");
     let text = reply.get(2..).unwrap_or(&[]);

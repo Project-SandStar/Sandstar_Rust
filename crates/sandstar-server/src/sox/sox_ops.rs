@@ -360,6 +360,11 @@ fn handle_add_comp(
     if tree.get(parent_id).is_none() {
         return SoxResponse::error("NOT_FOUND", format!("parent {parent_id} not found"));
     }
+    // Nothing hangs below a channel component (R-18).
+    if let Some(refusal) = tree.add_refusal(parent_id, name) {
+        tracing::info!(parent_id, reason = ?refusal, "SOX: add refused");
+        return SoxResponse::error("FORBIDDEN", refusal.message());
+    }
 
     let slots = match state.manifest_db.get_slots(kit_id, type_id) {
         Some(manifest_slots) => ManifestDb::slots_to_virtual(manifest_slots),
@@ -426,6 +431,11 @@ fn handle_rename(state: &SoxState, comp_id: u16, name: &str) -> SoxResponse {
     }
 
     let mut tree = crate::lock::write_or_recover(&state.tree, "SOX component tree");
+    // System and channel components keep the name the start gave them (R-18).
+    if let Some(refusal) = tree.rename_refusal(comp_id, name) {
+        tracing::info!(comp_id, reason = ?refusal, "SOX: rename refused");
+        return SoxResponse::error("FORBIDDEN", refusal.message());
+    }
     if tree.rename(comp_id, name.to_string()) {
         tree.mark_dirty();
         SoxResponse::ok(serde_json::json!({ "ok": true }))
@@ -1359,6 +1369,118 @@ mod tests {
             let _ = tree.take_dirty();
         }
         state
+    }
+
+    fn refused(resp: SoxResponse) -> String {
+        match resp {
+            SoxResponse::Error { code, message } => {
+                assert_eq!(code, "FORBIDDEN");
+                message
+            }
+            _ => panic!("expected an error"),
+        }
+    }
+
+    #[test]
+    fn rename_refuses_system_and_channel_components() {
+        let state = state_with_a_channel_component();
+        let rename = |comp_id| SoxOp::Rename {
+            comp_id,
+            name: "renamed".into(),
+        };
+        assert_eq!(
+            refused(apply(&state, rename(CHANNEL))),
+            "cannot rename a channel component"
+        );
+        for id in 0..7u16 {
+            assert_eq!(
+                refused(apply(&state, rename(id))),
+                "cannot rename system components (id < 7)",
+                "system id {id}"
+            );
+        }
+        {
+            let mut tree = state.tree.write().unwrap();
+            assert_eq!(tree.get(CHANNEL).unwrap().name, "ch_1113");
+            assert_eq!(tree.lookup_by_name("renamed"), None);
+            assert!(!tree.take_dirty(), "nothing to save after a refused rename");
+        }
+
+        // The user's own components keep their rename, also below a channel.
+        ok(apply(&state, rename(BELOW_CHANNEL)));
+        assert_eq!(err_code(apply(&state, rename(MISSING))), "NOT_FOUND");
+        let mut tree = state.tree.write().unwrap();
+        assert_eq!(tree.get(BELOW_CHANNEL).unwrap().name, "renamed");
+        assert!(tree.take_dirty());
+    }
+
+    #[test]
+    fn add_comp_refuses_a_channel_parent() {
+        let state = state_with_a_channel_component();
+        let before = state.tree.read().unwrap().len();
+        assert_eq!(
+            refused(apply(&state, add(CHANNEL, "child1"))),
+            "cannot add a component below a channel component"
+        );
+        {
+            let mut tree = state.tree.write().unwrap();
+            assert_eq!(tree.len(), before);
+            assert_eq!(tree.get(CHANNEL).unwrap().children, vec![BELOW_CHANNEL]);
+            assert_eq!(tree.lookup_by_name("child1"), None);
+            assert!(!tree.take_dirty(), "nothing to save after a refused add");
+        }
+
+        // Below the user's component that already hangs there it still works.
+        ok(apply(&state, add(BELOW_CHANNEL, "child1")));
+        assert_eq!(state.tree.read().unwrap().len(), before + 1);
+    }
+
+    /// `A` is the bridge to output 360; `B` is a plain user component.
+    fn state_with_an_output_bridge() -> SoxState {
+        let state = make_state();
+        {
+            let mut tree = state.tree.write().unwrap();
+            tree.update_from_channels(&[sandstar_ipc::types::ChannelInfo {
+                id: 360,
+                label: "DO6".into(),
+                channel_type: "digital".into(),
+                direction: "out".into(),
+                enabled: true,
+                status: "Ok".into(),
+                cur: 0.0,
+                raw: 0.0,
+            }]);
+            tree.mark_user_added(A);
+            tree.mark_user_added(B);
+            assert!(tree.rename(A, "ch360".into()));
+            let _ = tree.take_dirty();
+        }
+        state
+    }
+
+    #[test]
+    fn rename_and_add_refuse_a_second_output_bridge() {
+        let state = state_with_an_output_bridge();
+        let text = "another component is already the bridge to this output channel";
+        let before = state.tree.read().unwrap().len();
+        let rename = |comp_id, name: &str| SoxOp::Rename {
+            comp_id,
+            name: name.into(),
+        };
+
+        assert_eq!(refused(apply(&state, rename(B, "ch_360"))), text);
+        assert_eq!(refused(apply(&state, add(ROOT, "ch360"))), text);
+        {
+            let mut tree = state.tree.write().unwrap();
+            assert_eq!(tree.len(), before);
+            assert_eq!(tree.lookup_by_name("ch_360"), None);
+            assert_eq!(tree.lookup_by_name("ch360"), Some(A));
+            assert!(!tree.take_dirty(), "nothing to save after the refusals");
+        }
+
+        // The bridge takes its other name, and another output is free.
+        ok(apply(&state, rename(A, "ch_360")));
+        ok(apply(&state, rename(B, "ch361")));
     }
 
     #[test]

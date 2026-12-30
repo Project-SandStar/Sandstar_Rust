@@ -540,16 +540,20 @@ async fn run_sox_server(
                                 }
                             }
 
-                            // After Add/Delete: push tree event for the parent so editor refreshes
-                            if request.cmd as u8 == b'a' || request.cmd as u8 == b'd' {
+                            // After Add/Delete: push tree event for the parent so editor refreshes.
+                            // An add only when it was done: a refused one changed
+                            // nothing, and its reply holds the reason where a done
+                            // one holds the new id (S-168).
+                            let added =
+                                request.cmd as u8 == b'a' && response_bytes.first() == Some(&b'A');
+                            if added || request.cmd as u8 == b'd' {
                                 // For Add: payload[0..2] = parentId
                                 // For Delete: payload[0..2] = compId (deleted), look up parent from saved value
-                                let parent_id =
-                                    if request.cmd as u8 == b'a' && request.payload.len() >= 2 {
-                                        u16::from_be_bytes([request.payload[0], request.payload[1]])
-                                    } else {
-                                        delete_parent_id // saved before handle_sox_request
-                                    };
+                                let parent_id = if added && request.payload.len() >= 2 {
+                                    u16::from_be_bytes([request.payload[0], request.payload[1]])
+                                } else {
+                                    delete_parent_id // saved before handle_sox_request
+                                };
                                 // Send tree event for parent component
                                 if let Some(parent) = tree.get(parent_id) {
                                     let mut evt = Vec::with_capacity(64);
@@ -572,9 +576,11 @@ async fn run_sox_server(
                                     let _ = transport.send_to_session(session_id, &evt);
                                 }
                                 // If it was an Add, also send tree event for the new component
-                                if request.cmd as u8 == b'a' {
-                                    let new_id =
-                                        u16::from_be_bytes([response_bytes[2], response_bytes[3]]);
+                                let new_id = response_bytes
+                                    .get(2..4)
+                                    .filter(|_| added)
+                                    .map(|id| u16::from_be_bytes([id[0], id[1]]));
+                                if let Some(new_id) = new_id {
                                     if let Some(comp) = tree.get(new_id) {
                                         let mut evt = Vec::with_capacity(64);
                                         evt.push(b'e');
